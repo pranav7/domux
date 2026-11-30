@@ -49,9 +49,8 @@ pub struct TerminalConfig {
     pub shell: Option<String>,
     pub scrollback: usize,
     pub remain_on_exit: bool,
-    /// How far, in percent, every pane but the focused one is mixed towards the terminal's
-    /// background, so the pane with the keys reads at full strength (decision record 0064).
-    /// 0 turns it off.
+    /// The percentage to mix inactive pane and sidebar content toward the terminal's
+    /// background (decision record 0064). 0 turns it off.
     pub dim_unfocused: u8,
 }
 

@@ -7,6 +7,7 @@
 
 use crate::render::agents_box::{self, RowForm};
 use crate::render::boxed::{put, put_within, Boxed};
+use crate::render::dim::dim;
 use crate::render::list_box::{
     content_width, filter_rows, text_area, ListBox, Pad, NAVIGATOR_PAD, SIDEBAR_PAD,
 };
@@ -292,6 +293,16 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         draw_agents(input, agents, buf);
     }
     hint_row(input, hint, buf);
+
+    if focused_box(input.view).is_none() {
+        let percent = input.dim_unfocused;
+        let colors = &input.view.caps.colors;
+        dim(buf, Boxed::inner_of(projects), percent, colors);
+        if !input.navigator {
+            dim(buf, Boxed::inner_of(agents), percent, colors);
+            dim(buf, hint, percent, colors);
+        }
+    }
 }
 
 /// Every cell of `area` back to a blank on `sidebar_background`, clipped to the buffer. Both

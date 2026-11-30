@@ -70,8 +70,11 @@ The pane dimmed is every pane but `tab.focused`, not every pane without the keys
 Navigator has the keys the tab's focused pane stays at full strength, so opening the sidebar does
 not grey the whole workpanel.
 
-`[terminal] dim_unfocused` sets the percentage, 30 by default, and 0 turns it off. It is not a
-role: it adds no colour of its own, and a tab with one pane draws no dimmed cell.
+The sidebar dims its contents and hint row while focus is outside the sidebar. The box borders
+and titles use their usual theme roles. Focus in either sidebar box restores the full sidebar.
+
+`[terminal] dim_unfocused` sets the percentage for panes and the sidebar. The default is 30.
+Set it to 0 to turn off dimming.
 
 ## Numbered agents
 

@@ -80,8 +80,8 @@ pub struct RenderInput<'a> {
     pub navigator: bool,
     /// This client's colours, painted from the chosen theme and this client's terminal.
     pub theme: &'a domux_core::theme::Theme,
-    /// `[terminal] dim_unfocused`: how far, in percent, the panes other than the focused one
-    /// are mixed towards the terminal's background (decision record 0064). 0 is off.
+    /// `[terminal] dim_unfocused`: the percentage to mix inactive pane and sidebar content
+    /// toward the terminal's background (decision record 0064). 0 is off.
     pub dim_unfocused: u8,
 }
 

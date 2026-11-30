@@ -527,7 +527,7 @@ async fn a_clear_and_a_delete_each_say_what_they_did_in_the_hint_row() {
         .await;
     // Catppuccin base on green, bold: a result pill, not a plain hint.
     assert!(
-        f.contains("bold fg=#1e1e2e bg=#a6e3a1"),
+        f.contains("bold,dim fg=#1e1e2e bg=#a6e3a1"),
         "and it is green:\n{f}"
     );
 
@@ -546,7 +546,7 @@ async fn a_clear_and_a_delete_each_say_what_they_did_in_the_hint_row() {
         )
         .await;
     assert!(
-        f.contains("bold fg=#1e1e2e bg=#a6e3a1"),
+        f.contains("bold,dim fg=#1e1e2e bg=#a6e3a1"),
         "and so is this:\n{f}"
     );
 }

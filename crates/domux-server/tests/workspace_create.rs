@@ -330,7 +330,7 @@ async fn a_create_that_fails_puts_a_red_pill_in_the_hint_row_of_the_client_that_
         .await;
     // Catppuccin base on red: the refusal pill of interface spec 7.3 and the theme table.
     assert!(
-        asked.contains("bold fg=#1e1e2e bg=#f38ba8"),
+        asked.contains("bold,dim fg=#1e1e2e bg=#f38ba8"),
         "and it is red, not the green a result gets:\n{asked}"
     );
     let other = h.frame(first).await;
@@ -746,7 +746,7 @@ async fn a_create_puts_a_green_pill_in_the_hint_row_of_the_client_that_asked() {
         .await;
     // Catppuccin base on green, bold: interface spec 7.3's result pill, not a plain hint.
     assert!(
-        asked.contains("bold fg=#1e1e2e bg=#a6e3a1"),
+        asked.contains("bold,dim fg=#1e1e2e bg=#a6e3a1"),
         "and it is green:\n{asked}"
     );
     let other = h.frame(first).await;

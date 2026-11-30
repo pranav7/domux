@@ -6,7 +6,11 @@
 //! presence alone says nothing about which one is drawn.
 
 use domux_core::config::Config;
-use domux_server::testing::{row, Harness};
+use domux_core::proto::Capabilities;
+use domux_core::theme::Desktop;
+use domux_server::testing::{row, Harness, RISTRETTO};
+use ratatui::style::Color;
+use serde_json::json;
 use std::time::Duration;
 
 /// Columns `from` to `to` of a frame row, without the `|` framing.
@@ -105,18 +109,58 @@ async fn leader_b_replaces_the_top_bar_with_the_sidebar_and_puts_the_tab_row_on_
     // where it put the fill, so the band and the brightening are one answer: the band runs
     // the row's whole inner width and the text on it is brightened to `text`.
     assert!(
-        f.contains("r3 c2-7 fg=#cdd6f4 bg=#313244"),
+        f.contains("r3 c2-7 dim fg=#cdd6f4 bg=#313244"),
         "`main` is the current workspace, so its row carries the fill, its indent \
          included:\n{f}"
     );
     assert!(
-        f.contains("r3 c1-1 bg=#313244") && f.contains("r3 c8-36 bg=#313244"),
+        f.contains("r3 c1-1 dim bg=#313244") && f.contains("r3 c8-36 dim bg=#313244"),
         "and the band runs to the border rather than stopping at the text:\n{f}"
     );
     assert!(
-        f.contains("r2 c2-6 bold fg=#7f849c\n"),
+        f.contains("r2 c2-5 bold,dim fg=#7f849c\n"),
         "the project header is not a row the keys can act on, so it takes no fill:\n{f}"
     );
+}
+
+#[tokio::test]
+async fn sidebar_content_dims_while_the_pane_has_focus() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    let client = h
+        .attach_with(
+            120,
+            24,
+            Capabilities {
+                truecolor: true,
+                colors: RISTRETTO,
+                ..Capabilities::default()
+            },
+            Desktop::Unknown,
+        )
+        .await;
+    h.api("sidebar.show", json!({"client": client.as_str()}))
+        .await
+        .unwrap();
+    h.wait_for(client.clone(), on_the_panes, Duration::from_secs(2))
+        .await;
+
+    let dimmed = h.buffer(&client);
+    assert_eq!(dimmed[(4, 3)].symbol(), "m");
+    assert_eq!(dimmed[(4, 3)].fg, Color::Rgb(0x9d, 0xa1, 0xb6));
+    assert_eq!(dimmed[(4, 3)].bg, Color::Rgb(0x30, 0x2e, 0x3b));
+    assert_eq!(dimmed[(37, 1)].fg, Color::Rgb(0xcb, 0xa6, 0xf7));
+
+    h.key(client.clone(), "C-h").await;
+    h.wait_for(
+        client.clone(),
+        |f| f.contains("r1 c0-0 fg=#cba6f7"),
+        Duration::from_secs(2),
+    )
+    .await;
+    let focused = h.buffer(&client);
+    assert_eq!(focused[(4, 3)].fg, Color::Rgb(0xcd, 0xd6, 0xf4));
+    assert_eq!(focused[(4, 3)].bg, Color::Rgb(0x31, 0x32, 0x44));
+    assert_eq!(focused[(37, 1)], dimmed[(37, 1)]);
 }
 
 #[tokio::test]

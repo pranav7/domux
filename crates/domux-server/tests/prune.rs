@@ -548,7 +548,7 @@ async fn the_sidebar_hint_row_shows_the_note_under_a_pill_and_over_the_keys() {
     );
     assert_eq!(
         style_at(&f, 22, 2),
-        "fg=#cdd6f4",
+        "dim fg=#cdd6f4",
         "in text, which is neither a pill's colours nor the blue of a key:\n{f}"
     );
 
@@ -566,7 +566,7 @@ async fn the_sidebar_hint_row_shows_the_note_under_a_pill_and_over_the_keys() {
         .await;
     assert_eq!(
         style_at(&f, 22, 2),
-        "bold fg=#1e1e2e bg=#f38ba8",
+        "bold,dim fg=#1e1e2e bg=#f38ba8",
         "a pill is an answer to what the reader just did, so it goes over the note:\n{f}"
     );
 }

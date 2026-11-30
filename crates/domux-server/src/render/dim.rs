@@ -1,5 +1,4 @@
-//! Greys the panes that do not have the focus, so the one that does reads at full strength
-//! (MUX-60, decision record 0064).
+//! Dims inactive pane and sidebar content (decision record 0064).
 //!
 //! A terminal has no opacity, so each cell's colours are mixed towards the terminal's own
 //! background by `[terminal] dim_unfocused` percent, which is what a pane laid over that

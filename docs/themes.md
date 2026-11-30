@@ -272,9 +272,8 @@ compacting agent's arrow breathes instead of turning: its colour runs from `band
 
 ## The readability guards
 
-Nobody chose a terminal's colours for domux, so two rules hold colours taken from the terminal to what the
-chrome needs. A hex value written in a theme file is drawn exactly as written, and never moved or refused.
-Under `domux`, and under any theme written all in hex, the guards do nothing.
+Two guards help keep the chrome readable when a theme uses terminal colours. The guards leave hex
+values in theme files intact.
 
 The guards run when some role's value came from the terminal: `background`, `foreground`, `palette`,
 `blend` or `shade`. A `default` ground alone does not turn them on. They may move a role whose value came
@@ -325,6 +324,9 @@ put a grey, a blue or a green in the red slot, and the dot stays red on them.
 - The dimmed screen behind an overlay, and the reversed colours of a caret or a selection.
 - Glyphs, the shape and place of the dot, and the layout.
 
+When focus leaves the sidebar, `[terminal] dim_unfocused` controls how much the sidebar contents
+blend toward the terminal background.
+
 ## Errors and warnings
 
 A theme never blocks the config and never shows the config error in the top bar. Its problems are
@@ -365,8 +367,8 @@ bindings.
 ### The Ristretto look in hex
 
 `~/.config/domux/themes/ristretto.toml` writes out in hex the chrome a terminal in Omarchy's Ristretto
-theme gets under `terminal`. Nothing written in hex is moved, so the chrome is these colours on any
-terminal. Two things stay the terminal's: the panes, always, and, unless you uncomment the two lines under
+theme gets under `terminal`. Hex values give the chrome the same theme colours on any terminal.
+Two things stay the terminal's: the panes, always, and, unless you uncomment the two lines under
 the grounds, the sidebar column and the tab row on the panes. On a white terminal those stay white, and
 `text` `#e6d9db` on white is a contrast of 1.37, which is hard to read.
 
