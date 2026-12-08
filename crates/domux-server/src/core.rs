@@ -3184,9 +3184,20 @@ impl Core {
             false => None,
         };
         let bytes = match (&msg, &pane) {
-            (ClientMsg::Mouse { .. } | ClientMsg::Scroll { .. }, _) => {
+            (ClientMsg::Mouse { .. }, _) => {
+                // The gesture the click was part of is over: a drag or a release after it
+                // must not go to the pane its press was meant for.
+                if let Some(conn) = self.clients.get_mut(&client) {
+                    conn.reported_press = None;
+                    conn.selecting = None;
+                }
                 return Err(format!(
                     "A click made while waiting for {host} was dropped; click again"
+                ));
+            }
+            (ClientMsg::Scroll { .. }, _) => {
+                return Err(format!(
+                    "Scrolling done while waiting for {host} was dropped; scroll again"
                 ));
             }
             (ClientMsg::Key(key), Some(pane)) => {
@@ -3198,9 +3209,12 @@ impl Core {
             (ClientMsg::Key(_) | ClientMsg::Paste(_), None) => return Err(gone()),
             _ => return Ok(()),
         };
-        let (Some(pane), Some(bytes)) = (pane, bytes) else {
+        let Some(pane) = pane else {
             return Err(gone());
         };
+        let bytes = bytes.map_err(|e| {
+            format!("The input typed while waiting for {host} could not be encoded, so it was dropped: {e}")
+        })?;
         self.model.touch_client(&client);
         self.write_held(host, &pane, &bytes);
         self.seen_by_input(&pane);
@@ -3209,23 +3223,24 @@ impl Core {
     }
 
     /// Encodes input for `pane` with its emulator. A pane no client shows now has none, so a
-    /// fresh one encodes it, with the modes a program starts in.
+    /// fresh one encodes it, with the modes a program starts in. Answers why when that fresh
+    /// emulator could not be made.
     fn encode_for(
         &mut self,
         pane: &PaneId,
         encode: impl FnOnce(&mut dyn Emulator, &mut Vec<u8>),
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         match self.panes.get_mut(pane) {
             Some(rt) => encode(&mut rt.emulator, &mut out),
             None => {
                 let (fg, bg) = self.default_colors();
-                let mut emulator =
-                    new_pane_emulator(Size { cols: 80, rows: 24 }, 0, fg, bg).ok()?;
+                let mut emulator = new_pane_emulator(Size { cols: 80, rows: 24 }, 0, fg, bg)
+                    .map_err(|e| e.to_string())?;
                 encode(&mut emulator, &mut out);
             }
         }
-        Some(out)
+        Ok(out)
     }
 
     /// Writes held input to a remote pane: through its runtime when a client shows it, and
@@ -9080,6 +9095,11 @@ mod tests {
             "the click was not held"
         );
 
+        // The press went nowhere, so the gesture it began must not carry on to a pane.
+        let conn = core.clients.get_mut(&client).unwrap();
+        conn.reported_press = Some(focused.clone());
+        conn.selecting = Some((focused.clone(), 0));
+
         core.handle(reply(seq));
 
         assert!(core.links.runtime("devbox").held.is_empty());
@@ -9087,6 +9107,41 @@ mod tests {
         assert_eq!(
             core.toast.as_ref().unwrap().lines[0],
             "A click made while waiting for devbox was dropped; click again"
+        );
+        let conn = &core.clients[&client];
+        assert_eq!(conn.reported_press, None);
+        assert_eq!(conn.selecting, None);
+    }
+
+    #[test]
+    fn held_scrolling_is_dropped_with_a_toast_that_says_scrolling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let seq = split_in_flight(&mut core, &mut rx, &client);
+        let (col, row) = (0..80u16)
+            .flat_map(|col| (0..24u16).map(move |row| (col, row)))
+            .find(|(col, row)| {
+                matches!(
+                    core.hit_at(&client, *col, *row),
+                    Some(render::Hit::Pane { .. })
+                )
+            })
+            .expect("a cell over a pane");
+        core.client_input(
+            client.clone(),
+            ClientMsg::Scroll {
+                column: col,
+                row,
+                lines: -3,
+            },
+        );
+        assert_eq!(core.links.runtime("devbox").held.len(), 1);
+
+        core.handle(reply(seq));
+
+        assert_eq!(
+            core.toast.as_ref().unwrap().lines[0],
+            "Scrolling done while waiting for devbox was dropped; scroll again"
         );
     }
 }

@@ -202,8 +202,8 @@ else holds input: the leader, the chrome and the boxes never wait, and a slow ca
 nothing, such as `workspace.create`, holds nothing. Held input records the tab it was typed in
 and goes to that tab's focused pane when the reply arrives, encoded by that pane's emulator,
 whatever the leader or a box did meanwhile. After 5 seconds without a reply it goes anyway, with
-a toast. A held click is dropped with a toast, because the screen it was aimed at has moved, and
-so is input for a tab that is gone.
+a toast. A held click or scroll is dropped with a toast, because the screen it was aimed at has
+moved, and a held click ends the drag it began; so is input for a tab that is gone.
 
 ### Agents
 

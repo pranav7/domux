@@ -88,8 +88,8 @@ the remote's shows what was under it, until something draws there or you show th
 
 A key you type right after a split, a close, a swap, a new or closed tab, a focus move or a zoom
 in a remote tab waits for the remote to answer, so it lands in the pane that call left focused.
-After 5 seconds it goes anyway, with a toast. A click that waited is dropped, with a toast,
-because the screen it aimed at has moved.
+After 5 seconds it goes anyway, with a toast. A click or a scroll that waited is dropped, with a
+toast, because the screen it aimed at has moved.
 
 ## When a link drops
 
