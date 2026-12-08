@@ -128,6 +128,9 @@ pub struct Ctx<'a> {
     /// Calls whose target is a remote's, which the core sends to that remote's handler once
     /// `dispatch` returns. The first carries the reply, with `defer_reply` set.
     pub forwards: Vec<forward::Forwarded>,
+    /// The links the core forgets once the handler returns: each attempt ends, and every call
+    /// still waiting on it is answered.
+    pub drop_links: Vec<String>,
 }
 
 impl Ctx<'_> {

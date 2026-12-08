@@ -28,6 +28,46 @@ pub enum Route {
     Pane,
 }
 
+/// The global binding domux keeps for `key`: `None` when the key has none, or when it passes
+/// through to the program in the focused pane (step 3 of `route_key`).
+fn kept_global(core: &Core, client: &ClientId, key: &KeyEvent) -> Option<Action> {
+    let action = core.config.keymap.global_for(key).cloned()?;
+    let pane = core
+        .model
+        .client(client)
+        .filter(|view| matches!(view.focus, Focus::Pane(_)))
+        .and_then(|_| core.focused_pane(client));
+    let passes = pane.as_ref().is_some_and(|pane| {
+        let foreground = core.model.pane(pane).and_then(|p| p.command.as_deref());
+        core.config
+            .keymap
+            .passes_through(key, foreground, || core.claim_holds(pane))
+    });
+    (!passes).then_some(action)
+}
+
+/// Whether `route_key` would hand `key` to the client's focused pane, asked before it does.
+/// An open overlay, the leader, a chord, a global binding domux keeps and a box with the keys
+/// all take a key first; a second leader in a chord goes to the pane. A release reaches nobody.
+pub fn bound_for_pane(core: &Core, client: &ClientId, key: &KeyEvent) -> bool {
+    if key.action == KeyAction::Release {
+        return false;
+    }
+    let Some(view) = core.model.client(client) else {
+        return false;
+    };
+    if view.overlay.is_some() {
+        return false;
+    }
+    if view.chord.is_some() {
+        return core.config.keymap.leader.matches(key);
+    }
+    if core.config.keymap.leader.matches(key) || kept_global(core, client, key).is_some() {
+        return false;
+    }
+    matches!(view.focus, Focus::Pane(_))
+}
+
 pub fn route_key(core: &mut Core, client: &ClientId, key: KeyEvent) -> Route {
     if key.action == KeyAction::Release {
         return Route::Pane;
@@ -77,22 +117,9 @@ pub fn route_key(core: &mut Core, client: &ClientId, key: KeyEvent) -> Route {
     //    beside it runs. An unknown foreground passes nothing through by name (plan
     //    assumption 22): domux keeps the key rather than dropping it into a pane whose
     //    program it has not identified yet.
-    if let Some(action) = core.config.keymap.global_for(&key).cloned() {
-        let pane = core
-            .model
-            .client(client)
-            .filter(|view| matches!(view.focus, Focus::Pane(_)))
-            .and_then(|_| core.focused_pane(client));
-        let passes = pane.as_ref().is_some_and(|pane| {
-            let foreground = core.model.pane(pane).and_then(|p| p.command.as_deref());
-            core.config
-                .keymap
-                .passes_through(&key, foreground, || core.claim_holds(pane))
-        });
-        if !passes {
-            core.run_action(client, &action);
-            return Route::Global(action);
-        }
+    if let Some(action) = kept_global(core, client, &key) {
+        core.run_action(client, &action);
+        return Route::Global(action);
     }
 
     // 4. The focus target, which is a region or a pane.

@@ -237,8 +237,9 @@ async fn keys_typed_while_a_call_is_in_flight_reach_the_pane_the_call_focused() 
     let (_, left_there) = show(&mut local, &mut remote).await;
     let client = local.client.clone();
 
-    // One burst: split right, left, right again, then text. The split is a call to the remote,
-    // and the keys after it wait for its answer, so they find the pane it made.
+    // One burst: split right, left, right again, then text. The split moves where input lands,
+    // so the text waits for its answer and finds the pane it made; the focus keys are domux's
+    // and never wait.
     local.key(client.clone(), "C-s").await;
     local.key(client.clone(), "\\").await;
     local.key(client.clone(), "C-h").await;
@@ -416,6 +417,84 @@ async fn workspace_create_in_a_remote_project_runs_on_the_remote() {
         m.workspace(&id).is_some()
     })
     .await;
+}
+
+/// A key in a remote project makes the slot on the remote, and the hint row says so in the words
+/// a key in a project of this machine does.
+#[tokio::test]
+async fn a_remote_workspace_create_from_a_key_says_what_a_local_one_says() {
+    let (mut local, mut remote) = linked().await;
+    remote.git_project("main").await;
+    let main_there = remote
+        .model()
+        .projects
+        .iter()
+        .find(|p| matches!(p.kind, ProjectKind::Git { .. }))
+        .expect("the remote's git project")
+        .workspaces[0]
+        .id
+        .clone();
+    wait_for_model(&mut local, "the remote's git project in the copy", |m| {
+        m.local_id(HOST, main_there.as_str()).is_some()
+    })
+    .await;
+    let main_here = local_of(&local, main_there.as_str());
+    let client = local.client.clone();
+    local.api("sidebar.show", json!({})).await.unwrap();
+
+    // `c` on the row of the workspace the client is in: the Navigator's cursor starts there.
+    local
+        .api("workspace.focus", json!({"workspace": main_here}))
+        .await
+        .unwrap();
+    local.key(client.clone(), "C-h").await;
+    local.key(client.clone(), "c").await;
+    let pill = |m: &domux_core::model::Model| {
+        m.client(&client)
+            .and_then(|v| v.pill.clone())
+            .map(|p| (p.text, p.ok))
+    };
+    let model = wait_for_model(&mut local, "the remote's slot in the copy", |m| {
+        m.projects
+            .iter()
+            .any(|p| p.remote.is_some() && p.workspaces.len() == 2)
+            && pill(m).is_some()
+    })
+    .await;
+    let there = pill(&model);
+    assert_eq!(
+        there,
+        Some(("Created workspace-1".to_string(), true)),
+        "a key's call to the remote answers in the hint row"
+    );
+
+    local.git_project("main").await;
+    let own_git = |p: &&domux_core::model::Project| {
+        p.remote.is_none() && matches!(p.kind, ProjectKind::Git { .. })
+    };
+    let main = local
+        .model()
+        .projects
+        .iter()
+        .find(own_git)
+        .expect("the local git project")
+        .workspaces[0]
+        .id
+        .clone();
+    local
+        .api("workspace.focus", json!({"workspace": main.as_str()}))
+        .await
+        .unwrap();
+    local.key(client.clone(), "C-h").await;
+    local.key(client.clone(), "c").await;
+    let model = wait_for_model(&mut local, "the local slot", |m| {
+        m.projects
+            .iter()
+            .filter(own_git)
+            .any(|p| p.workspaces.len() == 2)
+    })
+    .await;
+    assert_eq!(pill(&model), there, "the two keys say different things");
 }
 
 #[tokio::test]

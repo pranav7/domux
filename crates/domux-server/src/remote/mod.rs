@@ -63,7 +63,16 @@ pub struct PendingCall {
     /// The client the call acts for here: the one a follow-up moves and a failure is told to.
     pub client: Option<ClientId>,
     pub follow_up: FollowUp,
+    /// The call moves where input lands: a pane or tab made or closed, a swap, a focus or a
+    /// zoom. Input bound for this remote's panes waits behind it.
+    pub moves_input: bool,
+    /// The call is a focus or zoom the copy made before the remote did. A tree from before it
+    /// would move the copy back, so trees wait behind it.
+    pub ahead: bool,
 }
+
+/// How long input waits behind a call before it is sent anyway.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
 /// The refusal for a call to a remote whose link is not live, with the last line ssh printed.
 pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
@@ -92,6 +101,9 @@ pub struct LinkRuntime {
     pub child_task: Option<JoinHandle<()>>,
     /// The sequence number of the last call or seen sent on this link.
     pub seq: u64,
+    /// The sequence number of the last focus, zoom or seen sent on this link: a change the copy
+    /// made before the remote did. A tree whose `through` is below it is kept back.
+    pub ahead: u64,
     /// What the current attempt's first tree did for the callers waiting on it.
     pub first_tree: FirstTree,
     /// Calls answered once the attempt is live and has sent its first tree, or with the reason
@@ -105,16 +117,19 @@ pub struct LinkRuntime {
     pub areas: HashMap<TabId, Size>,
     /// The calls sent on this attempt that the remote has not answered yet, by sequence number.
     pub calls: HashMap<u64, PendingCall>,
-    /// Keys, pastes and pointer events for a tab of this remote, which wait while a call is in
-    /// flight so they reach the panes the call leaves behind. They run in order once the last
-    /// reply arrives.
+    /// Keys, pastes and pointer events bound for a pane of this remote, which wait while a call
+    /// that moves where input lands is in flight, so they reach the pane the call leaves behind.
+    /// They run in order once the last such reply arrives, or after `HOLD_LIMIT`.
     pub held: VecDeque<(ClientId, ClientMsg)>,
+    /// When the oldest held input started waiting.
+    pub held_since: Option<DateTime<Local>>,
     /// The focused and zoomed pane of each tab of this remote, by local id, as the remote last
     /// said or was last told. A tab of the copy that differs has been moved here, and the move is
     /// sent.
     pub focus: HashMap<TabId, (PaneId, Option<PaneId>)>,
-    /// The newest tree that came before the remote had seen everything sent to it. The remote
-    /// sends no tree when only its `through` moved, so this is applied once no call is in flight.
+    /// The newest tree that came before the remote had seen the last change the copy made ahead
+    /// of it. The remote sends no tree when only its `through` moved, so this is applied once no
+    /// focus or zoom is in flight.
     pub kept_tree: Option<Tree>,
 }
 
@@ -130,12 +145,14 @@ impl LinkRuntime {
             tx: None,
             child_task: None,
             seq: 0,
+            ahead: 0,
             first_tree: FirstTree::Waiting,
             waiters: Vec::new(),
             watched: HashMap::new(),
             areas: HashMap::new(),
             calls: HashMap::new(),
             held: VecDeque::new(),
+            held_since: None,
             focus: HashMap::new(),
             kept_tree: None,
         }
@@ -171,6 +188,9 @@ impl LinkRuntime {
             )));
         }
         self.seq = seq;
+        if pending.ahead {
+            self.ahead = seq;
+        }
         self.calls.insert(seq, pending);
         Ok(())
     }
@@ -183,16 +203,20 @@ impl LinkRuntime {
         };
         let seq = self.seq + 1;
         match tx.try_send(FromLocal::Seen(Seen { seq, pane })) {
-            Ok(()) => self.seq = seq,
+            Ok(()) => {
+                self.seq = seq;
+                self.ahead = seq;
+            }
             Err(e) => tracing::warn!("a seen for {host} could not be queued: {e}"),
         }
     }
 
-    /// A tree from the remote: answered when it holds everything sent to the remote so far, and
-    /// kept otherwise, because the copy has already moved ahead of it and the tree the remote
-    /// sends before the reply replaces it.
+    /// A tree from the remote: answered unless it is from before a change the copy made ahead of
+    /// the remote, which it would undo; such a tree is kept, and the tree the remote sends
+    /// before the reply replaces it. A tree from before any other call is applied: that call's
+    /// change is simply not in it yet.
     pub fn take_tree(&mut self, tree: Tree) -> Option<Tree> {
-        if tree.through < self.seq {
+        if tree.through < self.ahead {
             self.kept_tree = Some(tree);
             return None;
         }
@@ -200,19 +224,55 @@ impl LinkRuntime {
         Some(tree)
     }
 
-    /// The tree kept back, once no call is in flight. The remote skips a tree that would differ
-    /// from the last only in its `through`, so the newest tree it sent is the one that holds
-    /// every call it has answered.
+    /// The tree kept back, once no focus or zoom is in flight. The remote skips a tree that would
+    /// differ from the last only in its `through`, so the newest tree it sent is the one that
+    /// holds every call it has answered.
     pub fn settled_tree(&mut self) -> Option<Tree> {
-        match self.calls.is_empty() {
-            true => self.kept_tree.take(),
-            false => None,
+        match self.calls.values().any(|call| call.ahead) {
+            true => None,
+            false => self.kept_tree.take(),
         }
+    }
+
+    /// Whether input bound for this remote's panes waits now.
+    pub fn holds_input(&self) -> bool {
+        self.calls.values().any(|call| call.moves_input)
+    }
+
+    /// Whether the held input has waited longer than `HOLD_LIMIT`.
+    pub fn hold_expired(&self, now: DateTime<Local>) -> bool {
+        self.held_since.is_some_and(|since| {
+            now.signed_duration_since(since)
+                .to_std()
+                .is_ok_and(|waited| waited > HOLD_LIMIT)
+        })
+    }
+
+    /// The held input, in order, to be run now. With `give_up`, the calls in flight hold no
+    /// more input either: the remote is too slow to wait for.
+    pub fn release(&mut self, give_up: bool) -> VecDeque<(ClientId, ClientMsg)> {
+        if give_up {
+            for call in self.calls.values_mut() {
+                call.moves_input = false;
+            }
+        }
+        self.held_since = None;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Every call in flight, which will not be answered now, and whether input was held behind
+    /// them. The held input is dropped.
+    pub fn abandon_calls(&mut self) -> (Vec<PendingCall>, bool) {
+        let dropped = !self.held.is_empty();
+        self.release(true);
+        let calls = self.calls.drain().map(|(_, call)| call).collect();
+        (calls, dropped)
     }
 
     /// Starts this attempt's calls from nothing: the remote numbers what it has seen per link.
     pub fn start_calls(&mut self) {
         self.seq = 0;
+        self.ahead = 0;
         self.kept_tree = None;
         self.focus.clear();
     }
@@ -232,19 +292,6 @@ impl LinkRuntime {
                 .tx
                 .send(domux_core::api::Response::err(waiter.id, error.clone()));
         }
-    }
-
-    /// Answers every caller waiting on a call with `error`, and forgets the calls and the input
-    /// held behind them.
-    pub fn refuse_calls(&mut self, error: &ApiError) {
-        for (_, call) in self.calls.drain() {
-            if let Some(reply) = call.reply {
-                let _ = reply
-                    .tx
-                    .send(domux_core::api::Response::err(reply.id, error.clone()));
-            }
-        }
-        self.held.clear();
     }
 }
 
@@ -293,24 +340,6 @@ impl Links {
     pub fn next_attempt(&mut self) -> u64 {
         self.next_attempt += 1;
         self.next_attempt
-    }
-
-    /// Forgets the link of `host`: the attempt in flight ends, ssh is killed, and every
-    /// waiter is answered with `error`.
-    pub fn drop_link(&mut self, host: &str, error: &ApiError) -> Option<JoinHandle<()>> {
-        let mut runtime = self.runtimes.remove(host)?;
-        runtime.refuse_waiters(error);
-        runtime.refuse_calls(error);
-        runtime.end_attempt()
-    }
-
-    /// Forgets every link, as `drop_link` does, and answers the link tasks.
-    pub fn drop_all(&mut self, error: &ApiError) -> Vec<JoinHandle<()>> {
-        let hosts: Vec<String> = self.runtimes.keys().cloned().collect();
-        hosts
-            .iter()
-            .filter_map(|host| self.drop_link(host, error))
-            .collect()
     }
 }
 
@@ -830,11 +859,22 @@ mod tests {
         (runtime, rx)
     }
 
+    /// A call that moves input and nothing else, such as a split.
     fn pending() -> PendingCall {
         PendingCall {
             reply: None,
             client: None,
             follow_up: FollowUp::None,
+            moves_input: true,
+            ahead: false,
+        }
+    }
+
+    /// A focus the copy made before the remote.
+    fn focus() -> PendingCall {
+        PendingCall {
+            ahead: true,
+            ..pending()
         }
     }
 
@@ -845,11 +885,12 @@ mod tests {
         }
     }
 
+    /// A focus the copy made first would be undone by a tree from before the remote made it.
     #[test]
-    fn a_tree_older_than_the_last_call_is_not_applied() {
+    fn a_tree_older_than_the_last_focus_is_not_applied() {
         let (mut runtime, mut rx) = live();
         runtime
-            .call("devbox", "pane.split", Value::Null, pending())
+            .call("devbox", "pane.focus", Value::Null, focus())
             .map_err(|refused| refused.1)
             .unwrap();
         assert!(matches!(
@@ -860,37 +901,93 @@ mod tests {
         assert_eq!(
             runtime.take_tree(tree(0)),
             None,
-            "a tree from before the call"
+            "a tree from before the focus"
         );
         assert_eq!(
             runtime.settled_tree(),
             None,
-            "kept while the call is in flight"
+            "kept while the focus is in flight"
         );
         assert_eq!(runtime.take_tree(tree(1)), Some(tree(1)));
         runtime.calls.clear();
         assert_eq!(
             runtime.settled_tree(),
             None,
-            "the tree that held the call replaced the one kept"
+            "the tree that held the focus replaced the one kept"
         );
     }
 
-    /// The remote sends no tree for a call that changed nothing, so the tree kept back is the
-    /// newest there is once the reply has come.
+    /// A split changes nothing in the copy until its tree comes, so a tree from before it is
+    /// still news: an agent row keeps updating while a slow call runs.
     #[test]
-    fn a_kept_tree_is_applied_once_no_call_is_in_flight() {
+    fn a_tree_older_than_a_call_the_copy_did_not_make_first_is_applied() {
         let (mut runtime, _rx) = live();
         runtime
-            .call("devbox", "pane.read", Value::Null, pending())
+            .call("devbox", "workspace.create", Value::Null, pending())
+            .map_err(|refused| refused.1)
+            .unwrap();
+
+        assert_eq!(runtime.take_tree(tree(0)), Some(tree(0)));
+    }
+
+    #[test]
+    fn a_seen_keeps_back_the_trees_from_before_it() {
+        let (mut runtime, _rx) = live();
+        runtime.seen("devbox", "p_0001".into());
+
+        assert_eq!(runtime.take_tree(tree(0)), None);
+        assert_eq!(runtime.take_tree(tree(1)), Some(tree(1)));
+    }
+
+    /// The remote sends no tree for a focus that changed nothing, so the tree kept back is the
+    /// newest there is once the reply has come.
+    #[test]
+    fn a_kept_tree_is_applied_once_no_focus_is_in_flight() {
+        let (mut runtime, _rx) = live();
+        runtime
+            .call("devbox", "pane.focus", Value::Null, focus())
+            .map_err(|refused| refused.1)
+            .unwrap();
+        runtime
+            .call("devbox", "workspace.create", Value::Null, pending())
             .map_err(|refused| refused.1)
             .unwrap();
         assert_eq!(runtime.take_tree(tree(0)), None);
 
         runtime.calls.remove(&1);
 
-        assert_eq!(runtime.settled_tree(), Some(tree(0)));
+        assert_eq!(
+            runtime.settled_tree(),
+            Some(tree(0)),
+            "a slow call that is no focus keeps nothing back"
+        );
         assert_eq!(runtime.settled_tree(), None);
+    }
+
+    #[test]
+    fn input_waits_only_behind_a_call_that_moves_it() {
+        let (mut runtime, _rx) = live();
+        let slow = PendingCall {
+            moves_input: false,
+            ..pending()
+        };
+        runtime
+            .call("devbox", "workspace.create", Value::Null, slow)
+            .map_err(|refused| refused.1)
+            .unwrap();
+        assert!(!runtime.holds_input());
+
+        runtime
+            .call("devbox", "pane.split", Value::Null, pending())
+            .map_err(|refused| refused.1)
+            .unwrap();
+        assert!(runtime.holds_input());
+
+        runtime.release(true);
+        assert!(
+            !runtime.holds_input(),
+            "a call given up on holds no more input"
+        );
     }
 
     #[test]

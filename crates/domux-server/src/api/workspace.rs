@@ -75,6 +75,17 @@ pub fn create(ctx: &mut Ctx, p: WorkspaceCreateParams) -> Result<Value, ApiError
     ok(Ack { ok: true })
 }
 
+/// What the hint row says once a slot is made, by this machine or by a remote whose slot it is.
+/// One wording, so a key in a remote project answers in the words a local one does.
+pub fn created_pill(handle: &str) -> String {
+    format!("Created {handle}")
+}
+
+/// What the hint row says once a slot is put back at its base, here or on a remote.
+pub fn cleared_pill(name: &str) -> String {
+    format!("Cleared {name}")
+}
+
 /// One workspace as the API reports it: what domux decided about it, plus what it observed.
 ///
 /// `branch`, `pr` and `pr_state` are read from the facts and each is absent when its fact is.

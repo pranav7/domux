@@ -36,6 +36,9 @@ pub struct Forwarded {
     /// is told to.
     pub client: Option<ClientId>,
     pub follow_up: FollowUp,
+    /// The call moves where input lands, so input bound for the remote's panes waits for its
+    /// answer.
+    pub moves_input: bool,
 }
 
 /// What the handler would have done here for the calling client, which the core does once the
@@ -45,6 +48,10 @@ pub enum FollowUp {
     None,
     /// `tab.create` selects the new tab for the calling client when it is in that workspace.
     SelectTab,
+    /// `workspace.create` says `created_pill` in the calling client's hint row.
+    SayCreated,
+    /// `workspace.clear` says `cleared_pill` in the calling client's hint row.
+    SayCleared,
 }
 
 /// Where `method` runs. Every target is resolved through the resolver its handler uses, so a
@@ -96,110 +103,39 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 FollowUp::None,
             )
         }
-        PaneSplit(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneSplitParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneClose(p) | PaneClear(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneTargetParams {
-                pane: Some(pane.to_string()),
-                client: None,
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneResize(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneResizeParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneSwap(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneSwapParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneSendText(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneSendTextParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneSendKey(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneSendKeyParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
-        PaneRead(p) => {
-            let pane = ctx.resolve_pane_param(p.pane.as_deref())?;
-            let params = PaneReadParams {
-                pane: Some(pane.to_string()),
-                client: None,
-                ..p.clone()
-            };
-            forward(
-                ctx,
-                ctx.model.remote_of_pane(&pane),
-                method,
-                params,
-                FollowUp::None,
-            )
-        }
+        PaneSplit(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneSplitParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
+        PaneClose(p) | PaneClear(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| {
+            PaneTargetParams { pane, client: None }
+        }),
+        PaneResize(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneResizeParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
+        PaneSwap(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneSwapParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
+        PaneSendText(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneSendTextParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
+        PaneSendKey(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneSendKeyParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
+        PaneRead(p) => on_pane(ctx, method, p.pane.as_deref(), |pane| PaneReadParams {
+            pane,
+            client: None,
+            ..p.clone()
+        }),
         PaneClaimPassthrough(p) | PaneReleasePassthrough(p) => {
             // A pane that does not resolve is the handler's to refuse, in its own words.
             let Ok(pane) = ctx.model.resolve_pane(&p.pane) else {
@@ -223,7 +159,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 ..p.clone()
             };
             let host = ctx.model.remote_of_project(&project);
-            forward(ctx, host, method, params, FollowUp::None)
+            forward(ctx, host, method, params, FollowUp::SayCreated)
         }
         WorkspaceClear(p) => {
             let ws = ctx.resolve_workspace_param(p.workspace.as_deref())?;
@@ -235,7 +171,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 yes: p.yes,
             };
             let host = ctx.model.remote_of_workspace(&ws);
-            forward(ctx, host, method, params, FollowUp::None)
+            forward(ctx, host, method, params, FollowUp::SayCleared)
         }
         WorkspaceDelete(p) => {
             let ws = match p.workspace.as_deref() {
@@ -308,6 +244,39 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
     }
 }
 
+/// A call on one pane: the pane the handler would act on, resolved here, written into the params
+/// `build` makes from its id.
+fn on_pane<P: Serialize>(
+    ctx: &Ctx,
+    method: &Method,
+    pane: Option<&str>,
+    build: impl FnOnce(Option<String>) -> P,
+) -> Result<Routed, ApiError> {
+    let pane = ctx.resolve_pane_param(pane)?;
+    let params = build(Some(pane.to_string()));
+    forward(
+        ctx,
+        ctx.model.remote_of_pane(&pane),
+        method,
+        params,
+        FollowUp::None,
+    )
+}
+
+/// Whether a call moves where input lands: input typed after it belongs in the pane it leaves
+/// focused, so input bound for the remote's panes waits for its answer. A slow call that moves
+/// nothing, such as `workspace.create`, holds no input.
+fn moves_input(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::PaneSplit(_)
+            | Method::PaneClose(_)
+            | Method::PaneSwap(_)
+            | Method::TabCreate(_)
+            | Method::TabClose(_)
+    )
+}
+
 /// Whether a destructive call asks its question here first: a key with no consent yet. The
 /// question is asked on the screen the key was pressed on, and the call its answer sends carries
 /// the `yes` to the remote.
@@ -345,5 +314,6 @@ fn forward(
         params,
         client: ctx.view_or_none(),
         follow_up,
+        moves_input: moves_input(method),
     }))
 }

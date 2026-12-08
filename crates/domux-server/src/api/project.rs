@@ -250,8 +250,9 @@ fn removes_everything(names: &[String]) -> String {
     )
 }
 
-/// Lets every project go at once: the way back to an empty domux without deleting the state
-/// file by hand.
+/// Lets every project on this machine go at once: the way back to an empty domux without
+/// deleting the state file by hand. A remote's projects stay until you remove the remote: they
+/// are the remote's, and the next tree would put them back (decision 0069).
 ///
 /// It removes records and never files, exactly as removing one project does. What is left is
 /// a server with no workspace, which is a state the screen already has words for: the
@@ -263,9 +264,6 @@ fn removes_everything(names: &[String]) -> String {
 /// There is no key for it and there is not going to be one. A key that removed every record
 /// on the screen is not a key anybody should be one keystroke away from; the command line
 /// asks first and takes `--yes`.
-///
-/// Every project of this machine. A remote's projects are its own, and the next tree would put
-/// them back (decision 0069).
 fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
     let names: Vec<String> = own_projects(ctx).map(|p| p.name.clone()).collect();
     // Nothing to remove is not a failure: the caller asked for no projects and there are

@@ -1380,9 +1380,12 @@ impl Core {
         // This server's own links too: each task kills its ssh and waits for it, so no ssh is
         // left behind the exec. The new server connects them again on its first tick, and so
         // does this one if the exec does not happen.
-        let ending = self.links.drop_all(&ApiError::unavailable(
-            "the server is upgrading; try again once it has",
-        ));
+        let upgrading = ApiError::unavailable("the server is upgrading; try again once it has");
+        let hosts: Vec<String> = self.links.runtimes.keys().cloned().collect();
+        let ending: Vec<_> = hosts
+            .iter()
+            .filter_map(|host| self.drop_link(host, &upgrading))
+            .collect();
         // The tasks run side by side, so this is one wait for all of them.
         let _ = tokio::time::timeout(WRITER_WAIT, async {
             for task in ending {
@@ -1788,25 +1791,13 @@ impl Core {
             self.view_dirty = true;
             return;
         }
-        // Input for a remote's tab waits while a call to that remote is in flight, so a key
-        // typed straight after a split or a focus move reaches the pane the call leaves behind
-        // (decision 0069). It runs in order when the last reply arrives.
-        if matches!(
-            msg,
-            ClientMsg::Key(_)
-                | ClientMsg::Paste(_)
-                | ClientMsg::Mouse { .. }
-                | ClientMsg::Scroll { .. }
-        ) {
-            let host = self
-                .model
-                .client(&client)
-                .and_then(|view| self.model.remote_of_tab(&view.tab))
-                .map(str::to_string);
-            let busy = host
-                .and_then(|host| self.links.runtimes.get_mut(&host))
-                .filter(|runtime| !runtime.calls.is_empty());
-            if let Some(runtime) = busy {
+        // Input bound for a remote's pane waits while a call that moves where input lands is in
+        // flight there, so a key typed straight after a split or a focus move reaches the pane
+        // the call leaves behind (decision 0069). It runs in order when the reply arrives.
+        if let Some(host) = self.waits_for(&client, &msg) {
+            let now = self.deps.clock.now();
+            if let Some(runtime) = self.links.runtimes.get_mut(&host) {
+                runtime.held_since.get_or_insert(now);
                 runtime.held.push_back((client, msg));
                 return;
             }
@@ -1876,6 +1867,41 @@ impl Core {
                 self.view_dirty = true;
             }
         }
+    }
+
+    /// The remote whose calls `msg` waits behind: one bound for a pane on that remote, while a
+    /// call that moves where input lands is in flight there. A key the leader, a chord, a box,
+    /// an overlay or a global binding takes never waits, and nor does a click on the chrome.
+    fn waits_for(&mut self, client: &ClientId, msg: &ClientMsg) -> Option<String> {
+        let host = self
+            .model
+            .client(client)
+            .and_then(|view| self.model.remote_of_tab(&view.tab))?
+            .to_string();
+        let holds = self
+            .links
+            .runtimes
+            .get(&host)
+            .is_some_and(|runtime| runtime.holds_input());
+        if !holds {
+            return None;
+        }
+        let on_a_pane = |hit: Option<render::Hit>| matches!(hit, Some(render::Hit::Pane { .. }));
+        let bound = match msg {
+            ClientMsg::Key(key) => crate::input::bound_for_pane(self, client, key),
+            ClientMsg::Paste(_) => true,
+            ClientMsg::Scroll { column, row, .. } => on_a_pane(self.hit_at(client, *column, *row)),
+            ClientMsg::Mouse { event, .. } => {
+                // A drag or a release belongs to the pane its press went to.
+                let gesture = event.action != domux_term::MouseAction::Press
+                    && self.clients.get(client).is_some_and(|conn| {
+                        conn.reported_press.is_some() || conn.selecting.is_some()
+                    });
+                gesture || on_a_pane(self.hit_at(client, event.col, event.row))
+            }
+            _ => false,
+        };
+        bound.then_some(host)
     }
 
     /// One key, routed by `input::route_key`. Every key gets a frame: the chord indicator
@@ -2811,9 +2837,7 @@ impl Core {
         runtime.refuse_waiters(&ApiError::unavailable(said.clone()));
         // The remote forgets this link's calls with it, so none of them will be answered.
         let unanswered = not_connected(host, runtime.last_line.as_deref());
-        let calls: Vec<PendingCall> = runtime.calls.drain().map(|(_, call)| call).collect();
-        let dropped = !runtime.held.is_empty();
-        runtime.held.clear();
+        let (calls, dropped) = runtime.abandon_calls();
         let toast = runtime.foreground && !was_live;
         match was_live {
             true => tracing::info!("the link to {host} ended, so it is tried again"),
@@ -2826,16 +2850,33 @@ impl Core {
         if toast {
             self.toast = Some(crate::toast::Toast::new(said, now));
         }
+        self.abandoned(host, calls, dropped, &unanswered);
+        self.view_dirty = true;
+    }
+
+    /// Answers the calls a link took with it, and says in a toast that the input held behind
+    /// them was dropped.
+    fn abandoned(&mut self, host: &str, calls: Vec<PendingCall>, dropped: bool, error: &ApiError) {
         if dropped {
             self.toast = Some(crate::toast::Toast::new(
                 format!("{host} is not connected, so the input waiting for it was dropped"),
-                now,
+                self.deps.clock.now(),
             ));
+            self.view_dirty = true;
         }
         for call in calls {
-            self.answer_call(call, Err(unanswered.clone()));
+            self.answer_call(call, Err(error.clone()));
         }
-        self.view_dirty = true;
+    }
+
+    /// Forgets `host`'s link: its attempt ends, and every caller waiting on it is answered with
+    /// `error`, as when a link ends. Answers the link task, which kills ssh on its own.
+    fn drop_link(&mut self, host: &str, error: &ApiError) -> Option<tokio::task::JoinHandle<()>> {
+        let mut runtime = self.links.runtimes.remove(host)?;
+        runtime.refuse_waiters(error);
+        let (calls, dropped) = runtime.abandon_calls();
+        self.abandoned(host, calls, dropped, error);
+        runtime.end_attempt()
     }
 
     /// Swaps the copy of `host` for a tree the link no longer holds back, and records each of
@@ -2861,8 +2902,8 @@ impl Core {
             .collect()
     }
 
-    /// Applies each tree a link kept back while nothing is in flight on it: a seen has no reply,
-    /// and one the remote had nothing to change for sends no tree after it.
+    /// Applies each tree a link kept back while no focus or zoom is in flight on it: a seen has
+    /// no reply, and one the remote had nothing to change for sends no tree after it.
     fn apply_settled_trees(&mut self) {
         let settled: Vec<(String, domux_core::remote::tree::Tree)> = self
             .links
@@ -2876,12 +2917,30 @@ impl Core {
         }
     }
 
+    /// Runs the input that has waited longer than `HOLD_LIMIT` for a remote's answer: a slow
+    /// remote must not keep the keys from a pane for good.
+    fn release_stale_holds(&mut self) {
+        let now = self.deps.clock.now();
+        let stale: Vec<String> = self
+            .links
+            .runtimes
+            .iter()
+            .filter(|(_, runtime)| runtime.hold_expired(now))
+            .map(|(host, _)| host.clone())
+            .collect();
+        for host in stale {
+            self.release_held(&host, true);
+        }
+    }
+
     /// Sends a call to its remote's handler, with the caller's answer to come with the reply.
     fn send_forwarded(&mut self, call: Forwarded, reply: Option<JobReply>) {
         let pending = PendingCall {
             reply,
             client: call.client,
             follow_up: call.follow_up,
+            moves_input: call.moves_input,
+            ahead: false,
         };
         // An upgrade drops the links, so a call sent now would only be refused by it.
         if self.upgrade.is_some() {
@@ -2921,7 +2980,7 @@ impl Core {
             return;
         };
         let settled = runtime.settled_tree();
-        let quiet = runtime.calls.is_empty();
+        let quiet = !runtime.holds_input();
         if let Some(tree) = settled {
             self.apply_link_tree(host, &tree);
         }
@@ -2937,7 +2996,7 @@ impl Core {
         }
         self.answer_call(call, result);
         if quiet {
-            self.release_held(host);
+            self.release_held(host, false);
         }
     }
 
@@ -2966,6 +3025,16 @@ impl Core {
                     Err(e) => tracing::debug!("the new tab {tab} was not selected: {}", e.message),
                 }
             }
+            FollowUp::SayCreated => {
+                if let Some(handle) = value.get("handle").and_then(serde_json::Value::as_str) {
+                    self.set_pill(Some(client), api::workspace::created_pill(handle), true);
+                }
+            }
+            FollowUp::SayCleared => {
+                if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                    self.set_pill(Some(client), api::workspace::cleared_pill(name), true);
+                }
+            }
         }
     }
 
@@ -2980,13 +3049,24 @@ impl Core {
         self.answer(result, call.reply, call.client);
     }
 
-    /// Runs the input held for `host`'s tabs, in order. The panes the calls made are watched
-    /// first, so a key typed into one of them reaches it.
-    fn release_held(&mut self, host: &str) {
+    /// Runs the input held for `host`'s panes, in order. The panes the calls made are watched
+    /// first, so a key typed into one of them reaches it. With `give_up`, the calls in flight
+    /// hold no more input and a toast says the input went without waiting.
+    fn release_held(&mut self, host: &str, give_up: bool) {
         let held = match self.links.runtimes.get_mut(host) {
-            Some(runtime) if !runtime.held.is_empty() => std::mem::take(&mut runtime.held),
+            Some(runtime) if !runtime.held.is_empty() => runtime.release(give_up),
             _ => return,
         };
+        if give_up {
+            self.toast = Some(crate::toast::Toast::new(
+                format!(
+                    "{host} has not answered for {} seconds, so the input waiting for it was sent",
+                    crate::remote::HOLD_LIMIT.as_secs()
+                ),
+                self.deps.clock.now(),
+            ));
+            self.view_dirty = true;
+        }
         self.sync_remote_watches();
         for (client, msg) in held {
             self.client_input(client, msg);
@@ -3070,10 +3150,14 @@ impl Core {
             .filter(|view| view.tab == *tab)
             .max_by_key(|view| view.last_active_seq)
             .map(|view| view.id.clone());
+        // The copy moved first, so it is ahead of the remote until the reply, and input typed
+        // now belongs in the pane it moved to.
         let pending = PendingCall {
             reply: None,
             client,
             follow_up: FollowUp::None,
+            moves_input: true,
+            ahead: true,
         };
         let params = serde_json::json!({ "pane": theirs });
         self.send_call(host, method.name(), params, pending);
@@ -3175,6 +3259,7 @@ impl Core {
             links: &mut self.links,
             connects: Vec::new(),
             forwards: Vec::new(),
+            drop_links: Vec::new(),
         };
         let result = api::dispatch(method, &mut ctx);
         let events = std::mem::take(&mut ctx.events);
@@ -3192,7 +3277,12 @@ impl Core {
         let focus_requests = std::mem::take(&mut ctx.focus_requests);
         let connects = std::mem::take(&mut ctx.connects);
         let forwards = std::mem::take(&mut ctx.forwards);
+        let drop_links = std::mem::take(&mut ctx.drop_links);
         drop(ctx);
+        for host in drop_links {
+            // The task kills its ssh on its own once its queue closes, so nothing waits for it.
+            drop(self.drop_link(&host, &ApiError::not_found(format!("{host} was removed"))));
+        }
         self.served.focus_requests(&focus_requests);
         if stop {
             self.stopping = true;
@@ -3393,7 +3483,7 @@ impl Core {
             summary.to_string()
         });
         let handle = domux_core::model::WorkspaceHandle::Slot(slot).to_string();
-        self.set_pill(client.as_ref(), format!("Created {handle}"), true);
+        self.set_pill(client.as_ref(), api::workspace::created_pill(&handle), true);
         let tabs = self
             .model
             .workspace(&workspace)
@@ -3429,7 +3519,7 @@ impl Core {
         name: String,
         base: String,
     ) -> Result<serde_json::Value, ApiError> {
-        self.set_pill(client.as_ref(), format!("Cleared {name}"), true);
+        self.set_pill(client.as_ref(), api::workspace::cleared_pill(&name), true);
         self.view_dirty = true;
         let result = api::ok(domux_core::api::WorkspaceCleared {
             id: workspace.clone(),
@@ -4043,6 +4133,7 @@ impl Core {
         }
         self.refresh_holds();
         self.apply_settled_trees();
+        self.release_stale_holds();
         if self.upgrade.is_none() {
             self.start_due_fetches();
             self.connect_due_links();
@@ -8112,5 +8203,287 @@ mod tests {
         assert!(copied_names(&core).is_empty());
         assert_eq!(core.links.state("devbox"), LinkState::Live);
         assert_eq!(core.links.last_line("devbox"), None);
+    }
+
+    /// A remote project whose one tab holds `p_0001` and `p_0002` side by side, `p_0002`
+    /// focused.
+    fn remote_project_with_a_split() -> serde_json::Value {
+        let leaf = |id: &str| serde_json::json!({"node": "leaf", "kind": "terminal", "id": id, "cwd": "/api"});
+        serde_json::json!({
+            "id": "pr_0001",
+            "name": "api",
+            "workspaces": [{
+                "id": "w_0001",
+                "handle": "main",
+                "last_tab": "t_0001",
+                "tabs": [{
+                    "id": "t_0001",
+                    "layout": {
+                        "node": "split", "dir": "right", "ratio": 0.5,
+                        "first": leaf("p_0001"), "second": leaf("p_0002"),
+                    },
+                    "focused": "p_0002",
+                }],
+            }],
+        })
+    }
+
+    /// A core whose live link to `devbox` writes to the receiver answered, with `devbox`'s
+    /// project copied in and a client on its tab, whose panes are watched.
+    fn core_on_a_remote_tab(dir: &Path) -> (Core, mpsc::Receiver<FromLocal>, ClientId) {
+        let mut core = core_with_a_live_link(dir);
+        let (tx, rx) = mpsc::channel(64);
+        core.links.runtime("devbox").tx = Some(tx);
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: remote_tree(serde_json::json!([remote_project_with_a_split()])),
+        });
+        let client = attached(&mut core);
+        let workspace = core.model.local_id("devbox", "w_0001").unwrap();
+        core.dispatch(
+            Method::WorkspaceFocus(domux_core::api::WorkspaceFocusParams {
+                workspace,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        core.sync_remote_watches();
+        (core, rx, client)
+    }
+
+    /// Everything the core has written to the link so far.
+    fn sent(rx: &mut mpsc::Receiver<FromLocal>) -> Vec<FromLocal> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn typed(sent: &[FromLocal]) -> Vec<u8> {
+        sent.iter()
+            .filter_map(|msg| match msg {
+                FromLocal::Input { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn press(core: &mut Core, client: &ClientId, key: &str) {
+        let name = domux_core::keymap::KeyName::parse(key).unwrap();
+        core.client_input(
+            client.clone(),
+            ClientMsg::Key(domux_term::KeyEvent {
+                key: name.key,
+                mods: name.mods,
+                action: domux_term::KeyAction::Press,
+            }),
+        );
+    }
+
+    fn split(core: &mut Core, client: &ClientId) {
+        core.dispatch(
+            Method::PaneSplit(domux_core::api::PaneSplitParams {
+                pane: None,
+                dir: domux_core::model::Direction::Right,
+                cwd: None,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+    }
+
+    /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
+    /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
+    /// pane of this machine.
+    #[test]
+    fn a_slow_workspace_create_on_a_remote_holds_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        sent(&mut rx);
+        let project = core.model.local_id("devbox", "pr_0001").unwrap();
+        core.dispatch(
+            Method::WorkspaceCreate(domux_core::api::WorkspaceCreateParams {
+                project: Some(project),
+                base: None,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        assert!(
+            matches!(&sent(&mut rx)[..], [FromLocal::Call(call)] if call.method == "workspace.create")
+        );
+
+        press(&mut core, &client, "x");
+        assert_eq!(
+            typed(&sent(&mut rx)),
+            b"x",
+            "the key reached the remote pane"
+        );
+        press(&mut core, &client, "C-s");
+        assert!(
+            core.model.client(&client).unwrap().chord.is_some(),
+            "the leader started its chord"
+        );
+        press(&mut core, &client, "Esc");
+        let own = core
+            .model
+            .projects
+            .iter()
+            .find(|p| p.remote.is_none())
+            .unwrap()
+            .workspaces[0]
+            .id
+            .clone();
+        core.dispatch(
+            Method::WorkspaceFocus(domux_core::api::WorkspaceFocusParams {
+                workspace: own.to_string(),
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        press(&mut core, &client, "y");
+        assert!(
+            core.links.runtime("devbox").held.is_empty(),
+            "a key was held"
+        );
+    }
+
+    /// Agent rows from a remote keep moving while a slow call runs there: a tree from before the
+    /// call is applied, because the copy did not change ahead of it.
+    #[test]
+    fn a_tree_from_a_remote_with_a_slow_call_in_flight_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let project = core.model.local_id("devbox", "pr_0001").unwrap();
+        core.dispatch(
+            Method::WorkspaceCreate(domux_core::api::WorkspaceCreateParams {
+                project: Some(project),
+                base: None,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        sent(&mut rx);
+
+        let tree = serde_json::json!({
+            "through": 0,
+            "projects": [remote_project_with_a_split()],
+            "agents": [{
+                "id": "a_0001", "kind": "claude", "state": "working",
+                "workspace": "w_0001", "pane": "p_0001",
+            }],
+        });
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: FromRemote::Tree(serde_json::from_value(tree).unwrap()),
+        });
+
+        assert_eq!(core.model.agents.len(), 1, "the agent row arrived");
+        assert_eq!(core.model.agents[0].state, AgentState::Working);
+    }
+
+    /// Input waits behind a split, and a remote that has not answered after `HOLD_LIMIT` gets
+    /// it anyway, with a toast; the split holds nothing after that.
+    #[test]
+    fn a_hold_older_than_five_seconds_sends_the_input_with_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        split(&mut core, &client);
+        sent(&mut rx);
+        press(&mut core, &client, "x");
+        assert!(
+            typed(&sent(&mut rx)).is_empty(),
+            "the key went before the split's answer"
+        );
+        assert_eq!(core.links.runtime("devbox").held.len(), 1);
+
+        core.handle(CoreMsg::Tick);
+        assert_eq!(core.links.runtime("devbox").held.len(), 1, "released early");
+        let waited = core.deps.clock.now() - chrono::Duration::seconds(6);
+        core.links.runtime("devbox").held_since = Some(waited);
+        core.handle(CoreMsg::Tick);
+
+        assert_eq!(typed(&sent(&mut rx)), b"x");
+        assert!(core.links.runtime("devbox").held.is_empty());
+        assert_eq!(
+            core.toast.as_ref().unwrap().lines[0],
+            "devbox has not answered for 5 seconds, so the input waiting for it was sent"
+        );
+        press(&mut core, &client, "y");
+        assert_eq!(typed(&sent(&mut rx)), b"y", "the split still held input");
+    }
+
+    /// A focus the remote refuses is answered to nobody, so its failure goes to the hint row of
+    /// the client on that tab, and to its pill.
+    #[test]
+    fn a_focus_the_remote_refuses_reaches_the_hint_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        sent(&mut rx);
+        core.dispatch(
+            Method::FocusLeft(domux_core::api::FocusStepParams {
+                pane: None,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        core.sync_remote_focus();
+        let seq = match &sent(&mut rx)[..] {
+            [FromLocal::Call(call)] if call.method == "pane.focus" => {
+                assert_eq!(call.params, serde_json::json!({"pane": "p_0001"}));
+                call.seq
+            }
+            other => panic!("no pane.focus was sent: {other:?}"),
+        };
+
+        let refusal = "pane p_0001 does not exist; run domux api pane.list";
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: FromRemote::Reply(LinkReply {
+                seq,
+                response: Response::err(serde_json::json!(seq), ApiError::not_found(refusal)),
+            }),
+        });
+
+        assert_eq!(core.clients[&client].hint.as_ref().unwrap().text, refusal);
+        let pill = core.model.client(&client).unwrap().pill.clone().unwrap();
+        assert_eq!((pill.text.as_str(), pill.ok), (refusal, false));
+    }
+
+    /// Removing a remote ends its link as a link that drops does: a key's call is told in the
+    /// hint row, and the input held behind it is dropped with a toast.
+    #[test]
+    fn removing_a_remote_answers_its_calls_and_drops_the_held_input_with_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        split(&mut core, &client);
+        press(&mut core, &client, "x");
+        sent(&mut rx);
+
+        core.dispatch(
+            Method::RemoteRemove(domux_core::api::RemoteTargetParams {
+                host: "devbox".into(),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+
+        assert!(typed(&sent(&mut rx)).is_empty(), "the held key was sent");
+        assert_eq!(
+            core.toast.as_ref().unwrap().lines[0],
+            "devbox is not connected, so the input waiting for it was dropped"
+        );
+        assert_eq!(
+            core.clients[&client].hint.as_ref().unwrap().text,
+            "devbox was removed"
+        );
+        assert!(core.links.runtimes.is_empty());
     }
 }

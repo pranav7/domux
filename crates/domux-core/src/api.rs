@@ -958,8 +958,9 @@ pub struct ProjectRemoveParams {
     pub project: Option<String>,
     #[serde(default)]
     pub yes: bool,
-    /// Let every project go at once, for starting over. Names no project, because the answer
-    /// to "which one" is all of them.
+    /// Let every project on this machine go at once, for starting over; a remote's projects
+    /// stay until you remove the remote. Names no project, because the answer to "which one"
+    /// is all of them.
     #[serde(default)]
     pub all: bool,
 }

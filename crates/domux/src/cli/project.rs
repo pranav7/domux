@@ -26,7 +26,8 @@ pub enum ProjectAction {
         /// Remove it without asking
         #[arg(long)]
         yes: bool,
-        /// Let every project go, for starting over
+        /// Let every project on this machine go, for starting over; a remote's projects stay
+        /// until you remove the remote
         #[arg(long, conflicts_with = "project")]
         all: bool,
     },

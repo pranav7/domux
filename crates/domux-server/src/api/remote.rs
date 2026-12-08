@@ -67,11 +67,7 @@ pub fn connect(ctx: &mut Ctx, p: RemoteTargetParams) -> Result<Value, ApiError> 
 /// go. Nothing on the remote changes.
 pub fn remove(ctx: &mut Ctx, p: RemoteTargetParams) -> Result<Value, ApiError> {
     let (panes, events) = ctx.model.remove_remote(&p.host)?;
-    // The task kills its ssh on its own once its queue closes, so nothing waits for it here.
-    drop(ctx.links.drop_link(
-        &p.host,
-        &ApiError::not_found(format!("{} was removed", p.host)),
-    ));
+    ctx.drop_links.push(p.host.clone());
     ctx.events.extend(events);
     ctx.events
         .extend(super::project::reseat_stranded_clients(ctx.model));

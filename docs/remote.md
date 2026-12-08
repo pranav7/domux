@@ -58,6 +58,9 @@ The other commands:
 - `domux remote remove devbox` forgets the remote and takes its projects out of your Navigator.
   Nothing on the remote changes.
 
+`domux project remove --all` lets every project on this machine go. A remote's projects stay
+until you remove the remote with `domux remote remove`.
+
 ### Where domux is on the remote
 
 The link runs `ssh devbox domux link`. An `ssh` command runs in a shell that does not read your
