@@ -10,6 +10,7 @@ pub mod types;
 
 pub use emulator::{
     focus_report, osc7_path, wrap_paste, Emulator, EmulatorConfig, Mode, ScrollbackPos,
+    CLIPBOARD_MAX_BYTES,
 };
 pub use ghostty::GhosttyEmulator;
 pub use key::{Key, KeyAction, KeyEvent, Mods};

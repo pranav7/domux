@@ -23,9 +23,9 @@ pub struct Capabilities {
 /// Bumped when a message shape changes. The server refuses a client with another value.
 /// 3 added `ClientMsg::Mouse` (decision 0014). 4 carries the terminal's palette and the
 /// desktop in the hello, and adds `ClientMsg::Colors` and `ServerMsg::FollowColors` (decision
-/// 0042). 5 adds `ClientMsg::SuperHeld` (decision 0065), and 6 `ClientMsg::Notice` (decision
-/// 0066).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 0042). 5 adds `ClientMsg::SuperHeld` (decision 0065), 6 `ClientMsg::Notice` (decision
+/// 0066), and 7 `ServerMsg::ClipboardFromPane` (decision 0070).
+pub const PROTOCOL_VERSION: u32 = 7;
 /// A frame larger than this is a bug or an attack, never a screen. The value is also what
 /// keeps the two protocols on one socket apart: see `is_control_api_first_byte`.
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
@@ -173,6 +173,9 @@ pub enum ServerMsg {
     Frame(FrameDiff),
     /// Text for the outer terminal's clipboard (copy mode's Enter).
     Clipboard(String),
+    /// Text a program in a pane wrote to the clipboard (decision 0070). The client writes it
+    /// only with OSC 52, and drops it without a word when its terminal does not take OSC 52.
+    ClipboardFromPane(String),
     Bell,
     Detached {
         reason: String,
