@@ -1687,6 +1687,33 @@ impl Model {
         }
     }
 
+    /// Closes each name box whose project or workspace the model no longer holds, as Esc in
+    /// the box would: what it was opened over comes back, and the keys go there or to the pane.
+    ///
+    /// A tree from a machine, `project.remove` and `workspace.delete` can each take the target
+    /// away while its box is open. The box then draws nothing, and left open it would keep the
+    /// keys and save nothing.
+    pub fn close_gone_name_boxes(&mut self) {
+        let gone: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|view| match &view.overlay {
+                Some(Overlay::NameProject(p)) => self.project(p).is_none(),
+                Some(Overlay::NameWorkspace(w)) => self.workspace(w).is_none(),
+                _ => false,
+            })
+            .map(|view| view.id.clone())
+            .collect();
+        for client in gone {
+            let focused = self.client_tab(&client).map(|t| t.focused.clone());
+            if let Some(view) = self.client_mut(&client) {
+                view.pop_overlay();
+                let pane = view.focus_on_pane(focused);
+                view.focus = view.focus_after_pop(pane);
+            }
+        }
+    }
+
     /// Sets the remembered sidebar state and answers with it.
     pub fn set_sidebar_open(&mut self, open: bool) -> bool {
         self.sidebar_open = open;
@@ -3580,6 +3607,47 @@ mod tests {
             !view.sidebar_visible(),
             "a sidebar you hid stays hidden at any width"
         );
+    }
+
+    /// A name box whose project or workspace left the model draws nothing, so it closes and the
+    /// keys go back to what had them. A box whose target stands stays open.
+    #[test]
+    fn close_gone_name_boxes_closes_only_a_box_whose_target_went() {
+        let mut m = Model::new(7);
+        let (kept, ws, _) = m.add_folder_project(PathBuf::from("/x")).unwrap();
+        let (tab, pane, _) = m.create_tab(&ws, PathBuf::from("/x")).unwrap();
+        let (gone, gone_ws, _) = m.add_folder_project(PathBuf::from("/y")).unwrap();
+        let open = |id: &str, under: Option<Overlay>, overlay: Overlay| {
+            let mut view = client(id, &ws, &tab, &pane);
+            view.overlay = under;
+            view.push_overlay(overlay);
+            view.focus = Focus::Region(RegionKind::Overlay);
+            view
+        };
+        m.clients = vec![
+            open("c_0001", None, Overlay::NameProject(gone.clone())),
+            open(
+                "c_0002",
+                Some(Overlay::Switcher),
+                Overlay::NameWorkspace(gone_ws.clone()),
+            ),
+            open("c_0003", None, Overlay::NameProject(kept.clone())),
+        ];
+        m.remove_project(&gone).unwrap();
+
+        m.close_gone_name_boxes();
+
+        let view = |id: &str| m.client(&ClientId(id.into())).unwrap().clone();
+        assert_eq!(view("c_0001").overlay, None);
+        assert_eq!(view("c_0001").focus, Focus::Pane(pane.clone()));
+        assert_eq!(
+            view("c_0002").overlay,
+            Some(Overlay::Switcher),
+            "what the box was opened over comes back"
+        );
+        assert_eq!(view("c_0002").focus, Focus::Region(RegionKind::Switcher));
+        assert_eq!(view("c_0003").overlay, Some(Overlay::NameProject(kept)));
+        assert_eq!(view("c_0003").focus, Focus::Region(RegionKind::Overlay));
     }
 
     #[test]

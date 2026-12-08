@@ -442,7 +442,7 @@ impl Harness {
                 id_seed: 7,
                 platform: self.platform.into(),
                 links: self.links.clone(),
-                home: self.home.clone(),
+                home: Some(self.home.clone()),
             },
         };
         self.server = Some(Server::start(opts).await.expect("server starts"));

@@ -49,7 +49,8 @@ notes, and a missing or empty section stops the release. Versions follow
   server that an upgrade hands over to does not register its directory either, so a server
   with no project still has none after `domux server upgrade`.
 - A line `ssh` prints while a machine connects is no longer shown with the host twice, as in
-  `devbox: devbox: starting`, when the line already starts with the host.
+  `devbox: devbox: starting`, when the line already starts with the host, or with the host
+  without its user for a machine added as `you@devbox`.
 
 ## [0.1.4] - 2026-12-08
 

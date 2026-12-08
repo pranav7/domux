@@ -239,8 +239,9 @@ pub struct CoreDeps {
     pub links: Arc<dyn crate::machine::spawn::LinkSpawner>,
     /// The home directory of the user the server runs as, which a `project.add` path that
     /// starts with `~` is read against (decision 0072). Given rather than read, so a test
-    /// names a directory of its own.
-    pub home: PathBuf,
+    /// names a directory of its own. `None` when `HOME` is unset or empty, and then a path
+    /// that starts with `~` is refused rather than read against `/`.
+    pub home: Option<PathBuf>,
 }
 
 pub struct ServerOptions {

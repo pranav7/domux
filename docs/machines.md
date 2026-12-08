@@ -82,8 +82,10 @@ The other commands:
 `N` in the Navigator gives the project under the cursor a name, in the same name box `n` opens
 for a workspace, and `domux project rename <project> <name>` does the same from a shell. A
 machine's project is renamed on the machine, so both machines show the new name, and it stays
-after a reconnect. An empty name gives the project back the name of its folder. A machine that
-runs domux 0.1.4 cannot rename a project, and domux says so, with the version to install there.
+after a reconnect. An empty name gives the project back the name of its folder. A name that reads
+as a project id, such as `pr_3f2a`, is refused, because the id would find another project first.
+A machine that runs domux 0.1.4 cannot rename a project, and domux says so, with the version to
+install there.
 
 ### Add a project on a machine
 
@@ -106,8 +108,9 @@ The host is the part before the first colon, when no `/` comes before that colon
 machine `a`. To register a local folder whose name has a colon in it, start it with `./`. A
 host that is not one of your machines is refused with a sentence that says how to add it.
 
-A machine that runs domux 0.1.4 cannot read a path that starts with `~`, and domux says so, with
-the version to install there. A full path works on it.
+A machine that runs domux 0.1.4 cannot read a path under its home, such as `devbox:code/app`, and
+domux says so: give the full path, such as `devbox:/home/you/code/app`, or install the version it
+names there.
 
 `X` in the Navigator removes the project under the cursor, on whichever machine holds it, and
 the hint row says so while the Navigator has the focus. `domux project remove --all` lets every

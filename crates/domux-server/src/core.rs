@@ -4394,7 +4394,7 @@ mod tests {
                 id_seed: 7,
                 platform: "macos".into(),
                 links: Arc::new(crate::machine::spawn::FakeLinkSpawner::default()),
-                home: std::env::temp_dir(),
+                home: Some(std::env::temp_dir()),
             },
         };
         let core = Core::new(

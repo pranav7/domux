@@ -62,7 +62,7 @@ pub fn list(ctx: &mut Ctx, _p: domux_core::api::NoParams) -> Result<Value, ApiEr
 /// `machine` never reaches this handler: `forward::route` sends a call that names a machine to
 /// that machine's handler, without the field.
 pub fn add(ctx: &mut Ctx, p: ProjectAddParams) -> Result<Value, ApiError> {
-    let path = full_path(&p.path, &ctx.deps.home).map_err(ApiError::invalid_params)?;
+    let path = full_path(&p.path, ctx.deps.home.as_deref()).map_err(ApiError::invalid_params)?;
     ctx.jobs.push(CoreJob::ReadProject { path });
     ctx.defer_reply = true;
     // Discarded: `defer_reply` means the job's answer is the caller's answer. A key press
@@ -75,7 +75,8 @@ pub fn add(ctx: &mut Ctx, p: ProjectAddParams) -> Result<Value, ApiError> {
 /// cannot be made one.
 ///
 /// `~` alone and `~/...` are read against `home`, the home of the user the server runs as,
-/// which is what every shell means by them (decision 0072). A laptop that registers a folder on
+/// which is what every shell means by them (decision 0072). A server started with no `HOME`
+/// has none, and refuses them. A laptop that registers a folder on
 /// a machine does not know the machine's home, and this is how the machine reads it.
 ///
 /// Three refusals, because a path can fail to be full in three ways that each need their own
@@ -84,17 +85,23 @@ pub fn add(ctx: &mut Ctx, p: ProjectAddParams) -> Result<Value, ApiError> {
 /// guess at. A relative path is refused rather than read against the server's own directory,
 /// which is wherever the command that started it was typed (decision 0041). The CLI makes what
 /// a person types full before it sends it; this is the guard for every other caller.
-fn full_path(path: &str, home: &Path) -> Result<PathBuf, String> {
+fn full_path(path: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
         return Err(
             "project.add needs a path; give the full path of the folder to register".to_string(),
         );
     }
-    if path == "~" {
-        return Ok(home.to_path_buf());
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return Ok(home.join(rest));
+    let under_home = path.strip_prefix("~/");
+    if path == "~" || under_home.is_some() {
+        let Some(home) = home else {
+            return Err(format!(
+                "the server does not know its home directory, so it cannot read {path}; give the full path"
+            ));
+        };
+        return Ok(match under_home {
+            Some(rest) => home.join(rest),
+            None => home.to_path_buf(),
+        });
     }
     if path.starts_with('~') {
         return Err(format!(
@@ -153,6 +160,16 @@ pub fn rename(ctx: &mut Ctx, p: ProjectRenameParams) -> Result<Value, ApiError> 
             .unwrap_or_default();
         return super::workspace::open_name_box(ctx, Overlay::NameProject(project), current);
     };
+    // A name that reads as a project id can never find the project it was given to:
+    // `Model::resolve_project` tries ids before names, so `project remove pr_3f2a` would reach
+    // the project with that id. The grammar rather than the ids held today, for the reason
+    // `workspace.rename` gives for handles.
+    if name.trim().parse::<ProjectId>().is_ok() {
+        return Err(ApiError::invalid_params(format!(
+            "{} is a project id, and an id answers first, so nothing could find this project by that name; pick another",
+            name.trim()
+        )));
+    }
     let events = ctx.model.rename_project(&project, &name)?;
     ctx.events.extend(events);
     ctx.view_dirty = true;
@@ -371,6 +388,9 @@ fn own_projects<'a>(ctx: &'a Ctx) -> impl Iterator<Item = &'a domux_core::model:
 /// client on such a tab moves to that workspace's remembered tab, or its first, and to the
 /// first tab anywhere when the workspace has none.
 ///
+/// A name box open on a project or a workspace that went closes, as Esc in it would
+/// (`Model::close_gone_name_boxes`).
+///
 /// Over the model rather than over a `Ctx`, because `workspace.delete` strands a client the
 /// same way and answers from the core's `Deleted` arm, where there is no `Ctx`. One rule,
 /// one implementation.
@@ -425,6 +445,9 @@ pub fn reseat_stranded_clients(
             Err(e) => tracing::error!("could not seat client {client} on tab {tab}: {}", e.message),
         }
     }
+    // A name box on what went draws nothing and would keep the keys. After the seating, so a
+    // client the seating moved has its tab when the keys go back to its pane.
+    model.close_gone_name_boxes();
     events
 }
 
@@ -479,13 +502,16 @@ mod tests {
 
     #[test]
     fn full_path_reads_a_lone_tilde_as_the_home() {
-        assert_eq!(full_path("~", Path::new(HOME)), Ok(PathBuf::from(HOME)));
+        assert_eq!(
+            full_path("~", Some(Path::new(HOME))),
+            Ok(PathBuf::from(HOME))
+        );
     }
 
     #[test]
     fn full_path_reads_tilde_slash_against_the_home() {
         assert_eq!(
-            full_path("~/code/app", Path::new(HOME)),
+            full_path("~/code/app", Some(Path::new(HOME))),
             Ok(PathBuf::from("/home/me/code/app"))
         );
     }
@@ -493,28 +519,41 @@ mod tests {
     #[test]
     fn full_path_keeps_a_full_path_as_it_is() {
         assert_eq!(
-            full_path("/srv/app", Path::new(HOME)),
+            full_path("/srv/app", Some(Path::new(HOME))),
             Ok(PathBuf::from("/srv/app"))
         );
     }
 
     #[test]
     fn full_path_refuses_tilde_and_a_name() {
-        assert!(full_path("~me/app", Path::new(HOME))
+        assert!(full_path("~me/app", Some(Path::new(HOME)))
             .unwrap_err()
             .starts_with("~me/app starts with ~ and a name"));
     }
 
     #[test]
     fn full_path_refuses_a_relative_path() {
-        assert!(full_path("code/app", Path::new(HOME))
+        assert!(full_path("code/app", Some(Path::new(HOME)))
             .unwrap_err()
             .starts_with("code/app is a relative path"));
     }
 
     #[test]
+    fn full_path_refuses_a_tilde_when_the_server_has_no_home() {
+        for path in ["~", "~/code/app"] {
+            assert_eq!(
+                full_path(path, None),
+                Err(format!(
+                    "the server does not know its home directory, so it cannot read {path}; give the full path"
+                ))
+            );
+        }
+        assert_eq!(full_path("/srv/app", None), Ok(PathBuf::from("/srv/app")));
+    }
+
+    #[test]
     fn full_path_refuses_a_blank_path() {
-        assert!(full_path(" ", Path::new(HOME))
+        assert!(full_path(" ", Some(Path::new(HOME)))
             .unwrap_err()
             .starts_with("project.add needs a path"));
     }

@@ -511,7 +511,10 @@ fn save_project_name(core: &mut Core, client: &ClientId, project: &domux_core::i
             .project(project)
             .map(|p| (p.name.clone(), domux_core::model::folder_name(&p.root))),
     ) else {
-        // The client detached, or the project went away while its box was open.
+        // The project went away while its box was open, which `Model::close_gone_name_boxes`
+        // answers as the model changes. Closed here too, so a box never keeps the keys with
+        // nothing to save.
+        close_top_overlay(core, client);
         return;
     };
     let params = domux_core::api::ProjectRenameParams {
@@ -548,9 +551,11 @@ fn save_name(core: &mut Core, client: &ClientId, workspace: &domux_core::ids::Wo
             .workspace(workspace)
             .map(|w| w.handle.to_string()),
     ) else {
-        // The client detached, or the workspace went away while its box was open. There is
-        // nothing to save and nobody to tell, which is the answer `render::name_box::draw`
-        // gives the same state.
+        // The workspace went away while its box was open, which `Model::close_gone_name_boxes`
+        // answers as the model changes. Closed here too, so a box never keeps the keys with
+        // nothing to save. There is nothing to save and nobody to tell, which is the answer
+        // `render::name_box::draw` gives the same state.
+        close_top_overlay(core, client);
         return;
     };
     let params = domux_core::api::WorkspaceRenameParams {

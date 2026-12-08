@@ -1073,12 +1073,16 @@ impl Core {
 
 /// A line ssh printed, as a toast says it: after the host, unless the line already starts with
 /// it. A ProxyCommand can say the host in front of its own lines, and a toast that said
-/// `devbox: devbox: starting` would say it twice (decision 0072).
+/// `devbox: devbox: starting` would say it twice (decision 0072). A host given as
+/// `you@devbox` is said by such a command as `devbox`, so the part after the last `@`
+/// counts too, and no other word before a colon does.
 fn with_host(host: &str, line: &str) -> String {
-    if line
-        .strip_prefix(host)
-        .is_some_and(|rest| rest.starts_with(':'))
-    {
+    let machine = host.rsplit('@').next().unwrap_or(host);
+    let starts_with = |name: &str| {
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(':'))
+    };
+    if starts_with(host) || starts_with(machine) {
         line.to_string()
     } else {
         format!("{host}: {line}")
@@ -1089,6 +1093,35 @@ fn with_host(host: &str, line: &str) -> String {
 mod tests {
     use super::*;
     use crate::core::tests::*;
+
+    #[test]
+    fn with_host_keeps_a_line_that_starts_with_the_host_after_its_user() {
+        assert_eq!(
+            with_host("you@devbox", "devbox: starting"),
+            "devbox: starting"
+        );
+        assert_eq!(with_host("devbox", "devbox: starting"), "devbox: starting");
+        assert_eq!(
+            with_host("you@devbox", "you@devbox: starting"),
+            "you@devbox: starting"
+        );
+    }
+
+    #[test]
+    fn with_host_puts_the_host_before_any_other_line() {
+        assert_eq!(
+            with_host("you@devbox", "error: refused"),
+            "you@devbox: error: refused"
+        );
+        assert_eq!(
+            with_host("you@devbox", "devboxes: starting"),
+            "you@devbox: devboxes: starting"
+        );
+        assert_eq!(
+            with_host("you@devbox", "you: starting"),
+            "you@devbox: you: starting"
+        );
+    }
 
     /// A core with the machine `devbox` recorded and its link live on attempt 1, as
     /// `link_opened` leaves it.

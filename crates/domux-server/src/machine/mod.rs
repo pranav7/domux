@@ -357,14 +357,27 @@ impl Links {
     /// its live link does not name it. `doing` says what the call does, as in "rename a
     /// project". A link that is not live has no hello to go by, and is refused elsewhere.
     pub fn lacks(&self, host: &str, capability: &str, doing: &str) -> Option<ApiError> {
+        self.lacks_unless(host, capability, doing, None)
+    }
+
+    /// `lacks`, with a way round that works on the machine as it is, such as "give the full
+    /// path", said before the install.
+    pub fn lacks_unless(
+        &self,
+        host: &str,
+        capability: &str,
+        doing: &str,
+        instead: Option<&str>,
+    ) -> Option<ApiError> {
         let runtime = self.runtimes.get(host)?;
         let hello = runtime
             .hello
             .as_ref()
             .filter(|_| runtime.state == LinkState::Live)?;
+        let instead = instead.map(|it| format!("{it}, or ")).unwrap_or_default();
         (!hello.can(capability)).then(|| {
             ApiError::unavailable(format!(
-                "{host} runs {PRODUCT_NAME} {}, which cannot {doing}; install {PRODUCT_NAME} {} there",
+                "{host} runs {PRODUCT_NAME} {}, which cannot {doing}; {instead}install {PRODUCT_NAME} {} there",
                 hello.version,
                 domux_core::VERSION
             ))

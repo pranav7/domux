@@ -248,7 +248,8 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
         }
         // A folder on a machine is registered by the machine's handler, which reads `~` against
         // its own home. An older machine refuses `~` in words about its own rules, so that is
-        // refused here; a full path works there.
+        // refused here, and a full path, which works there, is offered. The CLI writes
+        // `devbox:code/app` as `~/code/app`, so the words are about the home and not about `~`.
         ProjectAdd(p) => {
             let Some(host) = p.machine.as_deref() else {
                 return Ok(Routed::Local);
@@ -257,9 +258,17 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 return Err(not_a_machine(host));
             }
             if p.path.starts_with('~') {
-                let doing = "expand ~ in a project's path";
-                if let Some(refused) = cannot(ctx, Some(host), PROJECT_ADD_HOME, doing) {
-                    return Ok(refused);
+                let full = match p.path.strip_prefix("~/") {
+                    Some(rest) => format!("/home/<you>/{rest}"),
+                    None => "/home/<you>".to_string(),
+                };
+                let instead = format!("give the full path, as {host}:{full}");
+                let doing = "read a path under its home";
+                if let Some(refused) =
+                    ctx.links
+                        .lacks_unless(host, PROJECT_ADD_HOME, doing, Some(&instead))
+                {
+                    return Ok(Routed::Refused(refused));
                 }
             }
             let params = ProjectAddParams {

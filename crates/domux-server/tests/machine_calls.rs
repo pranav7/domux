@@ -9,7 +9,7 @@ use domux_core::api::ErrorCode;
 use domux_core::ids::{PaneId, ProjectId, TabId, WorkspaceId};
 use domux_core::machine::wire::{LinkHello, LINK_VERSION};
 use domux_core::model::agent::AgentKind;
-use domux_core::model::ProjectKind;
+use domux_core::model::{Focus, Overlay, ProjectKind, RowTarget};
 use domux_server::testing::Harness;
 use serde_json::json;
 use std::time::Duration;
@@ -586,6 +586,85 @@ async fn renaming_a_machine_project_renames_it_on_the_machine_and_the_copy_follo
     .await;
 }
 
+/// The machine let go of the project whose name box is open here. The box closes and the keys
+/// go where Esc in the box sends them, rather than staying with a box that draws nothing
+/// (decision 0072).
+#[tokio::test]
+async fn the_name_box_closes_when_the_machine_drops_its_project() {
+    let (mut local, mut machine) = linked().await;
+    let folder = machine.home().join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other = machine
+        .api(
+            "project.add",
+            json!({"path": folder.canonicalize().unwrap().to_str().unwrap()}),
+        )
+        .await
+        .unwrap();
+    let there = other["project"].as_str().unwrap().to_string();
+    wait_for_model(&mut local, "the second project in the copy", |m| {
+        m.local_id(HOST, &there)
+            .is_some_and(|id| m.project(&ProjectId(id)).is_some())
+    })
+    .await;
+    let project = ProjectId(local_of(&local, &there));
+    let workspace = local.model().project(&project).unwrap().workspaces[0]
+        .id
+        .clone();
+    let client = local.client.clone();
+    local.api("sidebar.show", json!({})).await.unwrap();
+    local.key(client.clone(), "C-h").await;
+    let cursor = |h: &Harness| {
+        h.model()
+            .client(&client)
+            .and_then(|v| v.navigator_cursor.clone())
+    };
+    for _ in 0..10 {
+        local.frame(client.clone()).await;
+        if cursor(&local) == Some(RowTarget::Workspace(workspace.clone())) {
+            break;
+        }
+        local.key(client.clone(), "j").await;
+    }
+    assert_eq!(
+        cursor(&local),
+        Some(RowTarget::Workspace(workspace)),
+        "the cursor is on the machine's row"
+    );
+    local.key(client.clone(), "N").await;
+    local
+        .wait_for(
+            client.clone(),
+            |f| f.contains("Name project other"),
+            DEADLINE,
+        )
+        .await;
+    assert_eq!(
+        local.model().client(&client).unwrap().overlay,
+        Some(Overlay::NameProject(project.clone()))
+    );
+
+    machine
+        .api("project.remove", json!({"project": there, "yes": true}))
+        .await
+        .unwrap();
+
+    let model = wait_for_model(&mut local, "the project gone from the copy", |m| {
+        m.project(&project).is_none()
+    })
+    .await;
+    let view = model.client(&client).unwrap();
+    assert_eq!(view.overlay, None, "the box is still open");
+    let pane = model.tab(&view.tab).unwrap().focused.clone();
+    assert_eq!(
+        view.focus,
+        Focus::Pane(pane),
+        "the keys went where Esc in the box sends them"
+    );
+    let frame = local.frame(client.clone()).await;
+    assert!(!frame.contains("Name project"), "{frame}");
+}
+
 /// A machine whose hello does not name `project.rename` is an older build that knows no such
 /// method, so the call is refused here, in words that name the machine's version and the fix.
 #[tokio::test]
@@ -722,7 +801,7 @@ async fn adding_a_tilde_path_on_a_machine_without_the_capability_is_refused_but_
     assert_eq!(
         refused.message,
         format!(
-            "devbox runs domux 0.1.4, which cannot expand ~ in a project's path; install domux {} there",
+            "devbox runs domux 0.1.4, which cannot read a path under its home; give the full path, as devbox:/home/<you>/app, or install domux {} there",
             domux_core::VERSION
         )
     );

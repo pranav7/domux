@@ -1549,6 +1549,32 @@ async fn project_rename_to_a_name_another_project_has_is_allowed() {
     h.stop().await;
 }
 
+/// A name that reads as a project id can never find the project it was given to, because the
+/// resolver tries ids before names, so `project remove pr_3f2a` would reach another project.
+#[tokio::test]
+async fn project_rename_to_a_name_that_reads_as_a_project_id_is_refused() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+
+    let refused = h
+        .api(
+            "project.rename",
+            json!({"project": "proj", "name": " pr_3f2a "}),
+        )
+        .await
+        .expect_err("the name reads as a project id");
+
+    assert_eq!(refused.code, ErrorCode::InvalidParams);
+    assert_eq!(
+        refused.message,
+        "pr_3f2a is a project id, and an id answers first, so nothing could find this project by that name; pick another"
+    );
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["proj"]
+    );
+    h.stop().await;
+}
+
 /// The name is kept in state.json, so a restart keeps it.
 #[tokio::test]
 async fn project_rename_survives_a_restart() {

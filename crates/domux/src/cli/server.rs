@@ -454,7 +454,11 @@ async fn serve(state_dir: PathBuf, args: RunArgs) -> anyhow::Result<()> {
             runner: Arc::new(domux_server::command::RealRunner::default()),
             exec: Arc::new(domux_server::upgrade::RealExec),
             platform: std::env::consts::OS.into(),
-            home: paths::Env::from_process().home,
+            // Not `paths::Env`'s home, which is `/` when `HOME` is unset: a server that read
+            // `~/x` as `/x` would register a folder nobody asked for.
+            home: std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from),
             links: Arc::new(SshSpawner {
                 program: ssh_program(),
             }),
