@@ -4,6 +4,7 @@
 
 use domux_core::api::{ErrorCode, RemoteInfo};
 use domux_core::config::Config;
+use domux_core::model::agent::AgentKind;
 use domux_core::model::{Model, Project};
 use domux_core::remote::wire::{encode, FromRemote, LinkHello, LINK_VERSION};
 use domux_core::remote::{version_mismatch, LinkState};
@@ -570,4 +571,52 @@ async fn a_tree_that_drops_the_tab_a_client_is_on_moves_the_client() {
     let view = model.client(&client).unwrap();
     assert_eq!(view.workspace, ws.id);
     assert_eq!(view.tab, model.workspace(&ws.id).unwrap().tabs[0].id);
+}
+
+/// `agent.list` on this machine names the remote a record was copied from, and the remote's own
+/// list keeps its shape: a record of its own machine carries no `remote` at all.
+#[tokio::test]
+async fn agent_list_on_the_laptop_names_the_remote_and_on_the_remote_does_not() {
+    let (mut local, mut remote) = linked().await;
+    let pane = remote.focused_pane(remote.client.clone());
+    remote
+        .report(
+            pane,
+            AgentKind::Claude,
+            r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#,
+        )
+        .await;
+    wait_for_model(&mut local, "the remote's agent", |m| !m.agents.is_empty()).await;
+
+    let here = local.api("agent.list", json!({})).await.unwrap();
+    let there = remote.api("agent.list", json!({})).await.unwrap();
+
+    assert_eq!(here["agents"].as_array().unwrap().len(), 1, "{here}");
+    assert_eq!(here["agents"][0]["remote"], HOST, "{here}");
+    assert_eq!(there["agents"].as_array().unwrap().len(), 1, "{there}");
+    assert!(
+        there["agents"][0].get("remote").is_none(),
+        "the remote's own record has no remote key: {there}"
+    );
+    assert_eq!(
+        here["agents"][0]["session_id"],
+        there["agents"][0]["session_id"]
+    );
+}
+
+#[tokio::test]
+async fn project_list_names_the_remote_of_a_remote_project() {
+    let (mut local, _remote) = linked().await;
+
+    let list = local.api("project.list", json!({})).await.unwrap();
+
+    let projects = list.as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{list}");
+    let remote: Vec<_> = projects.iter().filter(|p| p["remote"] == HOST).collect();
+    assert_eq!(remote.len(), 1, "one project of devbox: {list}");
+    let here: Vec<_> = projects
+        .iter()
+        .filter(|p| p.get("remote").is_none())
+        .collect();
+    assert_eq!(here.len(), 1, "one project of this machine: {list}");
 }

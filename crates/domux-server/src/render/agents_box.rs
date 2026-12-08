@@ -101,6 +101,12 @@ pub struct AgentEntry {
     /// under (MUX-21). Empty when the model no longer holds the workspace, and a group with an
     /// empty name is drawn with no header rather than a blank one.
     pub project: String,
+    /// The host of the remote the record is a copy of, which its project's header names, or
+    /// `None` for a record of this machine (decision 0069).
+    pub remote: Option<String>,
+    /// Whether that remote's link is not live, which draws the row one dimming step past the
+    /// rest (decision 0069).
+    pub dimmed: bool,
     pub place_with_tab: String,
     pub place_without_tab: String,
     /// `workspace › tab`: what line 2 says under a project header, where the header has
@@ -201,13 +207,15 @@ pub fn rows(theme: &Theme, view: &AgentsView, form: RowForm, width: u16) -> Vec<
         }
         return out;
     }
-    let mut groups: Vec<&str> = Vec::new();
+    // A remote's project is a group apart from this machine's project of the same name.
+    let mut groups: Vec<(&str, Option<&str>)> = Vec::new();
     for a in shown() {
-        if !groups.contains(&a.project.as_str()) {
-            groups.push(&a.project);
+        let group = (a.project.as_str(), a.remote.as_deref());
+        if !groups.contains(&group) {
+            groups.push(group);
         }
     }
-    for project in groups {
+    for (project, remote) in groups {
         // The grammar `projects_box::rows` writes and `filter_rows` rebuilds: a blank before
         // each header but the first, and none under it.
         if !out.is_empty() {
@@ -218,11 +226,15 @@ pub fn rows(theme: &Theme, view: &AgentsView, form: RowForm, width: u16) -> Vec<
             // so it takes no header and no indent rather than a blank one (principle 4).
             0
         } else {
-            out.push(projects_box::header(theme, project, width as usize));
+            let header = projects_box::header(theme, project, remote, width as usize);
+            // Dimmed with the rows under it: every record of a remote shares its link.
+            let dimmed =
+                shown().any(|a| a.project == project && a.remote.as_deref() == remote && a.dimmed);
+            out.push(if dimmed { header.dimmed() } else { header });
             INDENT
         };
         let mut first = true;
-        for a in shown().filter(|a| a.project == project) {
+        for a in shown().filter(|a| a.project == project && a.remote.as_deref() == remote) {
             if !first {
                 out.push(ListRow::blank());
             }
@@ -241,19 +253,11 @@ pub fn rows(theme: &Theme, view: &AgentsView, form: RowForm, width: u16) -> Vec<
 /// its project. A raw span, so it carries no colour of its own and the fill's background is the
 /// only thing it ever shows.
 fn indented(row: ListRow) -> ListRow {
-    let lines = row
-        .lines
-        .into_iter()
-        .map(|line| {
-            let mut spans = vec![Span::raw(" ".repeat(INDENT))];
-            spans.extend(line.spans);
-            Line::from(spans)
-        })
-        .collect();
-    ListRow {
-        lines,
-        ..ListRow::selectable(row.key.unwrap_or_default(), row.filter_text, Vec::new())
-    }
+    row.map_lines(|line| {
+        let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+        spans.extend(line.spans);
+        Line::from(spans)
+    })
 }
 
 /// One agent's row, for a caller that places it itself. `render::projects_box` uses it to put
@@ -272,9 +276,17 @@ pub fn one_row(
     numbers: bool,
 ) -> ListRow {
     if form.nested() {
-        return nested_row(theme, a, view, form, width as usize, numbers);
+        return dimmed_when(a, nested_row(theme, a, view, form, width as usize, numbers));
     }
     row(theme, a, view, form, width)
+}
+
+/// `row`, dimmed when its agent's remote is not live.
+fn dimmed_when(a: &AgentEntry, row: ListRow) -> ListRow {
+    match a.dimmed {
+        true => row.dimmed(),
+        false => row,
+    }
 }
 
 fn row(theme: &Theme, a: &AgentEntry, view: &AgentsView, form: RowForm, width: u16) -> ListRow {
@@ -291,7 +303,10 @@ fn row(theme: &Theme, a: &AgentEntry, view: &AgentsView, form: RowForm, width: u
             );
         }
     }
-    ListRow::selectable(row_key(&a.id), filter_text(a), lines)
+    dimmed_when(
+        a,
+        ListRow::selectable(row_key(&a.id), filter_text(a), lines),
+    )
 }
 
 /// One agent under the workspace it runs in: the arrow, then the name and the activity
@@ -750,6 +765,8 @@ mod tests {
             ),
             workspace: WorkspaceId("w_c3a1".into()),
             project: "audrey-app".into(),
+            remote: None,
+            dimmed: false,
             place_with_tab: "audrey-app › auth cleanup › pr1".into(),
             place_without_tab: "audrey-app › auth cleanup".into(),
             place_in_project: "auth cleanup › pr1".into(),
@@ -781,19 +798,14 @@ mod tests {
         rows(Theme::domux(), v, RowForm::Overlay, width + INDENT as u16)
             .into_iter()
             .filter(|r| r.key.is_some())
-            .map(|r| ListRow {
-                lines: r
-                    .lines
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = line.spans;
-                        if spans.first().is_some_and(|s| s.content == "  ") {
-                            spans.remove(0);
-                        }
-                        Line::from(spans)
-                    })
-                    .collect(),
-                ..ListRow::selectable(r.key.unwrap_or_default(), r.filter_text, Vec::new())
+            .map(|r| {
+                r.map_lines(|line| {
+                    let mut spans = line.spans;
+                    if spans.first().is_some_and(|s| s.content == "  ") {
+                        spans.remove(0);
+                    }
+                    Line::from(spans)
+                })
             })
             .collect()
     }

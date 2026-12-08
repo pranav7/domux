@@ -1314,6 +1314,10 @@ pub struct AgentInfo {
     pub place: String,
     pub started_at: String,
     pub last_activity_at: String,
+    /// The host of the remote the record is a copy of, absent for a record of this machine
+    /// (decision 0069).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2525,11 +2529,21 @@ mod tests {
             place: "audrey-app › workspace-1 › 2".into(),
             started_at: "2026-09-09T12:00:00Z".into(),
             last_activity_at: "2026-09-09T12:05:00Z".into(),
+            remote: None,
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
             r#"{"id":"a_5e21","kind":"claude","name":"auth cleanup","session_id":"s1","state":"working","unseen":false,"recap":"ran the tests","reason":null,"cwd":"/x","pane":"p_1234","workspace":"w_1","project":"pr_1","tab":"t_1","place":"audrey-app › workspace-1 › 2","started_at":"2026-09-09T12:00:00Z","last_activity_at":"2026-09-09T12:05:00Z"}"#
         );
+        // A remote's record names its host, and only a remote's record has the key at all
+        // (decision 0069).
+        let copied = AgentInfo {
+            remote: Some("devbox".into()),
+            ..info.clone()
+        };
+        assert!(serde_json::to_string(&copied)
+            .unwrap()
+            .ends_with(r#""last_activity_at":"2026-09-09T12:05:00Z","remote":"devbox"}"#));
 
         let list = AgentListResult {
             agents: Vec::new(),

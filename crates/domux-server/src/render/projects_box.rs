@@ -9,14 +9,17 @@
 use crate::facts::FactRegistry;
 use crate::render::agents_box::{self, AgentsView, RowForm};
 use crate::render::list_box::{best_match, filter_rows, needs_gap_between, ListRow};
+use crate::render::remote_down;
 use crate::render::theme::color;
 use domux_core::facts::{Fact, FactKey, FactState, FACT_BRANCH, FACT_PR};
 use domux_core::fuzzy::FIELD_SEPARATOR;
 use domux_core::model::{Model, Project, Workspace, WorkspaceHandle};
+use domux_core::remote::LinkState;
 use domux_core::text::{display_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
 
 pub const PROJECTS_TITLE: &str = "Projects";
 /// The same box holding the agents too (decision record 0030).
@@ -47,9 +50,10 @@ pub(crate) const INDENT: usize = 2;
 /// takes (interface spec 5.6).
 const MIN_TITLE_WIDTH: usize = 8;
 
-/// What this surface has room for. `width` is the box's inner width in cells.
+/// What this surface has room for, and what it draws besides the rows' own text. `width` is the
+/// box's inner width in cells.
 #[derive(Debug, Clone, Copy)]
-pub struct Extras {
+pub struct Extras<'a> {
     pub width: usize,
     /// The pull request's title after its number. The sidebar says no; the switcher says
     /// yes.
@@ -62,28 +66,47 @@ pub struct Extras {
     /// client drawn. True unless a surface says otherwise, because the rows are also built for
     /// their keys alone, and the number takes its cells either way (decision record 0065).
     pub numbers: bool,
+    /// Where each remote's link stands, which dims the rows of a remote that is not live
+    /// (decision 0069). `None` dims nothing: the rows are built for their keys alone.
+    pub links: Option<&'a HashMap<String, LinkState>>,
 }
 
-impl Extras {
-    pub fn compact(width: u16) -> Extras {
+impl<'a> Extras<'a> {
+    pub fn compact(width: u16) -> Extras<'a> {
         Extras {
             width: width as usize,
             wide: false,
             numbers: true,
+            links: None,
         }
     }
 
-    pub fn switcher(width: u16) -> Extras {
+    pub fn switcher(width: u16) -> Extras<'a> {
         Extras {
             width: width as usize,
             wide: true,
             numbers: true,
+            links: None,
         }
     }
 
     /// The same, writing the agents' numbers or not.
-    pub fn with_numbers(self, numbers: bool) -> Extras {
+    pub fn with_numbers(self, numbers: bool) -> Extras<'a> {
         Extras { numbers, ..self }
+    }
+
+    /// The same, dimming the rows of each remote `links` does not have live.
+    pub fn with_links(self, links: &'a HashMap<String, LinkState>) -> Extras<'a> {
+        Extras {
+            links: Some(links),
+            ..self
+        }
+    }
+
+    /// Whether `project`'s rows are drawn dimmed.
+    fn dims(&self, project: &Project) -> bool {
+        self.links
+            .is_some_and(|links| remote_down(links, project.remote.as_deref()))
     }
 }
 
@@ -122,18 +145,28 @@ pub fn rows(
     agents: Option<&AgentsView>,
 ) -> Rows {
     let mut projects: Vec<&Project> = model.projects.iter().collect();
-    projects.sort_by_key(|p| p.name.to_lowercase());
+    // A remote's project sorts among this machine's by name, and after this machine's own
+    // project of the same name (decision 0069).
+    projects.sort_by_key(|p| (p.name.to_lowercase(), p.remote.clone()));
     let mut out: Vec<ListRow> = Vec::new();
     for project in projects {
         if !out.is_empty() {
             out.push(ListRow::blank());
         }
-        out.push(header(theme, &project.name, extras.width));
+        // Every row of a remote that is not live, where it always is (decision 0069).
+        let dims = extras.dims(project);
+        let dim = |row: ListRow| if dims { row.dimmed() } else { row };
+        out.push(dim(header(
+            theme,
+            &project.name,
+            project.remote.as_deref(),
+            extras.width,
+        )));
         // No blank after the header, and none between two workspaces that each say one line.
         // `needs_gap_between` is the whole rule, and `filter_rows` rebuilds to the same one.
         let mut first = true;
         for w in project.workspaces.iter() {
-            let row = workspace_row(theme, project, w, facts, filled, extras);
+            let row = dim(workspace_row(theme, project, w, facts, filled, extras));
             if !first
                 && out
                     .last()
@@ -147,7 +180,7 @@ pub fn rows(
             // reorders them, so a row does not move under the reader while a state changes
             // (decision record 0030). No blank between them: they are one block under the
             // workspace they belong to, and a gap would read as a second workspace.
-            out.extend(agent_rows(theme, w, agents, extras));
+            out.extend(agent_rows(theme, w, agents, extras).into_iter().map(dim));
         }
     }
     // The box's own filter, not a second one here: `/` keeps the same rows in the sidebar,
@@ -194,21 +227,39 @@ pub fn rows_at(
     rows(theme, model, facts, filter, Some(&key), extras, agents)
 }
 
+/// What follows a remote project's name in its header, before the host (decision 0069).
+pub const REMOTE_MARK: &str = "⇅";
+
 /// `AUDREY-APP ─────────`: the name in upper case, one space, a rule to the box's edge.
 /// A name too long for the box is shortened like any other (interface spec 5.6), and the
 /// rule then has nothing left to draw.
-pub(crate) fn header(theme: &Theme, name: &str, width: usize) -> ListRow {
-    let label = truncate_with_ellipsis(&format!("{} ", name.to_uppercase()), width);
+///
+/// A remote's project reads `AUDREY-APP ⇅ devbox ───`. The mark and the host are in the same
+/// `dim_text` as the name and not bold, so they read as a note on it, and the host is written
+/// as given, because an ssh name is case sensitive (decision 0069). The name and the mark are
+/// one label to shorten.
+pub(crate) fn header(theme: &Theme, name: &str, remote: Option<&str>, width: usize) -> ListRow {
+    let name = name.to_uppercase();
+    let mark = remote
+        .map(|host| format!(" {REMOTE_MARK} {host}"))
+        .unwrap_or_default();
+    let label = truncate_with_ellipsis(&format!("{name}{mark} "), width);
     let rule = "─".repeat(width.saturating_sub(display_width(&label)));
-    ListRow::header(vec![Line::from(vec![
-        Span::styled(
-            label,
-            Style::default()
-                .fg(color(theme, Role::DimText))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(rule, Style::default().fg(color(theme, Role::Rule))),
-    ])])
+    let dim_text = Style::default().fg(color(theme, Role::DimText));
+    // The name stays bold up to where it ends, or up to the cut when the cut falls inside it.
+    let (bold, plain) = match label.strip_prefix(name.as_str()) {
+        Some(rest) if remote.is_some() => (name.clone(), rest.to_string()),
+        _ => (label.clone(), String::new()),
+    };
+    let mut spans = vec![Span::styled(bold, dim_text.add_modifier(Modifier::BOLD))];
+    if !plain.is_empty() {
+        spans.push(Span::styled(plain, dim_text));
+    }
+    spans.push(Span::styled(
+        rule,
+        Style::default().fg(color(theme, Role::Rule)),
+    ));
+    ListRow::header(vec![Line::from(spans)])
 }
 
 fn workspace_row(
@@ -296,11 +347,7 @@ fn agent_rows(
 
 /// Every line of a row moved in by `INDENT`, the way a workspace moves in under its project.
 fn indented_row(row: ListRow) -> ListRow {
-    let lines = row.lines.into_iter().map(indented).collect();
-    ListRow {
-        lines,
-        ..ListRow::selectable(row.key.unwrap_or_default(), row.filter_text, Vec::new())
-    }
+    row.map_lines(indented)
 }
 
 /// One line moved in by `INDENT`. A raw span rather than a styled one: it carries no colour
@@ -473,4 +520,54 @@ pub fn filled_index(rows: &[ListRow], key: Option<&str>) -> Option<usize> {
 /// The key of the row at `index`, for `list.activate`. A header or a blank has none.
 pub fn key_at(rows: &[ListRow], index: usize) -> Option<String> {
     rows.get(index).and_then(|r| r.key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(row: &ListRow) -> String {
+        row.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    fn bold(span: &Span) -> bool {
+        span.style.add_modifier.contains(Modifier::BOLD)
+    }
+
+    /// The name and the mark are one label to shorten, and only the name is bold, also when
+    /// the cut falls inside it.
+    #[test]
+    fn a_remote_header_is_shortened_as_one_label_with_only_the_name_bold() {
+        let theme = Theme::domux();
+        let whole = header(theme, "audrey-app", Some("devbox"), 30);
+        assert_eq!(text(&whole), "AUDREY-APP ⇅ devbox ──────────");
+        let spans = &whole.lines[0].spans;
+        assert_eq!(spans[0].content, "AUDREY-APP");
+        assert!(bold(&spans[0]));
+        assert_eq!(spans[1].content, " ⇅ devbox ");
+        assert!(!bold(&spans[1]));
+
+        let mark_cut = header(theme, "audrey-app", Some("devbox"), 14);
+        assert_eq!(text(&mark_cut), "AUDREY-APP ⇅ …");
+        assert!(bold(&mark_cut.lines[0].spans[0]));
+        assert!(!bold(&mark_cut.lines[0].spans[1]));
+
+        let name_cut = header(theme, "audrey-app", Some("devbox"), 8);
+        assert_eq!(text(&name_cut), "AUDREY-…");
+        assert!(bold(&name_cut.lines[0].spans[0]));
+    }
+
+    #[test]
+    fn a_host_keeps_its_own_spelling() {
+        let row = header(Theme::domux(), "notes", Some("DevBox-2"), 30);
+        assert!(
+            text(&row).starts_with("NOTES ⇅ DevBox-2 ─"),
+            "{}",
+            text(&row)
+        );
+    }
 }

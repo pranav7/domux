@@ -599,3 +599,63 @@ async fn answer_in_a_pty(
     }
     (text(&output), status)
 }
+
+/// The id of the first pane on the remote scratch server.
+async fn remote_pane(r: &Remotes) -> String {
+    let out = r.remote.run(&["api", "workspace.list"]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let workspaces: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let workspace = workspaces[0]["id"].as_str().unwrap().to_string();
+    let params = serde_json::json!({ "workspace": workspace }).to_string();
+    let out = r.remote.run(&["api", "tab.list", &params]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let tabs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    tabs[0]["focused"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
+    let r = Remotes::start(&[]).await;
+    let added = r.domux(&["remote", "add", HOST]).await;
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let pane = remote_pane(&r).await;
+    let report = serde_json::json!({
+        "pane": pane,
+        "kind": "claude",
+        "payload": {"hook_event_name": "SessionStart", "session_id": "r1"},
+    })
+    .to_string();
+    let reported = r.remote.run(&["api", "agent.report", &report]).await;
+    assert!(reported.status.success(), "{}", text(&reported.stderr));
+
+    // The record reaches the laptop with the next tree.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let out = r.domux(&["peek", "--json"]).await;
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if listed["agents"].as_array().is_some_and(|a| !a.is_empty()) {
+            break listed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the remote's agent never reached the laptop"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(listed["agents"][0]["remote"], HOST, "{listed}");
+
+    let out = r.domux(&["peek"]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    let lines: Vec<&str> = printed.lines().collect();
+    assert!(lines[0].starts_with("• claude  "), "{printed}");
+    assert!(lines[1].starts_with("  claude · "), "{printed}");
+    assert!(lines[1].ends_with(")  ⇅ devbox"), "{printed}");
+    let there = r.remote.run(&["peek"]).await;
+    assert!(
+        !text(&there.stdout).contains('⇅'),
+        "the remote's own record takes no mark: {}",
+        text(&there.stdout)
+    );
+}

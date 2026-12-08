@@ -37,6 +37,7 @@ use domux_core::keymap::Keymap;
 use domux_core::model::layout::solve;
 use domux_core::model::{ClientView, Focus, Model, Overlay, RowTarget, SIDEBAR_WIDTH};
 use domux_core::proto::CursorState;
+use domux_core::remote::LinkState;
 use domux_term::{Emulator, Size};
 use ratatui::buffer::Buffer;
 use std::collections::HashMap;
@@ -83,6 +84,16 @@ pub struct RenderInput<'a> {
     /// `[terminal] dim_unfocused`: the percentage to mix inactive pane and sidebar content
     /// toward the terminal's background (decision record 0064). 0 is off.
     pub dim_unfocused: u8,
+    /// Where each remote's link stands, by host. A remote with no entry has not been tried since
+    /// the server started (decision 0069).
+    pub links: &'a HashMap<String, LinkState>,
+}
+
+/// Whether `remote`, a project's or an agent's, names a remote whose link is not live. A remote
+/// with no state yet is not live, so its rows are dimmed from the first frame; a project of this
+/// machine never is (decision 0069).
+pub fn remote_down(links: &HashMap<String, LinkState>, remote: Option<&str>) -> bool {
+    remote.is_some_and(|host| links.get(host) != Some(&LinkState::Live))
 }
 
 /// The one line a list of notes prints as, or `None` when there is nothing to say.
@@ -124,6 +135,20 @@ impl<'a> RenderInput<'a> {
         match self.navigator {
             true => self.view.navigator_cursor.as_ref().map(|c| c.as_str()),
             false => self.view.projects_cursor.as_ref().map(|w| w.as_str()),
+        }
+    }
+
+    /// The step that dims a remote whose link is not live, over any dimming the region already
+    /// has: `dim_unfocused`, or its default when that is off, so a down remote still reads as
+    /// down with the unfocused dimming turned off (decision 0069).
+    pub fn remote_dim(&self) -> dim::Dim<'a> {
+        let percent = match self.dim_unfocused {
+            0 => domux_core::config::DIM_UNFOCUSED,
+            percent => percent,
+        };
+        dim::Dim {
+            percent,
+            colors: &self.view.caps.colors,
         }
     }
 
@@ -480,6 +505,16 @@ fn draw_boxes(
     buf: &mut Buffer,
 ) -> Option<CursorState> {
     let focused_pane = input.focused_pane();
+    // A remote whose link is not live keeps its last screen, one dimming step past the rest; the
+    // border keeps its colours, because the focus did not move (decision 0069).
+    let down = remote_down(
+        input.links,
+        input
+            .model
+            .workspace_of_tab(&tab.id)
+            .and_then(|w| input.model.project_of_workspace(&w.id))
+            .and_then(|p| p.remote.as_deref()),
+    );
     let mut boxes: Vec<_> = solve(&tab.layout, area, tab.zoomed.as_ref())
         .into_iter()
         .filter_map(|(pane_id, rect)| {
@@ -524,6 +559,9 @@ fn draw_boxes(
         render_grid(&rt.grid, selection.as_ref(), inner, buf);
         if pane_id != &tab.focused {
             dim::dim(buf, inner, input.dim_unfocused, &input.view.caps.colors);
+        }
+        if down {
+            input.remote_dim().apply(buf, inner);
         }
         if *focused {
             let c = match copy {

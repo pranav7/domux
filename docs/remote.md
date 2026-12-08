@@ -1,0 +1,101 @@
+# Remotes
+
+A remote is the domux server on another machine that you reach with `ssh`. Once you add one, its
+projects show up in your Navigator, switcher, agents overlay and `domux peek` next to your own,
+and its agents sit under their workspaces as yours do. Decision record
+[0069](decisions/0069-a-machine-reached-over-ssh-joins-the-navigator.md) says why it works the
+way it does.
+
+A remote project is drawn as a project, in its place by name, with `⇅` and the host after its
+name:
+
+```
+AUDREY ─────────────────────
+  main
+AUDREY ⇅ devbox ────────────
+  main
+  └ claude ◉
+```
+
+The host is written as you gave it to `ssh`. `domux agent list` and `domux peek` name the
+remote too: a remote's agent ends its second line with `⇅ devbox`, and `--json` gives it a
+`remote` field. The remote's own `domux agent list` does not change.
+
+## Add a remote
+
+```sh
+domux remote add devbox
+```
+
+`devbox` is the name you give `ssh`, so an entry in `~/.ssh/config` works, with its user, key,
+jump host and ProxyCommand. domux runs the system `ssh` and has no ssh settings of its own.
+
+`remote add` connects once while you watch, prints what `ssh` prints, and records the remote when
+the far end answers with a domux it can link to:
+
+```
+Added devbox: 2 projects
+```
+
+When the far end has no domux, or one too old for the link, `remote add` prints the install line,
+with this build's version, and asks before it runs it over `ssh`:
+
+```
+devbox has no domux this build can link to. This installs domux 0.1.4 there:
+curl -fsSL https://domux.dev/install.sh | DOMUX_VERSION=v0.1.4 sh
+Install it now? [y/N]
+```
+
+Nothing else installs, upgrades or restarts anything on a remote. Run `remote add` again for a
+remote you added before, for example when `remote list` says its domux is too old: it checks the
+remote again, offers the install when one is needed, and connects.
+
+The other commands:
+
+- `domux remote list` prints each remote with its state and its projects, and under a remote
+  that is down, the last line `ssh` printed.
+- `domux remote connect devbox` connects now, while you watch, rather than at the next retry.
+- `domux remote remove devbox` forgets the remote and takes its projects out of your Navigator.
+  Nothing on the remote changes.
+
+### Where domux is on the remote
+
+The link runs `ssh devbox domux link`. An `ssh` command runs in a shell that does not read your
+login profile, so `~/.local/bin`, where the installer puts domux, is often not on its `PATH`.
+When `domux` is not found, `remote add` tries `~/.local/bin/domux` and records the one that
+answered. `remote list --json` shows it as `command`.
+
+## When a link drops
+
+A link is `connecting`, `live` or `down`. When it is down, the remote's rows stay where they
+were, with the states they had last, and are drawn dimmed one step more than the rest of the
+Navigator. Its panes keep their last screen, dimmed the same way. When the link is live again,
+they are drawn at full strength.
+
+domux tries again by itself, after 2 seconds at first and then less often, up to every 2
+minutes. A live link that ends is tried again at once.
+
+### Do not wake a stopped machine
+
+When domux tries again by itself, `ssh` runs with `DOMUX_BACKGROUND_RECONNECT=1` in its
+environment. `remote add`, `remote connect` and anything else you start yourself run `ssh`
+without it. A ProxyCommand can read it to leave a stopped machine stopped until you ask for it:
+
+```
+Host devbox
+  ProxyCommand sh -c 'if [ -n "$DOMUX_BACKGROUND_RECONNECT" ] && ! devbox-is-running; then echo "devbox: stopped, not starting it" >&2; exit 1; fi; exec devbox-start-and-connect %h %p'
+```
+
+`devbox-is-running` and `devbox-start-and-connect` stand for your own commands. The line the
+ProxyCommand prints last is what `domux remote list` shows under the remote.
+
+## Another ssh
+
+`DOMUX_SSH` names the program domux runs in place of `ssh`. The server reads it when it starts,
+and `remote add` reads it when it runs. It gets the arguments `ssh` would get.
+
+## Not there yet
+
+- Pasting an image into an agent on a remote.
+- A command that upgrades a remote's domux.
+- Any way to reach a remote other than `ssh`.

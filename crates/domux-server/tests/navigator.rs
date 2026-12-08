@@ -7,13 +7,17 @@
 
 mod support;
 
-use domux_core::config::Config;
-use domux_core::ids::PaneId;
+use domux_core::config::{Config, DIM_UNFOCUSED};
+use domux_core::ids::{ClientId, PaneId};
 use domux_core::model::agent::AgentKind;
 use domux_core::model::{Focus, Overlay, RegionKind, RowTarget};
-use domux_server::testing::{row, Harness};
-use domux_term::MouseAction;
-use ratatui::style::Color;
+use domux_core::proto::Capabilities;
+use domux_core::theme::{mix, Desktop, Role, Theme};
+use domux_server::render::theme::color;
+use domux_server::testing::{row, Harness, HarnessOptions, RISTRETTO};
+use domux_term::{MouseAction, Rgb};
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier};
 use serde_json::json;
 use std::time::Duration;
 
@@ -458,4 +462,233 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
         f.contains("└ claude"),
         "the recap is a line of the agent's own row:\n{f}"
     );
+}
+
+const DEVBOX: &str = "devbox";
+
+/// The header of the remote project, as the Navigator draws it.
+const REMOTE_HEADER: &str = "AUDREY-APP ⇅ devbox ─";
+
+const REMOTE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
+
+/// A remote harness whose one project is `audrey-app`, and a local harness at 120 columns linked
+/// to it as `devbox`, with the copy in the local model (decision 0069). The directory holds the
+/// remote's project, so it lives as long as the test.
+async fn linked_to_devbox() -> (Harness, Harness, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = HarnessOptions::new(Config::default(), 80, 24);
+    opts.project_root = Some(dir.path().join("audrey-app"));
+    let remote = Harness::start_with(opts).await;
+    let mut local = Harness::start(Config::default(), 120, 24).await;
+    local.link_to(&remote, DEVBOX).await;
+    (local, remote, dir)
+}
+
+/// A client on a terminal that answered its colours, so dimming mixes them rather than drawing
+/// them faint, with the sidebar shown.
+async fn client_with_colours(h: &mut Harness) -> ClientId {
+    let client = h
+        .attach_with(
+            120,
+            24,
+            Capabilities {
+                truecolor: true,
+                colors: RISTRETTO,
+                ..Capabilities::default()
+            },
+            Desktop::Unknown,
+        )
+        .await;
+    h.api("sidebar.show", json!({"client": client.as_str()}))
+        .await
+        .unwrap();
+    client
+}
+
+/// The column of the first cell of `needle` on screen row `y` of `buf`.
+fn col_in(buf: &Buffer, y: usize, needle: &str) -> u16 {
+    let line: String = (0..buf.area.width)
+        .map(|x| buf[(x, y as u16)].symbol().to_string())
+        .collect();
+    let at = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("no {needle:?} on row {y}: {line:?}"));
+    line[..at].chars().count() as u16
+}
+
+/// The foreground of the first cell of `needle` on screen row `y`, as a colour value.
+fn fg_of(buf: &Buffer, y: usize, needle: &str) -> Rgb {
+    match buf[(col_in(buf, y, needle), y as u16)].fg {
+        Color::Rgb(r, g, b) => Rgb { r, g, b },
+        other => panic!("{needle:?} on row {y} has no colour value: {other:?}"),
+    }
+}
+
+/// The remote's state as `remote.list` gives it, once it is `state`.
+async fn wait_for_link(h: &mut Harness, state: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let list = h.api("remote.list", json!({})).await.unwrap();
+        if list[0]["state"] == state {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the link never went {state}: {list}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A remote project is drawn as a project: among the others by name, its upper case name in the
+/// header's bold `dim_text`, then `⇅` and the host as written, in `dim_text` and not bold.
+#[tokio::test]
+async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
+    let (mut local, _remote, _dir) = linked_to_devbox().await;
+    local.api("sidebar.show", json!({})).await.unwrap();
+    let f = local
+        .wait_for(local.client.clone(), |f| f.contains(REMOTE_HEADER), WAIT)
+        .await;
+
+    let remote = row_with(&f, REMOTE_HEADER);
+    let here = row_with(&f, "PROJ ─");
+    assert!(remote < here, "audrey-app sorts before proj:\n{f}");
+    assert!(
+        !row(&f, here).contains('⇅'),
+        "a project of this machine takes no mark:\n{f}"
+    );
+    let main = row_with(&f, "  main");
+    assert_eq!(
+        main,
+        remote + 1,
+        "the remote's workspace sits under it:\n{f}"
+    );
+    assert!(
+        !row(&f, main).contains(DEVBOX),
+        "the mark is on the project row only:\n{f}"
+    );
+
+    let buf = local.buffer(&local.client);
+    let name = col_in(&buf, remote, "AUDREY-APP");
+    let mark = col_in(&buf, remote, "⇅");
+    let y = remote as u16;
+    let dim_text = color(Theme::domux(), Role::DimText);
+    assert_eq!(buf[(name, y)].fg, dim_text, "{f}");
+    assert!(buf[(name, y)].modifier.contains(Modifier::BOLD), "{f}");
+    for x in mark..mark + "⇅ devbox".chars().count() as u16 {
+        assert_eq!(buf[(x, y)].fg, dim_text, "column {x} of the mark:\n{f}");
+        assert!(
+            !buf[(x, y)].modifier.contains(Modifier::BOLD),
+            "column {x} of the mark is bold:\n{f}"
+        );
+    }
+}
+
+/// A remote whose link is down keeps its rows where they were, and draws its header, its
+/// workspaces and its agents one dimming step past the rest of the Navigator.
+#[tokio::test]
+async fn a_remote_that_is_down_draws_its_rows_dimmed_where_they_were() {
+    let (mut local, mut remote, _dir) = linked_to_devbox().await;
+    let pane = remote.focused_pane(remote.client.clone());
+    remote.report(pane, AgentKind::Claude, REMOTE_STARTS).await;
+    let client = client_with_colours(&mut local).await;
+    let before = local
+        .wait_for(client.clone(), |f| f.contains("└ claude"), WAIT)
+        .await;
+    let header = row_with(&before, REMOTE_HEADER);
+    let agent = row_with(&before, "└ claude");
+    let here = row_with(&before, "PROJ ─");
+    let live = local.buffer(&client);
+    assert_eq!(
+        fg_of(&live, header, "AUDREY-APP"),
+        fg_of(&live, here, "PROJ"),
+        "a live remote is drawn as a local project is:\n{before}"
+    );
+
+    local.links.refuse(
+        DEVBOX,
+        &["ssh: connect to host devbox port 22: Connection refused"],
+    );
+    remote.stop().await;
+    wait_for_link(&mut local, "down").await;
+    let after = local.frame(client.clone()).await;
+
+    assert_eq!(row_with(&after, REMOTE_HEADER), header, "{after}");
+    assert_eq!(row_with(&after, "└ claude"), agent, "{after}");
+    assert_eq!(row_with(&after, "PROJ ─"), here, "{after}");
+    let down = local.buffer(&client);
+    let ground = RISTRETTO.bg.unwrap();
+    let one_more = |c: Rgb| mix(c, ground, DIM_UNFOCUSED, 100);
+    assert_eq!(
+        fg_of(&down, header, "AUDREY-APP"),
+        one_more(fg_of(&down, here, "PROJ")),
+        "the header:\n{after}"
+    );
+    assert_eq!(
+        fg_of(&down, header + 1, "main"),
+        one_more(fg_of(&live, header + 1, "main")),
+        "the workspace row:\n{after}"
+    );
+    assert_eq!(
+        fg_of(&down, agent, "claude"),
+        one_more(fg_of(&live, agent, "claude")),
+        "the agent row:\n{after}"
+    );
+    assert_eq!(
+        fg_of(&down, here, "PROJ"),
+        fg_of(&live, here, "PROJ"),
+        "this machine's project is drawn as it was:\n{after}"
+    );
+}
+
+/// A remote's agents are its own records, copied over the link, and each sits under the remote
+/// workspace it runs in.
+#[tokio::test]
+async fn a_remote_agent_draws_under_its_workspace_in_the_navigator() {
+    let (mut local, mut remote, _dir) = linked_to_devbox().await;
+    let pane = remote.focused_pane(remote.client.clone());
+
+    remote.report(pane, AgentKind::Claude, REMOTE_STARTS).await;
+
+    local.api("sidebar.show", json!({})).await.unwrap();
+    let f = local
+        .wait_for(local.client.clone(), |f| f.contains("└ claude"), WAIT)
+        .await;
+    let header = row_with(&f, REMOTE_HEADER);
+    let agent = row_with(&f, "└ claude");
+    assert_eq!(agent, header + 2, "under the remote's main:\n{f}");
+    assert!(row(&f, agent - 1).contains("  main"), "{f}");
+    assert!(agent < row_with(&f, "PROJ ─"), "{f}");
+    let model = local.model();
+    assert_eq!(model.agents.len(), 1);
+    assert_eq!(model.agents[0].remote.as_deref(), Some(DEVBOX));
+}
+
+/// The bar names a remote's place with the mark its header carries.
+#[tokio::test]
+async fn the_bar_names_a_remote_place_with_its_mark() {
+    let (mut local, _remote, _dir) = linked_to_devbox().await;
+    let model = local.model();
+    let remote_ws = model
+        .projects
+        .iter()
+        .find(|p| p.remote.as_deref() == Some(DEVBOX))
+        .unwrap()
+        .workspaces[0]
+        .id
+        .clone();
+
+    local
+        .api("workspace.focus", json!({"workspace": remote_ws}))
+        .await
+        .unwrap();
+
+    let f = local
+        .wait_for(
+            local.client.clone(),
+            |f| row(f, 0).contains("audrey-app ⇅ devbox › main"),
+            WAIT,
+        )
+        .await;
+    assert!(!row(&f, 0).contains("proj ›"), "{f}");
 }

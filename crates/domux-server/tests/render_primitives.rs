@@ -403,6 +403,7 @@ fn a_larger_client_on_the_tab_never_pushes_a_box_past_this_client_s_buffer() {
         navigator: false,
         theme: domux_core::theme::Theme::domux(),
         dim_unfocused: 0,
+        links: &HashMap::new(),
     });
     assert_eq!(buffer.area, Rect::new(0, 0, 40, 10));
     assert_eq!(
@@ -450,6 +451,7 @@ fn a_smaller_client_on_the_tab_shortens_the_box_and_leaves_the_rest_blank() {
         navigator: false,
         theme: domux_core::theme::Theme::domux(),
         dim_unfocused: 0,
+        links: &HashMap::new(),
     });
     let top = row(&buffer, 1);
     assert_eq!(top.chars().nth(39), Some('┐'), "{top:?}");
@@ -531,6 +533,7 @@ fn a_wide_grapheme_in_a_tab_name_leaves_no_hole_in_the_top_bar() {
         navigator: false,
         theme: domux_core::theme::Theme::domux(),
         dim_unfocused: 0,
+        links: &HashMap::new(),
     });
     let mantle = ratatui::style::Color::Rgb(0x18, 0x18, 0x25);
     let wide = (0..120u16)
@@ -545,5 +548,91 @@ fn a_wide_grapheme_in_a_tab_name_leaves_no_hole_in_the_top_bar() {
         buffer[(wide + 1, 0u16)].bg,
         mantle,
         "and the cell under its second half, which `put_within` had reset"
+    );
+}
+
+/// A remote's pane keeps its last screen while its link is not live, one dimming step past the
+/// other panes, and its box keeps its colours because the focus did not move (decision 0069).
+#[test]
+fn a_pane_of_a_remote_that_is_not_live_is_dimmed_one_step_more() {
+    use domux_core::model::ClientView;
+    use domux_core::proto::Capabilities;
+    use domux_core::remote::LinkState;
+    use domux_core::theme::mix;
+    use domux_server::pane::{new_pane_emulator, HandedOver, PaneRuntime};
+    use domux_server::render::{compose, RenderInput};
+    use domux_server::testing::RISTRETTO;
+    use std::collections::HashMap;
+
+    let (mut model, tab) = model_with_clients(&[("c_one", Size { cols: 60, rows: 20 })]);
+    model.projects[0].remote = Some("devbox".into());
+    let pane = model.tab(&tab).unwrap().focused.clone();
+    let (fg, bg) = (RISTRETTO.fg.unwrap(), RISTRETTO.bg.unwrap());
+    let emulator = new_pane_emulator(Size { cols: 58, rows: 17 }, 100, fg, bg).unwrap();
+    let mut runtime = PaneRuntime::new(pane.clone(), emulator, Box::new(HandedOver));
+    runtime.feed(b"x");
+    runtime.snapshot();
+    let panes = HashMap::from([(pane, runtime)]);
+    let view = ClientView {
+        caps: Capabilities {
+            truecolor: true,
+            colors: RISTRETTO,
+            ..Capabilities::default()
+        },
+        ..model
+            .client(&domux_core::ids::ClientId("c_one".into()))
+            .unwrap()
+            .clone()
+    };
+    let agents = domux_server::render::agents_box::AgentsView::empty(chrono::Local::now());
+    let facts = domux_server::facts::FactRegistry::new();
+    let keymap = domux_core::keymap::Keymap::defaults();
+    let draw = |links: &HashMap<String, LinkState>, dim_unfocused: u8| {
+        compose(&RenderInput {
+            model: &model,
+            facts: &facts,
+            panes: &panes,
+            agents: &agents,
+            view: &view,
+            keymap: &keymap,
+            now: chrono::Local::now(),
+            config_error: None,
+            hint: None,
+            notes: &[],
+            stay_awake: false,
+            toast: None,
+            navigator: false,
+            theme: domux_core::theme::Theme::domux(),
+            dim_unfocused,
+            links,
+        })
+        .0
+    };
+
+    let live = draw(
+        &HashMap::from([("devbox".to_string(), LinkState::Live)]),
+        30,
+    );
+    let down = draw(&HashMap::new(), 30);
+    // With the unfocused dimming off, a down remote still takes the default step.
+    let down_without_dimming = draw(&HashMap::new(), 0);
+
+    assert_eq!(live[(1, 2)].symbol(), "x", "{:?}", row(&live, 2));
+    assert_eq!(
+        live[(1, 2)].fg,
+        ratatui::style::Color::Reset,
+        "the focused pane is not dimmed"
+    );
+    let step = mix(fg, bg, 30, 100);
+    assert_eq!(down[(1, 2)].symbol(), "x");
+    assert_eq!(
+        down[(1, 2)].fg,
+        ratatui::style::Color::Rgb(step.r, step.g, step.b)
+    );
+    assert_eq!(down[(0, 1)], live[(0, 1)], "the box keeps its colours");
+    assert_eq!(
+        down_without_dimming[(1, 2)].fg,
+        down[(1, 2)].fg,
+        "dim_unfocused 0 dims a down remote by the default step"
     );
 }

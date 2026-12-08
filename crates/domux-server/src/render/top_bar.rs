@@ -142,12 +142,14 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
 /// workspace is gone, which is when the bar draws nothing at all.
 pub fn location_label(input: &RenderInput) -> Option<String> {
     let ws = input.model.workspace(&input.view.workspace)?;
-    let project = input
-        .model
-        .project_of_workspace(&ws.id)
-        .map(|p| p.name.as_str())
-        .unwrap_or("");
-    Some(format!(" {project} › {} ", ws.display_name()))
+    let project = input.model.project_of_workspace(&ws.id);
+    let name = project.map(|p| p.name.as_str()).unwrap_or("");
+    // A remote's project names its host, as its header in the Navigator does (decision 0069).
+    let mark = project
+        .and_then(|p| p.remote.as_deref())
+        .map(|host| format!(" {} {host}", crate::render::projects_box::REMOTE_MARK))
+        .unwrap_or_default();
+    Some(format!(" {name}{mark} › {} ", ws.display_name()))
 }
 
 /// This client's tab row. The full-width bar draws it, the row on the panes draws it, and the

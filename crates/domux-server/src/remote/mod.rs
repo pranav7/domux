@@ -123,6 +123,14 @@ impl Links {
             .map_or(LinkState::Down, |runtime| runtime.state)
     }
 
+    /// Every remote's state, by host, for a frame: a remote with no entry has not been tried.
+    pub fn states(&self) -> HashMap<String, LinkState> {
+        self.runtimes
+            .iter()
+            .map(|(host, runtime)| (host.clone(), runtime.state))
+            .collect()
+    }
+
     pub fn last_line(&self, host: &str) -> Option<&str> {
         self.runtimes.get(host)?.last_line.as_deref()
     }

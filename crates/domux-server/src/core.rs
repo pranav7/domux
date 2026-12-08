@@ -1959,7 +1959,8 @@ impl Core {
         question: impl FnOnce(&RenderInput) -> R,
     ) -> Option<R> {
         let now = self.deps.clock.now();
-        let agents = agents_view(&self.model, &self.facts, &mut self.agents, now);
+        let links = self.links.states();
+        let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         let view = self.model.client(client)?;
         let input = RenderInput {
             model: &self.model,
@@ -1977,6 +1978,7 @@ impl Core {
             navigator: self.config.config.navigator.enabled,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: self.config.config.terminal.dim_unfocused,
+            links: &links,
         };
         Some(question(&input))
     }
@@ -4016,7 +4018,8 @@ impl Core {
         // One view for every client on this server: the agent list is the same list
         // wherever it is drawn, and the glyph is the core's frame, not each client's.
         let now = self.deps.clock.now();
-        let agents = agents_view(&self.model, &self.facts, &mut self.agents, now);
+        let links = self.links.states();
+        let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         for view in self.model.clients.clone() {
             let Some(conn) = self.clients.get_mut(&view.id) else {
                 continue;
@@ -4045,6 +4048,7 @@ impl Core {
                 navigator: self.config.config.navigator.enabled,
                 theme,
                 dim_unfocused: self.config.config.terminal.dim_unfocused,
+                links: &links,
             };
             let (buffer, cursor) = render::compose(&input);
             conn.queue_frame(buffer, cursor);
@@ -4447,6 +4451,7 @@ pub(crate) fn agents_view(
     model: &Model,
     facts: &FactRegistry,
     state: &mut crate::agents::AgentsState,
+    links: &HashMap<String, domux_core::remote::LinkState>,
     now: DateTime<Local>,
 ) -> crate::render::agents_box::AgentsView {
     use crate::render::agents_box::{AgentEntry, AgentsView};
@@ -4484,6 +4489,8 @@ pub(crate) fn agents_view(
             recap: a.recap.clone(),
             workspace: a.workspace.clone(),
             project: crate::agents::context::project_of(model, a),
+            remote: a.remote.clone(),
+            dimmed: crate::render::remote_down(links, a.remote.as_deref()),
             place_with_tab: crate::agents::context::place_of(model, a),
             place_without_tab: crate::agents::context::place_without_tab(model, a),
             place_in_project: crate::agents::context::place_in_project(model, a),
@@ -6804,7 +6811,13 @@ mod tests {
     /// the pool turns on, and it is the same function.
     fn drawn(core: &mut Core) -> crate::render::agents_box::AgentsView {
         let now = core.deps.clock.now();
-        agents_view(&core.model, &core.facts, &mut core.agents, now)
+        agents_view(
+            &core.model,
+            &core.facts,
+            &mut core.agents,
+            &core.links.states(),
+            now,
+        )
     }
 
     /// A core and the pane its implicit workspace starts with, for a hook to report from.

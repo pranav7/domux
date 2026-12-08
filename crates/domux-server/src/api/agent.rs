@@ -172,6 +172,7 @@ pub fn info_for(model: &Model, a: &Agent) -> AgentInfo {
         place: context::place_of(model, a),
         started_at: a.started_at.clone(),
         last_activity_at: a.last_activity_at.clone(),
+        remote: a.remote.clone(),
     }
 }
 
