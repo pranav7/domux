@@ -34,8 +34,10 @@ pub struct ServedLink {
     pub tx: mpsc::Sender<FromRemote>,
     /// Whether the local side's hello has arrived. Nothing but our own hello goes out before.
     pub hello_seen: bool,
-    /// The sequence number of the last call dispatched from this link, which the next tree
-    /// carries as `through`.
+    /// The highest sequence number of a call from this link whose reply is queued or sent,
+    /// which the next tree carries as `through`. It moves when the reply is queued rather than
+    /// when the call is dispatched, because a handler that defers its answer changes the model
+    /// only when its job finishes: the tree in the reply's slot is the first that holds it.
     pub through: u64,
     /// The last tree sent, encoded with `through` at 0, so a tree that differs from it only in
     /// its call number is not sent again.
@@ -146,9 +148,12 @@ impl Served {
         }
     }
 
-    /// Queues a call's reply for the link's next slot.
+    /// Queues a call's reply for the link's next slot, and moves the link's `through` to the
+    /// call, so the tree in that slot says it holds the call's result. A deferred call can
+    /// finish after a later one, and `through` never moves back.
     pub fn reply(&mut self, id: ServedId, reply: LinkReply) {
         if let Some(link) = self.links.get_mut(&id) {
+            link.through = link.through.max(reply.seq);
             link.replies.push(reply);
         }
     }
@@ -414,7 +419,6 @@ mod tests {
         let mut served = Served::default();
         let t0 = Instant::now();
         let (id, mut rx) = live(&mut served, t0);
-        served.links.get_mut(&id).unwrap().through = 4;
         served.reply(id, reply(4));
         let changed = tree_with(2);
         served.slot(&changed, t0 + Duration::from_millis(10));
@@ -438,10 +442,50 @@ mod tests {
         let mut served = Served::default();
         let t0 = Instant::now();
         let (id, mut rx) = live(&mut served, t0);
-        served.links.get_mut(&id).unwrap().through = 9;
         served.reply(id, reply(9));
         served.slot(&tree_with(1), t0 + TREE_INTERVAL);
         assert_eq!(kinds(&sent(&mut rx)), ["reply"]);
+    }
+
+    /// A deferred call has been dispatched and its job is still running when something else
+    /// changes the tree: that tree does not hold the call's result, so it does not claim it.
+    #[test]
+    fn a_tree_sent_before_a_deferred_reply_does_not_claim_its_call() {
+        let mut served = Served::default();
+        let t0 = Instant::now();
+        let (id, mut rx) = live(&mut served, t0);
+
+        served.slot(&tree_with(2), t0 + TREE_INTERVAL);
+        let msgs = sent(&mut rx);
+        let [FromRemote::Tree(before)] = msgs.as_slice() else {
+            panic!("expected one tree: {:?}", kinds(&msgs));
+        };
+        assert_eq!(before.through, 0);
+
+        served.reply(id, reply(1));
+        served.slot(&tree_with(3), t0 + TREE_INTERVAL * 2);
+        let msgs = sent(&mut rx);
+        assert_eq!(kinds(&msgs), ["tree", "reply"]);
+        let FromRemote::Tree(after) = &msgs[0] else {
+            unreachable!()
+        };
+        assert_eq!(after.through, 1);
+    }
+
+    #[test]
+    fn a_reply_from_an_earlier_call_does_not_move_through_back() {
+        let mut served = Served::default();
+        let t0 = Instant::now();
+        let (id, mut rx) = live(&mut served, t0);
+        served.reply(id, reply(2));
+        served.reply(id, reply(1));
+        served.slot(&tree_with(2), t0 + TREE_INTERVAL);
+        let msgs = sent(&mut rx);
+        assert_eq!(kinds(&msgs), ["tree", "reply", "reply"]);
+        let FromRemote::Tree(tree) = &msgs[0] else {
+            unreachable!()
+        };
+        assert_eq!(tree.through, 2);
     }
 
     #[test]

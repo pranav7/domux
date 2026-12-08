@@ -2096,6 +2096,9 @@ impl Core {
         if !served.hello_seen {
             if let FromLocal::Hello(hello) = msg {
                 if self.served.hello(link, &hello) {
+                    // The first tree says which panes hold their keys, rather than waiting a
+                    // tick to say it.
+                    self.refresh_holds();
                     self.serve_trees();
                 }
             }
@@ -2112,10 +2115,11 @@ impl Core {
     /// client. The reply goes out after the tree that holds its change, so a handler that
     /// defers its answer has it brought back through the core.
     fn served_call(&mut self, link: ServedId, call: LinkCall) {
-        let Some(served) = self.served.links.get_mut(&link) else {
+        // `through` moves when the reply is queued, not here: a handler that defers its answer
+        // changes the model only when its job finishes (`ServedLink::through`).
+        if !self.served.links.contains_key(&link) {
             return;
-        };
-        served.through = call.seq;
+        }
         let seq = call.seq;
         let request = Request {
             id: serde_json::Value::from(seq),
@@ -3097,8 +3101,15 @@ impl Core {
             self.view_dirty = true;
             self.persist();
         }
-        // What the links' trees say about each pane's passthrough keys, asked on the tick as
-        // the claims are, and only while some link reads it.
+        self.refresh_holds();
+        if self.upgrade.is_none() {
+            self.start_due_fetches();
+        }
+    }
+
+    /// What the links' trees say about each pane's passthrough keys. Asked on the tick, as the
+    /// claims are, and when a link says hello, and only while some link reads it.
+    fn refresh_holds(&mut self) {
         self.served.holds = match self.served.links.is_empty() {
             true => HashSet::new(),
             false => self
@@ -3108,9 +3119,6 @@ impl Core {
                 .cloned()
                 .collect(),
         };
-        if self.upgrade.is_none() {
-            self.start_due_fetches();
-        }
     }
 
     /// Starts every provider whose interval has passed, each on its own blocking task. A

@@ -235,6 +235,28 @@ async fn a_change_on_the_remote_sends_a_new_tree_and_no_change_sends_none() {
     assert!(quiet.is_none(), "a frame with no change: {quiet:?}");
 }
 
+/// The tick reads the passthrough claims only while a link exists, so the first tree cannot
+/// wait for the next tick to say which panes hold their keys.
+#[tokio::test]
+async fn the_first_tree_says_which_panes_hold_their_keys() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let pane = h.focused_pane(h.client.clone());
+    let group = h.set_foreground_for(&pane, Some("nvim")).await;
+    h.inspector.set_group(std::process::id(), group);
+    h.api("pane.claim_passthrough", json!({"pane": pane.to_string()}))
+        .await
+        .unwrap();
+
+    let (_, tree) = Link::live(&h).await;
+
+    let held = &tree.projects[0].workspaces[0].tabs[0].panes[0];
+    assert_eq!(held.id, pane.0);
+    assert!(
+        held.holds_keys,
+        "the first tree said nothing holds the keys"
+    );
+}
+
 #[tokio::test]
 async fn a_link_does_not_hold_up_an_upgrade() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
