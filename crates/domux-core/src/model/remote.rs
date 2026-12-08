@@ -9,7 +9,7 @@ use crate::api::{ApiError, Event};
 use crate::facts::{Fact, FactKey, FACT_BRANCH, FACT_PR};
 use crate::ids::{AgentId, PaneId, ProjectId, TabId, WorkspaceId};
 use crate::remote::tree::{Tree, TreePane};
-use crate::remote::validate_host;
+use crate::remote::{validate_command, validate_host};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -148,6 +148,7 @@ impl Model {
     /// Records a remote with no copy yet. The link fills the copy in from its first tree.
     pub fn add_remote(&mut self, host: &str, command: &str) -> Result<Vec<Event>, ApiError> {
         validate_host(host).map_err(ApiError::invalid_params)?;
+        validate_command(command).map_err(ApiError::invalid_params)?;
         if self.remote(host).is_some() {
             return Err(ApiError::conflict(format!("{host} is already a remote")));
         }
@@ -1058,6 +1059,20 @@ mod tests {
         assert_eq!(m, before);
     }
 
+    /// `project.add` asks `project_at` whether a path is registered: a remote's project at the
+    /// same path is on another machine, so it is not the answer.
+    #[test]
+    fn a_remote_project_at_a_local_path_is_not_registered_here() {
+        let mut m = model();
+        m.apply_tree(HOST, &tree()).unwrap();
+        let root = PathBuf::from("/home/me/api");
+        assert!(copy(&m).iter().any(|p| p.root == root));
+        assert!(m.project_at(&root).is_none());
+
+        let (local, _, _) = m.add_folder_project(root.clone()).unwrap();
+        assert_eq!(m.project_at(&root).map(|p| &p.id), Some(&local));
+    }
+
     #[test]
     fn adding_a_remote_twice_is_a_conflict() {
         let mut m = model();
@@ -1066,6 +1081,14 @@ mod tests {
         assert_eq!(err.message, "devbox is already a remote");
         assert_eq!(
             m.add_remote("-oProxyCommand=x", "domux").unwrap_err().code,
+            crate::api::ErrorCode::InvalidParams
+        );
+        assert_eq!(
+            m.add_remote("other", "-oProxyCommand=x").unwrap_err().code,
+            crate::api::ErrorCode::InvalidParams
+        );
+        assert_eq!(
+            m.add_remote("other", "domux\u{7}").unwrap_err().code,
             crate::api::ErrorCode::InvalidParams
         );
         assert_eq!(

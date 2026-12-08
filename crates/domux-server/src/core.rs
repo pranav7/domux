@@ -608,9 +608,11 @@ impl Core {
         model.reseed(opts.deps.id_seed);
         // Architecture spec section 5: a pane whose directory is gone comes back in the
         // workspace path. Record the fallback so state.json stops naming a missing directory.
+        // A remote's pane names a directory on the remote, which this machine cannot check.
         let fallbacks: Vec<(PaneId, PathBuf)> = model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| {
                 w.tabs.iter().flat_map(move |t| {
@@ -7595,7 +7597,6 @@ mod tests {
         )
     }
 
-    /// A core and the pane its implicit workspace starts with, for a hook to report from.
     /// The tick asks nothing about a remote's copy: the inspector's answer for a pane is about a
     /// local process, and the copy's facts and records come in the remote's tree (decision
     /// 0069). The copy's pane has a runtime here, as a remote pane has once a link watches it,
@@ -7673,6 +7674,7 @@ mod tests {
         );
     }
 
+    /// A core and the pane its implicit workspace starts with, for a hook to report from.
     fn core_with_a_pane(dir: &Path) -> (Core, PaneId) {
         let core = core(dir);
         let pane = core
@@ -8226,6 +8228,37 @@ mod tests {
             .filter(|p| p.remote.is_some())
             .map(|p| p.name.clone())
             .collect()
+    }
+
+    /// A remote pane's directory is a path on the remote, so a start does not swap it for the
+    /// workspace path because this machine has nothing there.
+    #[test]
+    fn a_start_keeps_the_directory_of_a_remote_pane_this_machine_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::new(7);
+        model.add_remote("devbox", "domux").unwrap();
+        let mut project = remote_project("pr_0001", "api");
+        project["workspaces"][0]["path"] = serde_json::json!("/home/me/api");
+        let FromRemote::Tree(tree) = remote_tree(serde_json::json!([project])) else {
+            unreachable!()
+        };
+        model.apply_tree("devbox", &tree).unwrap();
+        let saved = dir.path().join("state.json");
+        std::fs::write(
+            &saved,
+            serde_json::to_string(&state_file::snapshot(&model, "2026-09-04T14:32:00+01:00"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let (core, _rx) = core_with(dir.path(), Vec::new(), &saved);
+
+        let pane = PaneId(core.model.local_id("devbox", "p_0001").unwrap());
+        assert_eq!(
+            core.model.pane(&pane).unwrap().cwd,
+            PathBuf::from("/api"),
+            "the remote's directory is kept"
+        );
     }
 
     #[test]

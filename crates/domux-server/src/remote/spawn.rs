@@ -50,13 +50,13 @@ impl SshSpawner {
         command
     }
 
-    /// The ssh command that runs `remote add`'s install line on `host`: `ssh -T <host>
+    /// The ssh command that runs `remote add`'s install line on `host`: `ssh -T -- <host>
     /// '<line>'`. Only `remote add` runs it, after the user says yes, and always in the
     /// foreground. Its output is the user's to read, so only stdin is set here.
     pub fn install_command(&self, host: &str, line: &str) -> tokio::process::Command {
         let mut command = self.ssh(false);
         command
-            .args(["-T", host, line])
+            .args(["-T", "--", host, line])
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command
@@ -277,7 +277,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, ["-T", "devbox", line.as_str()]);
+        assert_eq!(args, ["-T", "--", "devbox", line.as_str()]);
         assert_eq!(install.as_std().get_program(), OsStr::new("ssh"));
         assert_eq!(variable(&install), Some(None));
     }

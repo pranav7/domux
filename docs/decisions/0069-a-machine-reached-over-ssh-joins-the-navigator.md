@@ -83,10 +83,12 @@ that answered. The link runs the recorded command, and nothing but `remote add` 
 
 The local server runs
 
-    ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <host> domux link
+    ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- <host> domux link
 
 `ControlPath=none` keeps the connection the link's own and keeps the ProxyCommand's messages on
-ssh's stderr, where the link reads them. `domux` there is the remote's recorded command. The
+ssh's stderr, where the link reads them. `--` ends ssh's options, so nothing after it is read as
+one. `domux` there is the remote's recorded command, and a command that starts with `-` or holds
+a control character is refused when the remote is added. The
 variable `DOMUX_SSH` names a program to run in place of `ssh`, with the same arguments; the
 server reads it when it starts and `remote add` when it runs. It is how the end to end tests put
 a fake ssh in front of a second scratch server, and it helps when a link needs debugging.

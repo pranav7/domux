@@ -1308,9 +1308,13 @@ impl Model {
         ))
     }
 
-    /// A project already registered at `root`, so `project.add` is idempotent.
+    /// A project of this machine already registered at `root`, so `project.add` is
+    /// idempotent. A remote's project is never one: its root is a path on another machine, and
+    /// a local project at the same path is a different project (decision 0069).
     pub fn project_at(&self, root: &Path) -> Option<&Project> {
-        self.projects.iter().find(|p| p.root == root)
+        self.projects
+            .iter()
+            .find(|p| p.remote.is_none() && p.root == root)
     }
 
     pub fn project(&self, id: &ProjectId) -> Option<&Project> {

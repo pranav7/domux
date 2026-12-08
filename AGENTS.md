@@ -144,8 +144,10 @@ A local server joins another machine's domux server over ssh into its own Naviga
 before changing any of it.
 
 - The link is one command: `ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o
-  ServerAliveCountMax=3 <host> domux link`, where `domux` is the remote's recorded command
-  (`~/.local/bin/domux` when that is the one that answered `remote add`). An attempt the server
+  ServerAliveCountMax=3 -- <host> domux link`, where `domux` is the remote's recorded command
+  (`~/.local/bin/domux` when that is the one that answered `remote add`). `--` keeps the host
+  from being read as an option, and `Model::add_remote` refuses a command that starts with `-`
+  or holds a control character. An attempt the server
   makes by itself sets `DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment; one the user starts
   removes it.
 - `LINK_VERSION` and the capability list in the hello are how the link changes. It is its own

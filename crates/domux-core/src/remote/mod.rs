@@ -51,21 +51,39 @@ pub const BACKGROUND_ENV: &str = "DOMUX_BACKGROUND_RECONNECT";
 pub const RETRY_CEILING: Duration = Duration::from_secs(120);
 
 /// A host as ssh would read it as its first operand. A name that starts with `-` would be an
-/// option, and whitespace or a control character is never part of a host name.
+/// option, and whitespace or a control character is never part of a host name. The host is
+/// quoted in the refusal, so a control character in it does not reach a terminal.
 pub fn validate_host(host: &str) -> Result<(), String> {
     if host.is_empty()
         || host.starts_with('-')
         || host.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(format!(
-            "{host} is not an ssh host name; write the name you give ssh, such as devbox"
+            "{host:?} is not an ssh host name; write the name you give ssh, such as devbox"
         ));
     }
     Ok(())
 }
 
-/// The arguments of the one ssh command that runs a link. `command` is the remote's recorded
-/// command, and `link` is the subcommand it runs there.
+/// A remote's recorded command as ssh passes it to the remote's shell. ssh reads no option
+/// after the host, but the remote's shell would read a leading `-` as an option of its own,
+/// and a control character in the command would reach a terminal in every sentence that names
+/// it.
+pub fn validate_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty()
+        || command.starts_with('-')
+        || command.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{command:?} is not a command to run on a remote; write a path such as {FALLBACK_COMMAND}"
+        ));
+    }
+    Ok(())
+}
+
+/// The arguments of the one ssh command that runs a link. `--` ends ssh's options, so nothing
+/// after it is read as one. `command` is the remote's recorded command, and `link` is the
+/// subcommand it runs there.
 pub fn ssh_args(host: &str, command: &str) -> Vec<String> {
     [
         "-T",
@@ -76,6 +94,7 @@ pub fn ssh_args(host: &str, command: &str) -> Vec<String> {
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
+        "--",
         host,
         command,
         "link",
@@ -153,6 +172,7 @@ mod tests {
                 "ServerAliveInterval=15",
                 "-o",
                 "ServerAliveCountMax=3",
+                "--",
                 "devbox",
                 "domux",
                 "link"
@@ -163,7 +183,10 @@ mod tests {
     #[test]
     fn ssh_args_end_with_the_recorded_command_and_link() {
         let args = ssh_args("devbox", FALLBACK_COMMAND);
-        assert_eq!(args[args.len() - 3..], ["devbox", FALLBACK_COMMAND, "link"]);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--", "devbox", FALLBACK_COMMAND, "link"]
+        );
     }
 
     #[test]
@@ -191,8 +214,24 @@ mod tests {
     fn a_refused_host_gets_the_sentence_that_says_what_to_write() {
         assert_eq!(
             validate_host("-x").unwrap_err(),
-            "-x is not an ssh host name; write the name you give ssh, such as devbox"
+            "\"-x\" is not an ssh host name; write the name you give ssh, such as devbox"
         );
+        assert!(
+            !validate_host("dev\u{1b}[2Jbox")
+                .unwrap_err()
+                .contains('\u{1b}'),
+            "a control character in the host is quoted, not printed"
+        );
+    }
+
+    #[test]
+    fn a_command_that_could_be_read_as_an_option_or_holds_a_control_character_is_refused() {
+        for bad in ["", "  ", "-c", "--help", "domux\nrm", "dom\u{1b}ux"] {
+            assert!(validate_command(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_command(DEFAULT_COMMAND).is_ok());
+        assert!(validate_command(FALLBACK_COMMAND).is_ok());
+        assert!(validate_command("/opt/domux/bin/domux").is_ok());
     }
 
     #[test]
