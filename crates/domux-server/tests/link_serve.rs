@@ -2,6 +2,8 @@
 //! link, the server answers with its hello and then its tree, and a call over the link runs the
 //! server's own handler and is answered after a tree that holds its change.
 
+mod support;
+
 use domux_core::api::{ErrorCode, FocusResult, Response};
 use domux_core::config::Config;
 use domux_core::ids::PaneId;
@@ -22,6 +24,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
+
+use support::remote::eventually;
 
 /// Every wait in this file is bounded, so a frame that never arrives fails with its name
 /// rather than hanging the suite.
@@ -305,15 +309,6 @@ impl Link {
             rows,
         }))
         .await;
-    }
-}
-
-/// Waits until `done` holds, and fails with `what` when it does not within the deadline.
-async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while !done() {
-        assert!(tokio::time::Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

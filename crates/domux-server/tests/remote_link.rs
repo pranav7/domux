@@ -2,8 +2,9 @@
 //! keeps a copy of its Navigator, and keeps the link up. Every remote here is another harness
 //! reached through `FakeLinkSpawner`, so no test runs ssh.
 
+mod support;
+
 use domux_core::api::{ErrorCode, RemoteInfo};
-use domux_core::config::Config;
 use domux_core::model::agent::AgentKind;
 use domux_core::model::{Model, Project};
 use domux_core::remote::wire::{encode, FromRemote, LinkHello, LINK_VERSION};
@@ -14,77 +15,10 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
-/// Every wait in this file is bounded, so a state that never arrives fails with its name.
-const DEADLINE: Duration = Duration::from_secs(5);
-
-const HOST: &str = "devbox";
-
-async fn harness() -> Harness {
-    Harness::start(Config::default(), 80, 24).await
-}
-
-async fn remotes(h: &mut Harness) -> Vec<RemoteInfo> {
-    serde_json::from_value(h.api("remote.list", json!({})).await.unwrap()).unwrap()
-}
-
-async fn remote_info(h: &mut Harness) -> RemoteInfo {
-    let mut all = remotes(h).await;
-    assert_eq!(all.len(), 1, "one remote: {all:?}");
-    all.remove(0)
-}
-
-/// The remote, once it says what the test is waiting for.
-async fn wait_for_remote(
-    h: &mut Harness,
-    what: &str,
-    pred: impl Fn(&RemoteInfo) -> bool,
-) -> RemoteInfo {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        let info = remote_info(h).await;
-        if pred(&info) {
-            return info;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("{what} did not happen within {DEADLINE:?}; the remote is {info:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// The model, once it says what the test is waiting for.
-async fn wait_for_model(h: &mut Harness, what: &str, pred: impl Fn(&Model) -> bool) -> Model {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        // A round trip, so the snapshot is from after the batch that took the last message.
-        h.api("server.info", json!({})).await.unwrap();
-        let model = h.model();
-        if pred(&model) {
-            return model;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("{what} did not happen within {DEADLINE:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn copy(model: &Model) -> Vec<&Project> {
-    model
-        .projects
-        .iter()
-        .filter(|p| p.remote.as_deref() == Some(HOST))
-        .collect()
-}
-
-/// A local harness linked to a remote one, with the copy filled in.
-async fn linked() -> (Harness, Harness) {
-    let remote = harness().await;
-    let mut local = harness().await;
-    local.link_to(&remote, HOST).await;
-    wait_for_model(&mut local, "the copy", |m| !copy(m).is_empty()).await;
-    (local, remote)
-}
+use support::remote::{
+    copy, harness, linked, remote_info, remotes, take_down, tried_again, wait_for_model,
+    wait_for_remote, DEADLINE, HOST,
+};
 
 /// Sends a call on a connection of its own and does not wait for the answer, for a call that
 /// is answered only once a link is live. The connection is returned so it stays open.
@@ -271,15 +205,7 @@ async fn a_live_link_that_ends_is_tried_again_at_once() {
     remote.upgrade().await;
 
     // The clock never moves, so only a link tried again at once can come back.
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while local.links.attempts().len() < 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the link was not tried again"
-        );
-        local.tick().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tried_again(&mut local, 2).await;
     wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
     assert_eq!(local.links.attempts()[1], (HOST.to_string(), true));
 }
@@ -621,19 +547,7 @@ async fn selecting_a_down_remote_s_row_connects_in_the_foreground() {
     let workspace = copy(&model)[0].workspaces[0].clone();
     let tab = workspace.tabs[0].id.clone();
     let agent = model.agents[0].id.clone();
-    local.links.refuse(HOST, &["devbox is asleep"]);
-    // An upgrade ends every link the remote serves, and the retry is refused.
-    remote.upgrade().await;
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while local.links.attempts().len() < 2 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the link was not tried again"
-        );
-        local.tick().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    wait_for_remote(&mut local, "the link down", |r| r.state == LinkState::Down).await;
+    take_down(&mut local, &mut remote, "devbox is asleep").await;
 
     let selections = [
         ("workspace.focus", json!({"workspace": workspace.id})),

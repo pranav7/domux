@@ -1819,7 +1819,9 @@ impl Core {
                             self.refuses_remote_input(&pane);
                         }
                     }
-                    self.seen_by_input(&pane);
+                    if !self.remote_input_refused(&pane) {
+                        self.seen_by_input(&pane);
+                    }
                 }
             }
             ClientMsg::Resize { cols, rows } => {
@@ -1872,7 +1874,7 @@ impl Core {
         let aimed_at = self.focused_pane(client);
         let route = crate::input::route_key(self, client, key);
         if press && route == crate::input::Route::Pane {
-            if let Some(pane) = aimed_at {
+            if let Some(pane) = aimed_at.filter(|pane| !self.remote_input_refused(pane)) {
                 self.seen_by_input(&pane);
             }
         }
@@ -1904,15 +1906,23 @@ impl Core {
         );
     }
 
+    /// Whether input to `pane` is refused: the pane is a remote's and its link is not live.
+    /// Input that is refused reaches nobody, so it clears no `unseen` either.
+    fn remote_input_refused(&self, pane: &PaneId) -> bool {
+        self.model
+            .remote_of_pane(pane)
+            .is_some_and(|host| self.links.state(host) != LinkState::Live)
+    }
+
     /// Whether input to `pane` is refused because the pane is a remote's and its link is not
     /// live. A toast says so, with the last line ssh printed under it (decision 0069).
     pub(crate) fn refuses_remote_input(&mut self, pane: &PaneId) -> bool {
+        if !self.remote_input_refused(pane) {
+            return false;
+        }
         let Some(host) = self.model.remote_of_pane(pane) else {
             return false;
         };
-        if self.links.state(host) == LinkState::Live {
-            return false;
-        }
         let mut toast =
             crate::toast::Toast::new(format!("{host} is not connected"), self.deps.clock.now());
         if let Some(line) = self.links.last_line(host) {
@@ -4178,6 +4188,8 @@ impl Core {
             .collect();
         for pane in unshown {
             self.panes.remove(&pane);
+            // Copy mode lives in the runtime, so it ends with it.
+            self.model.set_pane_copy_mode(&pane, false);
             self.view_dirty = true;
         }
         let (fg, bg) = self.default_colors();

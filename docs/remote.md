@@ -83,8 +83,8 @@ A link is `connecting`, `live` or `down`. When it is down, the remote's rows sta
 were, with the states they had last, and are drawn dimmed one step more than the rest of the
 Navigator. A remote pane on screen keeps the last screen it was sent, dimmed the same step. A
 key you type in it is refused with a toast that says the remote is not connected, with the last
-line `ssh` printed under it. When the link is live again, they are drawn at full strength, and
-each pane on screen starts again from a fresh copy of the remote's screen.
+line `ssh` printed under it. When the link is live again, the remote's rows and panes are drawn
+at full strength, and each pane on screen starts again from a fresh copy of the remote's screen.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
 minutes. A live link that ends is tried again at once. Select a row of a remote that is down,
