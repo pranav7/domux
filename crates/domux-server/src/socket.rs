@@ -1,5 +1,7 @@
 //! One listener, two protocols. The first byte of a connection decides: `{` starts the
-//! newline-delimited JSON control API; anything else is a length-prefixed attach frame.
+//! newline-delimited JSON control API; anything else is a length-prefixed attach frame. A
+//! control API connection can turn into an event stream (`events.subscribe`) or a link
+//! (`link.open`).
 
 use crate::core::CoreMsg;
 use anyhow::Context;
@@ -271,6 +273,24 @@ async fn control(
                     .await?;
             }
             return Ok(());
+        }
+        if request.method == "link.open" {
+            if let Err(e) = Method::from_request(&request.method, request.params.clone()) {
+                w.write_all(
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&Response::err(request.id, e))?
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+                continue;
+            }
+            // A link stays open as a stream does, so an upgrade does not wait for it either.
+            // It answers no JSON line: the first thing written is the link's hello. The reader
+            // goes with it, with anything it already read past this line (decision 0069).
+            drop(open);
+            return crate::remote::serve::run(lines.into_inner(), w, core_tx).await;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         core_tx

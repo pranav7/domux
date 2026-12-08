@@ -17,6 +17,7 @@ pub mod mouse;
 pub mod pane;
 pub mod persist;
 pub mod process;
+pub mod remote;
 pub mod render;
 pub mod socket;
 pub mod stay_awake;

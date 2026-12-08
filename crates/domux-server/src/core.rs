@@ -6,6 +6,7 @@ use crate::client::{ClientConn, Hint, HintKind};
 use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
+use crate::remote::serve::{self, Served, ServedId};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -21,6 +22,7 @@ use domux_core::model::{
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
+use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkReply};
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
 use std::collections::{HashMap, HashSet};
@@ -90,6 +92,27 @@ pub enum CoreMsg {
     },
     Snapshot {
         reply: oneshot::Sender<Model>,
+    },
+    /// A connection asked for a link with `link.open` (decision 0069). `tx` carries what the
+    /// link sends; the core answers the link's number.
+    ServedOpened {
+        tx: mpsc::Sender<FromRemote>,
+        reply: oneshot::Sender<ServedId>,
+    },
+    /// A message from the other side of a served link.
+    ServedIn {
+        link: ServedId,
+        msg: FromLocal,
+    },
+    /// The answer to a call over a served link whose handler deferred it.
+    ServedReply {
+        link: ServedId,
+        seq: u64,
+        response: Response,
+    },
+    /// A served link's connection ended.
+    ServedGone {
+        link: ServedId,
     },
     Shutdown,
 }
@@ -493,6 +516,8 @@ pub struct Core {
     upgraded_at: Option<String>,
     /// Jobs started and not yet finished. An upgrade waits for none.
     jobs_in_flight: usize,
+    /// The links other machines' domux opened to this server (decision 0069).
+    pub served: Served,
 }
 
 impl Core {
@@ -609,6 +634,7 @@ impl Core {
             upgrade: None,
             upgraded_at: None,
             jobs_in_flight: 0,
+            served: Served::default(),
         };
         // Before the seed below and before anything is spawned or resumed. A record whose
         // path is gone must not reach `ensure_every_workspace_has_a_tab`, which would give it
@@ -1296,6 +1322,8 @@ impl Core {
             self.detach(&id, Some(domux_core::proto::SERVER_UPGRADING));
         }
         self.subscribers.clear();
+        // The links end with this process, and the other side connects again (decision 0069).
+        self.served.links.clear();
         if let Some(acceptor) = &self.acceptor {
             let deadline = Instant::now() + WRITER_WAIT;
             while acceptor
@@ -1473,7 +1501,7 @@ impl Core {
                 request,
                 reply,
                 caller,
-            } => self.api(request, reply, caller),
+            } => self.api(request, reply, caller, false),
             CoreMsg::FactFetched { key, fact } => {
                 // A workspace removed while its provider was still running: the answer is
                 // about nothing the model holds, so it is dropped rather than put back.
@@ -1512,6 +1540,18 @@ impl Core {
             } => self.job_finished(outcome, reply, client, claim),
             CoreMsg::Snapshot { reply } => {
                 let _ = reply.send(self.model.clone());
+            }
+            CoreMsg::ServedOpened { tx, reply } => {
+                let _ = reply.send(self.served.open(tx));
+            }
+            CoreMsg::ServedIn { link, msg } => self.served_in(link, msg),
+            CoreMsg::ServedReply {
+                link,
+                seq,
+                response,
+            } => self.served_reply(link, seq, response),
+            CoreMsg::ServedGone { link } => {
+                self.served.links.remove(&link);
             }
             CoreMsg::Shutdown => self.stopping = true,
         }
@@ -1988,7 +2028,16 @@ impl Core {
     /// One API request. The answer goes to `reply` here, unless the handler deferred it:
     /// a handler that has to shell out queues a job and the job carries the answer, so the
     /// caller waits and the core does not (decision record 0006).
-    fn api(&mut self, request: Request, reply: oneshot::Sender<Response>, caller: Option<u32>) {
+    ///
+    /// A call over a link runs here too, with `from_link` set: it has no client on this
+    /// server, so it acts for none (decision 0069).
+    fn api(
+        &mut self,
+        request: Request,
+        reply: oneshot::Sender<Response>,
+        caller: Option<u32>,
+        from_link: bool,
+    ) {
         let id = request.id.clone();
         let method = match Method::from_request(&request.method, request.params) {
             Ok(m) => m,
@@ -1997,8 +2046,11 @@ impl Core {
                 return;
             }
         };
-        let client = param_client(&method).or_else(|| self.model.most_recent_client());
-        let done = self.dispatch_inner(method, client.clone(), false, caller);
+        let client = match from_link {
+            true => None,
+            false => param_client(&method).or_else(|| self.model.most_recent_client()),
+        };
+        let done = self.dispatch_inner(method, client.clone(), false, caller, from_link);
         let mut reply = Some(reply);
         if let Some(binary) = done.upgrade {
             let carried = reply.take().map(|tx| JobReply { id: id.clone(), tx });
@@ -2035,6 +2087,81 @@ impl Core {
         }
     }
 
+    /// A message from the other side of a served link (decision 0069). Nothing counts before
+    /// its hello, and a hello in another link version closes the link.
+    fn served_in(&mut self, link: ServedId, msg: FromLocal) {
+        let Some(served) = self.served.links.get(&link) else {
+            return;
+        };
+        if !served.hello_seen {
+            if let FromLocal::Hello(hello) = msg {
+                if self.served.hello(link, &hello) {
+                    self.serve_trees();
+                }
+            }
+            return;
+        }
+        // A second hello says nothing new. The rest is about watching panes, which this server
+        // does not serve yet.
+        if let FromLocal::Call(call) = msg {
+            self.served_call(link, call);
+        }
+    }
+
+    /// Runs a call from a served link through the handler every other caller reaches, with no
+    /// client. The reply goes out after the tree that holds its change, so a handler that
+    /// defers its answer has it brought back through the core.
+    fn served_call(&mut self, link: ServedId, call: LinkCall) {
+        let Some(served) = self.served.links.get_mut(&link) else {
+            return;
+        };
+        served.through = call.seq;
+        let seq = call.seq;
+        let request = Request {
+            id: serde_json::Value::from(seq),
+            method: call.method,
+            params: call.params,
+        };
+        let (tx, mut rx) = oneshot::channel();
+        self.api(request, tx, None, true);
+        match rx.try_recv() {
+            Ok(response) => self.served_reply(link, seq, response),
+            Err(oneshot::error::TryRecvError::Empty) => {
+                let core_tx = self.core_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(response) = rx.await {
+                        let _ = core_tx
+                            .send(CoreMsg::ServedReply {
+                                link,
+                                seq,
+                                response,
+                            })
+                            .await;
+                    }
+                });
+            }
+            // The answer's sender went without sending, so there is nothing to pass on.
+            Err(oneshot::error::TryRecvError::Closed) => {}
+        }
+    }
+
+    fn served_reply(&mut self, link: ServedId, seq: u64, response: Response) {
+        self.served.reply(link, LinkReply { seq, response });
+        self.serve_trees();
+    }
+
+    /// Sends each served link whose slot is open the tree, when it changed, and then the
+    /// replies waiting for it: one tree at most every `serve::TREE_INTERVAL` (decision 0069).
+    /// A link whose slot is not open yet gets them on a later animation tick.
+    fn serve_trees(&mut self) {
+        let now = Instant::now();
+        if !self.served.due(now) {
+            return;
+        }
+        let tree = serve::tree(&self.model, &self.facts, &self.served.holds, 0);
+        self.served.slot(&tree, now);
+    }
+
     /// The one entry point for methods, from the API and from keys.
     pub fn dispatch(
         &mut self,
@@ -2062,7 +2189,7 @@ impl Core {
         client: Option<ClientId>,
         from_key: bool,
     ) -> Result<serde_json::Value, ApiError> {
-        let done = self.dispatch_inner(method, client.clone(), from_key, None);
+        let done = self.dispatch_inner(method, client.clone(), from_key, None, false);
         if let Some(binary) = done.upgrade {
             self.begin_upgrade(binary, None);
         }
@@ -2083,6 +2210,7 @@ impl Core {
         client: Option<ClientId>,
         from_key: bool,
         caller: Option<u32>,
+        from_link: bool,
     ) -> Dispatched {
         let mut ctx = Ctx {
             model: &mut self.model,
@@ -2104,6 +2232,7 @@ impl Core {
             client,
             from_key,
             caller,
+            from_link,
             events: Vec::new(),
             toasts: Vec::new(),
             stop_requested: false,
@@ -2878,6 +3007,7 @@ impl Core {
     /// prevent, left running for the life of the server. The guard is one boolean walk over
     /// the records, twelve and a half times a second, and it cannot fail.
     fn animation_tick(&mut self) {
+        self.serve_trees();
         // A drag held past a pane's edge keeps scrolling while the pointer stays still, so the
         // step is the ticker's rather than the pointer's (MUX-56).
         self.view_dirty |= crate::mouse::drag_scroll_tick(self);
@@ -2967,6 +3097,17 @@ impl Core {
             self.view_dirty = true;
             self.persist();
         }
+        // What the links' trees say about each pane's passthrough keys, asked on the tick as
+        // the claims are, and only while some link reads it.
+        self.served.holds = match self.served.links.is_empty() {
+            true => HashSet::new(),
+            false => self
+                .panes
+                .keys()
+                .filter(|pane| self.claim_holds(pane))
+                .cloned()
+                .collect(),
+        };
         if self.upgrade.is_none() {
             self.start_due_fetches();
         }
@@ -3915,6 +4056,7 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | ServerStop(_)
         | ServerUpgrade(_)
         | EventsSubscribe(_)
+        | LinkOpen(_)
         | ConfigReload(_)
         | TabList(_)
         | ProjectList(_)

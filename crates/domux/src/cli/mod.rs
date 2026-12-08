@@ -12,6 +12,7 @@ pub mod config;
 pub mod events;
 pub mod import;
 pub mod install;
+pub mod link;
 pub mod open;
 pub mod pane;
 pub mod project;

@@ -75,6 +75,9 @@ pub struct Ctx<'a> {
     /// press. `agent.report` walks up from it to tell a nested agent from the pane's own
     /// (decision record 0045).
     pub caller: Option<u32>,
+    /// True when the call came over a link from another machine's domux (decision 0069). Such
+    /// a call names its targets, and never acts for a client attached to this server.
+    pub from_link: bool,
     pub events: Vec<Event>,
     /// The lines a handler wants said in the corner of the screen. The core keeps the newest
     /// and draws it for its six seconds; see `crate::toast`.
@@ -121,7 +124,12 @@ impl Ctx<'_> {
     /// name. Only for a method that has something to do with no client attached: today that
     /// is `workspace.focus`, which records the workspace for the client that attaches next
     /// (decision record 0021). Everything else asks `view` and refuses.
+    ///
+    /// A call over a link has no client here, so this answers `None` for one.
     pub fn view_or_none(&self) -> Option<ClientId> {
+        if self.from_link {
+            return None;
+        }
         self.client
             .clone()
             .or_else(|| self.model.most_recent_client())
@@ -254,6 +262,9 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         ServerUpgrade(p) => server::upgrade(ctx, p),
         EventsSubscribe(_) => Err(ApiError::invalid_params(
             "events.subscribe only works on a control API connection, where it turns the connection into a stream",
+        )),
+        LinkOpen(_) => Err(ApiError::invalid_params(
+            "link.open only works on a control API connection, where it turns the connection into a link",
         )),
         ConfigReload(_) => config::reload(ctx),
         ClientDetach(p) => client::detach(ctx, p),
