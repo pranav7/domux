@@ -1,11 +1,19 @@
 //! The core task: the one owner of the Model, every PaneRuntime and every ClientConn.
 
+mod link;
+mod serve;
+
 use crate::agents::observer::{self, PaneProcess};
+use crate::api::forward::{FollowUp, Forwarded};
 use crate::api::{self, Ctx};
 use crate::client::{ClientConn, Hint, HintKind};
 use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
+use crate::remote::serve::{Served, ServedId};
+use crate::remote::{
+    not_connected, unreadable_tree, Connect, FirstTree, HeldInput, Links, PendingCall,
+};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -21,6 +29,10 @@ use domux_core::model::{
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
+use domux_core::remote::wire::{
+    FocusDir, FocusRequest, FromLocal, FromRemote, LinkCall, LinkHello, LinkReply, TabArea, Watch,
+};
+use domux_core::remote::LinkState;
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
 use std::collections::{HashMap, HashSet};
@@ -90,6 +102,59 @@ pub enum CoreMsg {
     },
     Snapshot {
         reply: oneshot::Sender<Model>,
+    },
+    /// A connection asked for a link with `link.open` (decision 0069). `tx` carries what the
+    /// link sends; the core answers the link's number.
+    ServedOpened {
+        tx: mpsc::Sender<FromRemote>,
+        reply: oneshot::Sender<ServedId>,
+    },
+    /// A message from the other side of a served link.
+    ServedIn {
+        link: ServedId,
+        msg: FromLocal,
+    },
+    /// The answer to a call over a served link whose handler deferred it.
+    ServedReply {
+        link: ServedId,
+        seq: u64,
+        response: Response,
+    },
+    /// A served link's connection ended.
+    ServedGone {
+        link: ServedId,
+    },
+    /// A line ssh printed during an attempt at a link to `host` (decision 0069). Each `Link`
+    /// message carries its attempt, and one from an attempt that is no longer the current one
+    /// is dropped.
+    LinkLine {
+        host: String,
+        attempt: u64,
+        line: String,
+    },
+    /// The remote said a hello this build reads, so the link is live.
+    LinkOpened {
+        host: String,
+        attempt: u64,
+        hello: LinkHello,
+    },
+    /// A message from the remote after its hello.
+    LinkIn {
+        host: String,
+        attempt: u64,
+        msg: FromRemote,
+    },
+    /// The remote's first tree after its hello could not be read. The link stays up.
+    LinkTreeUnreadable {
+        host: String,
+        attempt: u64,
+    },
+    /// The attempt ended. `reason` is the sentence when this side ended it, and `None` when
+    /// the remote or ssh did, which leaves the last line ssh printed as the reason.
+    LinkEnded {
+        host: String,
+        attempt: u64,
+        reason: Option<String>,
     },
     Shutdown,
 }
@@ -274,6 +339,10 @@ struct Dispatched {
     deferred: bool,
     /// `server.upgrade` accepted this binary, and its caller is answered by the upgrade.
     upgrade: Option<PathBuf>,
+    /// The links the handler asked to connect.
+    connects: Vec<Connect>,
+    /// The calls the handler sent to a remote's handler.
+    forwards: Vec<Forwarded>,
 }
 
 /// An upgrade under way (decision 0046). It moves through its stages between batches, on the
@@ -416,6 +485,8 @@ pub struct Core {
     socket_path: PathBuf,
     state_dir: PathBuf,
     started_at: String,
+    /// When input last reached a pane from a person (`type_into`), for `server.info`.
+    last_input_at: Option<String>,
     core_tx: mpsc::Sender<CoreMsg>,
     persist_tx: mpsc::Sender<StateFile>,
     pending_events: Vec<Event>,
@@ -491,6 +562,10 @@ pub struct Core {
     upgraded_at: Option<String>,
     /// Jobs started and not yet finished. An upgrade waits for none.
     jobs_in_flight: usize,
+    /// The links other machines' domux opened to this server (decision 0069).
+    pub served: Served,
+    /// This server's links to its remotes (decision 0069).
+    pub links: Links,
 }
 
 impl Core {
@@ -536,9 +611,11 @@ impl Core {
         model.reseed(opts.deps.id_seed);
         // Architecture spec section 5: a pane whose directory is gone comes back in the
         // workspace path. Record the fallback so state.json stops naming a missing directory.
+        // A remote's pane names a directory on the remote, which this machine cannot check.
         let fallbacks: Vec<(PaneId, PathBuf)> = model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| {
                 w.tabs.iter().flat_map(move |t| {
@@ -583,6 +660,7 @@ impl Core {
             socket_path: opts.socket_path,
             state_dir: opts.state_dir,
             started_at,
+            last_input_at: None,
             core_tx,
             persist_tx,
             pending_events: Vec::new(),
@@ -606,6 +684,8 @@ impl Core {
             upgrade: None,
             upgraded_at: None,
             jobs_in_flight: 0,
+            served: Served::default(),
+            links: Links::default(),
         };
         // Before the seed below and before anything is spawned or resumed. A record whose
         // path is gone must not reach `ensure_every_workspace_has_a_tab`, which would give it
@@ -630,7 +710,8 @@ impl Core {
         match handoff {
             Some((handoff, dir)) => core.take_over(handoff, &dir),
             None => {
-                for pane in core.model.all_pane_ids() {
+                // A remote pane's program runs on the remote, so nothing starts here for it.
+                for pane in core.model.local_pane_ids() {
                     core.spawn_pane(&pane, Size { cols: 80, rows: 24 });
                 }
             }
@@ -761,11 +842,13 @@ impl Core {
         // writer is the persistence task and `publish_events` does not run until the batch
         // loop, after this returns.
         let mut kept = false;
+        // A remote project's paths are on the remote, so this machine's disk says nothing
+        // about them (decision 0069).
         let gone_projects: Vec<_> = self
             .model
             .projects
             .iter()
-            .filter(|p| is_missing(&p.root))
+            .filter(|p| p.remote.is_none() && is_missing(&p.root))
             .map(|p| (p.id.clone(), p.name.clone(), p.root.clone()))
             .collect();
         if !gone_projects.is_empty() {
@@ -786,6 +869,7 @@ impl Core {
             .model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| is_missing(&w.path))
             .map(|w| (w.id.clone(), w.display_name(), w.path.clone()))
@@ -803,11 +887,14 @@ impl Core {
         notes
     }
 
+    /// A remote workspace is left as the remote has it: a tab made here would be one the remote
+    /// does not hold (decision 0069).
     fn ensure_every_workspace_has_a_tab(&mut self) {
         let empty: Vec<(domux_core::ids::WorkspaceId, PathBuf)> = self
             .model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| w.tabs.is_empty())
             .map(|w| (w.id.clone(), w.path.clone()))
@@ -956,6 +1043,7 @@ impl Core {
             handoff.from_version
         );
         self.started_at = handoff.started_at;
+        self.last_input_at = handoff.last_input_at;
         self.upgraded_at = Some(self.deps.clock.now().to_rfc3339());
         self.restore_agents(handoff.agents, &handoff.agent_pids);
         let mut handed: HashMap<PaneId, HandedPane> = handoff
@@ -964,7 +1052,7 @@ impl Core {
             .map(|p| (p.pane.clone(), p))
             .collect();
         let mut lost = 0;
-        for pane in self.model.all_pane_ids() {
+        for pane in self.model.local_pane_ids() {
             match handed.remove(&pane) {
                 Some(h) => {
                     if !self.adopt_pane(&pane, &h, dir) {
@@ -1150,7 +1238,8 @@ impl Core {
             }
             let mut waiting = HashSet::new();
             for (id, rt) in self.panes.iter_mut() {
-                if rt.exited.is_none() {
+                // A remote pane's reader is the link, which the upgrade drops.
+                if rt.exited.is_none() && self.model.remote_of_pane(id).is_none() {
                     rt.pty.pause_reader();
                     waiting.insert(id.clone());
                 }
@@ -1222,7 +1311,8 @@ impl Core {
         // file.
         let mut screens = Vec::new();
         for (id, rt) in &self.panes {
-            if rt.exited.is_some() {
+            // A remote pane is the remote's, and the new server watches it again.
+            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
                 continue;
             }
             match rt.emulator.encode_snapshot() {
@@ -1251,7 +1341,7 @@ impl Core {
         let agents = serde_json::to_value(&self.model.agents).unwrap_or_default();
         let mut panes = Vec::new();
         for (id, rt) in self.panes.iter_mut() {
-            if rt.exited.is_some() {
+            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
                 continue;
             }
             let size = rt.size();
@@ -1273,6 +1363,7 @@ impl Core {
             format: crate::upgrade::HANDOFF_FORMAT,
             from_version: domux_core::VERSION.to_string(),
             started_at: self.started_at.clone(),
+            last_input_at: self.last_input_at.clone(),
             listener,
             panes: panes.clone(),
             agents,
@@ -1291,6 +1382,24 @@ impl Core {
             self.detach(&id, Some(domux_core::proto::SERVER_UPGRADING));
         }
         self.subscribers.clear();
+        // The links end with this process, and the other side connects again (decision 0069).
+        self.served.links.clear();
+        // This server's own links too: each task kills its ssh and waits for it, so no ssh is
+        // left behind the exec. The new server connects them again on its first tick, and so
+        // does this one if the exec does not happen.
+        let upgrading = ApiError::unavailable("the server is upgrading; try again once it has");
+        let hosts: Vec<String> = self.links.runtimes.keys().cloned().collect();
+        let ending: Vec<_> = hosts
+            .iter()
+            .filter_map(|host| self.drop_link(host, &upgrading))
+            .collect();
+        // The tasks run side by side, so this is one wait for all of them.
+        let _ = tokio::time::timeout(WRITER_WAIT, async {
+            for task in ending {
+                let _ = task.await;
+            }
+        })
+        .await;
         if let Some(acceptor) = &self.acceptor {
             let deadline = Instant::now() + WRITER_WAIT;
             while acceptor
@@ -1379,15 +1488,19 @@ impl Core {
         }
     }
 
+    /// The colours a new pane's emulator answers a colour query with: the terminal of the
+    /// client used last, or, with no client attached, the terminal of the newest link that
+    /// sent its colours, so a pane started for another machine answers with that machine's
+    /// (decision 0069).
     fn default_colors(&self) -> (Rgb, Rgb) {
-        let recent = self
-            .model
-            .most_recent_client()
-            .and_then(|id| self.model.client(&id).map(|c| c.caps.clone()));
-        match recent {
-            Some(caps) => (
-                caps.colors.fg.unwrap_or(DEFAULT_FG),
-                caps.colors.bg.unwrap_or(DEFAULT_BG),
+        let colours = match self.model.most_recent_client() {
+            Some(id) => self.model.client(&id).map(|c| c.caps.colors.clone()),
+            None => self.served.colours(),
+        };
+        match colours {
+            Some(colours) => (
+                colours.fg.unwrap_or(DEFAULT_FG),
+                colours.bg.unwrap_or(DEFAULT_BG),
             ),
             None => (DEFAULT_FG, DEFAULT_BG),
         }
@@ -1432,6 +1545,9 @@ impl Core {
                 let (bell, clipboard) = match self.panes.get_mut(&pane) {
                     Some(p) => {
                         p.feed(&bytes);
+                        // After this server's own emulator, so a fresh screen sent later
+                        // already holds these bytes.
+                        self.served.output(&pane, &bytes);
                         (p.emulator.take_bell(), p.emulator.take_clipboard())
                     }
                     None => (false, Vec::new()),
@@ -1471,7 +1587,7 @@ impl Core {
                 request,
                 reply,
                 caller,
-            } => self.api(request, reply, caller),
+            } => self.api(request, reply, caller, false),
             CoreMsg::FactFetched { key, fact } => {
                 // A workspace removed while its provider was still running: the answer is
                 // about nothing the model holds, so it is dropped rather than put back.
@@ -1511,6 +1627,37 @@ impl Core {
             CoreMsg::Snapshot { reply } => {
                 let _ = reply.send(self.model.clone());
             }
+            CoreMsg::ServedOpened { tx, reply } => {
+                let _ = reply.send(self.served.open(tx));
+            }
+            CoreMsg::ServedIn { link, msg } => self.served_in(link, msg),
+            CoreMsg::ServedReply {
+                link,
+                seq,
+                response,
+            } => self.served_reply(link, seq, response),
+            CoreMsg::ServedGone { link } => {
+                self.served.links.remove(&link);
+            }
+            CoreMsg::LinkLine {
+                host,
+                attempt,
+                line,
+            } => self.link_line(&host, attempt, line),
+            CoreMsg::LinkOpened {
+                host,
+                attempt,
+                hello,
+            } => self.link_opened(&host, attempt, &hello),
+            CoreMsg::LinkIn { host, attempt, msg } => self.link_in(&host, attempt, msg),
+            CoreMsg::LinkTreeUnreadable { host, attempt } => {
+                self.link_tree_unreadable(&host, attempt)
+            }
+            CoreMsg::LinkEnded {
+                host,
+                attempt,
+                reason,
+            } => self.link_ended(&host, attempt, reason),
             CoreMsg::Shutdown => self.stopping = true,
         }
     }
@@ -1595,6 +1742,9 @@ impl Core {
         if self.config.themes.reads_terminal(hello.desktop) {
             let _ = tx.try_send(ServerMsg::FollowColors(true));
         }
+        // The newest client's terminal is the one a program on a remote is most likely shown
+        // on, so its colours answer that program's colour query from now on.
+        self.colours_to_links(&hello.caps.colors);
         self.clients.insert(
             id.clone(),
             ClientConn::new(id.clone(), tx, hello.caps, hello.cols, hello.rows),
@@ -1632,6 +1782,7 @@ impl Core {
             if let Some(conn) = self.clients.get_mut(&client) {
                 conn.caps.colors = colors.clone();
             }
+            self.colours_to_links(&colors);
             self.model.set_client_colors(&client, colors);
             self.view_dirty = true;
             return;
@@ -1653,6 +1804,19 @@ impl Core {
             }
             self.view_dirty = true;
             return;
+        }
+        // Input bound for a remote's pane waits while a call that moves where input lands is in
+        // flight there, so a key typed straight after a split or a focus move reaches the pane
+        // the call leaves behind (decision 0069). It keeps the tab it was typed in, and goes to
+        // that tab's focused pane when the reply arrives.
+        if let Some(host) = self.waits_for(&client, &msg) {
+            let now = self.deps.clock.now();
+            let tab = self.model.client(&client).map(|view| view.tab.clone());
+            if let (Some(tab), Some(runtime)) = (tab, self.links.runtimes.get_mut(&host)) {
+                runtime.held_since.get_or_insert(now);
+                runtime.held.push_back(HeldInput { client, tab, msg });
+                return;
+            }
         }
         // A screen losing the terminal's focus is the reader leaving it, so it is no activity:
         // counted, it could make the screen just left the one the panes take their size from.
@@ -1678,12 +1842,19 @@ impl Core {
             }
             ClientMsg::Paste(text) => {
                 if let Some(pane) = self.focused_pane(&client) {
-                    if let Some(p) = self.panes.get_mut(&pane) {
-                        let mut out = Vec::new();
-                        p.emulator.encode_paste(&text, &mut out);
-                        p.write(&out);
+                    match self.panes.get_mut(&pane) {
+                        Some(p) => {
+                            let mut out = Vec::new();
+                            p.emulator.encode_paste(&text, &mut out);
+                            self.type_into(&pane, &out);
+                        }
+                        None => {
+                            self.refuses_remote_input(&pane);
+                        }
                     }
-                    self.seen_by_input(&pane);
+                    if !self.remote_input_refused(&pane) {
+                        self.seen_by_input(&pane);
+                    }
                 }
             }
             ClientMsg::Resize { cols, rows } => {
@@ -1714,6 +1885,41 @@ impl Core {
         }
     }
 
+    /// The remote whose calls `msg` waits behind: one bound for a pane on that remote, while a
+    /// call that moves where input lands is in flight there. A key the leader, a chord, a box,
+    /// an overlay or a global binding takes never waits, and nor does a click on the chrome.
+    fn waits_for(&mut self, client: &ClientId, msg: &ClientMsg) -> Option<String> {
+        let host = self
+            .model
+            .client(client)
+            .and_then(|view| self.model.remote_of_tab(&view.tab))?
+            .to_string();
+        let holds = self
+            .links
+            .runtimes
+            .get(&host)
+            .is_some_and(|runtime| runtime.holds_input());
+        if !holds {
+            return None;
+        }
+        let on_a_pane = |hit: Option<render::Hit>| matches!(hit, Some(render::Hit::Pane { .. }));
+        let bound = match msg {
+            ClientMsg::Key(key) => crate::input::bound_for_pane(self, client, key),
+            ClientMsg::Paste(_) => true,
+            ClientMsg::Scroll { column, row, .. } => on_a_pane(self.hit_at(client, *column, *row)),
+            ClientMsg::Mouse { event, .. } => {
+                // A drag or a release belongs to the pane its press went to.
+                let gesture = event.action != domux_term::MouseAction::Press
+                    && self.clients.get(client).is_some_and(|conn| {
+                        conn.reported_press.is_some() || conn.selecting.is_some()
+                    });
+                gesture || on_a_pane(self.hit_at(client, event.col, event.row))
+            }
+            _ => false,
+        };
+        bound.then_some(host)
+    }
+
     /// One key, routed by `input::route_key`. Every key gets a frame: the chord indicator
     /// appearing, an action's result, a hint cleared or replaced (principle 8).
     ///
@@ -1736,11 +1942,68 @@ impl Core {
         let aimed_at = self.focused_pane(client);
         let route = crate::input::route_key(self, client, key);
         if press && route == crate::input::Route::Pane {
-            if let Some(pane) = aimed_at {
+            if let Some(pane) = aimed_at.filter(|pane| !self.remote_input_refused(pane)) {
                 self.seen_by_input(&pane);
             }
         }
         self.view_dirty = true;
+    }
+
+    /// The one place a key, a paste or a mouse report is written to a pane, so that the time of
+    /// the last input is recorded wherever it came from. A focus report and `pane.send_text`
+    /// write through `PaneRuntime::write` instead: neither is a person typing.
+    pub(crate) fn type_into(&mut self, pane: &PaneId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Before the runtime: a remote pane nobody has watched since its link went down has
+        // none, and a key typed into it is refused just the same.
+        if self.refuses_remote_input(pane) {
+            return;
+        }
+        let Some(rt) = self.panes.get_mut(pane) else {
+            return;
+        };
+        rt.write(bytes);
+        self.note_input();
+    }
+
+    /// Records that input from a person reached a pane now, for `server.info`.
+    fn note_input(&mut self) {
+        self.last_input_at = Some(
+            self.deps
+                .clock
+                .now()
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+    }
+
+    /// Whether input to `pane` is refused: the pane is a remote's and its link is not live.
+    /// Input that is refused reaches nobody, so it clears no `unseen` either.
+    fn remote_input_refused(&self, pane: &PaneId) -> bool {
+        self.model
+            .remote_of_pane(pane)
+            .is_some_and(|host| self.links.state(host) != LinkState::Live)
+    }
+
+    /// Whether input to `pane` is refused because the pane is a remote's and its link is not
+    /// live. A toast says so, with the last line ssh printed under it (decision 0069).
+    pub(crate) fn refuses_remote_input(&mut self, pane: &PaneId) -> bool {
+        if !self.remote_input_refused(pane) {
+            return false;
+        }
+        let Some(host) = self.model.remote_of_pane(pane) else {
+            return false;
+        };
+        let mut toast =
+            crate::toast::Toast::new(format!("{host} is not connected"), self.deps.clock.now());
+        if let Some(line) = self.links.last_line(host) {
+            toast = toast.and(line);
+        }
+        self.toast = Some(toast);
+        self.view_dirty = true;
+        true
     }
 
     /// Input reached `pane`, so the agent there has been seen (interface spec 6.5). The one
@@ -1812,7 +2075,8 @@ impl Core {
         question: impl FnOnce(&RenderInput) -> R,
     ) -> Option<R> {
         let now = self.deps.clock.now();
-        let agents = agents_view(&self.model, &self.facts, &mut self.agents, now);
+        let links = self.links.states();
+        let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         let view = self.model.client(client)?;
         let input = RenderInput {
             model: &self.model,
@@ -1830,6 +2094,7 @@ impl Core {
             navigator: self.config.config.navigator.enabled,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: self.config.config.terminal.dim_unfocused,
+            links: &links,
         };
         Some(question(&input))
     }
@@ -1951,6 +2216,10 @@ impl Core {
     /// the key press rather than read from the once-a-second observation, so the key after a
     /// `C-z` is already domux's. A pane nobody claimed costs one map lookup.
     pub fn claim_holds(&self, pane: &PaneId) -> bool {
+        // A remote pane's claims are the remote's, and its tree says whether one holds.
+        if self.model.remote_of_pane(pane).is_some() {
+            return self.model.pane(pane).is_some_and(|p| p.holds_keys);
+        }
         let Some(runtime) = self.panes.get(pane) else {
             return false;
         };
@@ -1966,7 +2235,16 @@ impl Core {
     /// One API request. The answer goes to `reply` here, unless the handler deferred it:
     /// a handler that has to shell out queues a job and the job carries the answer, so the
     /// caller waits and the core does not (decision record 0006).
-    fn api(&mut self, request: Request, reply: oneshot::Sender<Response>, caller: Option<u32>) {
+    ///
+    /// A call over a link runs here too, with `from_link` set: it has no client on this
+    /// server, so it acts for none (decision 0069).
+    fn api(
+        &mut self,
+        request: Request,
+        reply: oneshot::Sender<Response>,
+        caller: Option<u32>,
+        from_link: bool,
+    ) {
         let id = request.id.clone();
         let method = match Method::from_request(&request.method, request.params) {
             Ok(m) => m,
@@ -1975,8 +2253,11 @@ impl Core {
                 return;
             }
         };
-        let client = param_client(&method).or_else(|| self.model.most_recent_client());
-        let done = self.dispatch_inner(method, client.clone(), false, caller);
+        let client = match from_link {
+            true => None,
+            false => param_client(&method).or_else(|| self.model.most_recent_client()),
+        };
+        let done = self.dispatch_inner(method, client.clone(), false, caller, from_link);
         let mut reply = Some(reply);
         if let Some(binary) = done.upgrade {
             let carried = reply.take().map(|tx| JobReply { id: id.clone(), tx });
@@ -2000,15 +2281,30 @@ impl Core {
             };
             self.start_job(job, carried, client.clone());
         }
-        // A handler that deferred and queued nothing would leave the caller waiting for
-        // ever. No handler does that today - `project.add` is the only one that defers and
-        // it always queues - so nothing reaches this and no test pins it. It is here
-        // because the cost of the state it guards against is a hung caller rather than a
-        // wrong answer, and a hung caller is invisible in a suite.
+        // A call whose target is a remote's is answered by the remote (decision 0069).
+        for call in done.forwards {
+            let carried = reply.take().map(|tx| JobReply { id: id.clone(), tx });
+            self.send_forwarded(call, carried);
+        }
+        // A connect that carries the answer takes it when no job did: `remote.add` and
+        // `remote.connect` are answered once the link is live (decision 0069).
+        for connect in done.connects {
+            let carried = match connect.carries_reply {
+                true => reply.take().map(|tx| JobReply { id: id.clone(), tx }),
+                false => None,
+            };
+            self.connect_carrying(&connect.host, connect.foreground, carried);
+        }
+        // A handler that deferred and queued no job, forwarded call or connect would leave the
+        // caller waiting for ever. No handler does that today, so nothing reaches this and no
+        // test pins it. It is here because the cost of the state it guards against is a hung
+        // caller rather than a wrong answer, and a hung caller is invisible in a suite.
         if let Some(tx) = reply {
             let _ = tx.send(Response::err(
                 id,
-                ApiError::internal("the handler deferred its answer and queued no job"),
+                ApiError::internal(
+                    "the handler deferred its answer and queued no job, forwarded call or connect",
+                ),
             ));
         }
     }
@@ -2040,7 +2336,7 @@ impl Core {
         client: Option<ClientId>,
         from_key: bool,
     ) -> Result<serde_json::Value, ApiError> {
-        let done = self.dispatch_inner(method, client.clone(), from_key, None);
+        let done = self.dispatch_inner(method, client.clone(), from_key, None, false);
         if let Some(binary) = done.upgrade {
             self.begin_upgrade(binary, None);
         }
@@ -2048,6 +2344,12 @@ impl Core {
         // failure reaches that client's hint row instead (`Core::answer`).
         for job in done.jobs {
             self.start_job(job, None, client.clone());
+        }
+        for call in done.forwards {
+            self.send_forwarded(call, None);
+        }
+        for connect in done.connects {
+            self.connect_carrying(&connect.host, connect.foreground, None);
         }
         done.result
     }
@@ -2061,7 +2363,10 @@ impl Core {
         client: Option<ClientId>,
         from_key: bool,
         caller: Option<u32>,
+        from_link: bool,
     ) -> Dispatched {
+        let link_areas = self.served.areas();
+        let link_watched = self.served.watched_since();
         let mut ctx = Ctx {
             model: &mut self.model,
             panes: &mut self.panes,
@@ -2076,11 +2381,13 @@ impl Core {
             state_dir: &self.state_dir,
             started_at: &self.started_at,
             upgraded_at: self.upgraded_at.as_deref(),
+            last_input_at: self.last_input_at.as_deref(),
             upgrading: self.upgrade.is_some(),
             upgrade: None,
             client,
             from_key,
             caller,
+            from_link,
             events: Vec::new(),
             toasts: Vec::new(),
             stop_requested: false,
@@ -2092,6 +2399,13 @@ impl Core {
             jobs: Vec::new(),
             claims: &self.claims,
             defer_reply: false,
+            link_areas: &link_areas,
+            link_watched: &link_watched,
+            focus_requests: Vec::new(),
+            links: &mut self.links,
+            connects: Vec::new(),
+            forwards: Vec::new(),
+            drop_links: Vec::new(),
         };
         let result = api::dispatch(method, &mut ctx);
         let events = std::mem::take(&mut ctx.events);
@@ -2106,7 +2420,16 @@ impl Core {
         let release_blocks = ctx.release_respawn_blocks;
         let deferred = ctx.defer_reply;
         let upgrade = ctx.upgrade.take();
+        let focus_requests = std::mem::take(&mut ctx.focus_requests);
+        let connects = std::mem::take(&mut ctx.connects);
+        let forwards = std::mem::take(&mut ctx.forwards);
+        let drop_links = std::mem::take(&mut ctx.drop_links);
         drop(ctx);
+        for host in drop_links {
+            // The task kills its ssh on its own once its queue closes, so nothing waits for it.
+            drop(self.drop_link(&host, &ApiError::not_found(format!("{host} was removed"))));
+        }
+        self.served.focus_requests(&focus_requests);
         if stop {
             self.stopping = true;
         }
@@ -2127,6 +2450,8 @@ impl Core {
             jobs,
             deferred,
             upgrade,
+            connects,
+            forwards,
         }
     }
 
@@ -2304,7 +2629,7 @@ impl Core {
             summary.to_string()
         });
         let handle = domux_core::model::WorkspaceHandle::Slot(slot).to_string();
-        self.set_pill(client.as_ref(), format!("Created {handle}"), true);
+        self.set_pill(client.as_ref(), api::workspace::created_pill(&handle), true);
         let tabs = self
             .model
             .workspace(&workspace)
@@ -2340,7 +2665,7 @@ impl Core {
         name: String,
         base: String,
     ) -> Result<serde_json::Value, ApiError> {
-        self.set_pill(client.as_ref(), format!("Cleared {name}"), true);
+        self.set_pill(client.as_ref(), api::workspace::cleared_pill(&name), true);
         self.view_dirty = true;
         let result = api::ok(domux_core::api::WorkspaceCleared {
             id: workspace.clone(),
@@ -2855,6 +3180,10 @@ impl Core {
     /// prevent, left running for the life of the server. The guard is one boolean walk over
     /// the records, twelve and a half times a second, and it cannot fail.
     fn animation_tick(&mut self) {
+        self.serve_trees();
+        let panes = &self.panes;
+        self.served
+            .flush(|pane| crate::remote::serve::screen(panes.get(pane)));
         // A drag held past a pane's edge keeps scrolling while the pointer stays still, so the
         // step is the ticker's rather than the pointer's (MUX-56).
         self.view_dirty |= crate::mouse::drag_scroll_tick(self);
@@ -2868,6 +3197,11 @@ impl Core {
         let mut changed = false;
         let mut seen: Vec<PaneProcess> = Vec::with_capacity(self.panes.len());
         for (id, pane) in &self.panes {
+            // A remote pane's process is on the remote, and its facts come in the tree
+            // (decision 0069).
+            if self.model.remote_of_pane(id).is_some() {
+                continue;
+            }
             let (facts, foreground) = self.observe_pane(pane);
             if let Some(current) = self.model.pane(id) {
                 if (facts.command.is_some() && facts.command != current.command)
@@ -2944,9 +3278,27 @@ impl Core {
             self.view_dirty = true;
             self.persist();
         }
+        self.refresh_holds();
+        self.apply_settled_trees();
+        self.release_stale_holds();
         if self.upgrade.is_none() {
             self.start_due_fetches();
+            self.connect_due_links();
         }
+    }
+
+    /// What the links' trees say about each pane's passthrough keys. Asked on the tick, as the
+    /// claims are, and when a link says hello, and only while some link reads it.
+    fn refresh_holds(&mut self) {
+        self.served.holds = match self.served.links.is_empty() {
+            true => HashSet::new(),
+            false => self
+                .panes
+                .keys()
+                .filter(|pane| self.claim_holds(pane))
+                .cloned()
+                .collect(),
+        };
     }
 
     /// Starts every provider whose interval has passed, each on its own blocking task. A
@@ -2959,7 +3311,7 @@ impl Core {
         // What domux observed an hour ago is not what is true now. A fact past its time to
         // live goes, and the screen is told, rather than an old pull request state being
         // drawn like a current one.
-        for key in self.facts.expire(now) {
+        for key in self.facts.expire(&self.model, now) {
             self.pending_events.push(Event::FactUpdated {
                 key,
                 present: false,
@@ -3044,7 +3396,11 @@ impl Core {
         self.advance_upgrade();
         self.reset_respawn_guards_for_surviving_panes();
         self.close_exited_panes();
+        // Before the events go: a seen is sent for each dot this batch cleared on a remote.
+        self.send_seen();
+        self.sync_remote_focus();
         self.publish_events();
+        self.sync_remote_watches();
         self.sync_pane_sizes();
         // Before the frames, not after: `render` does not touch the model, and publishing
         // first means a reader that has seen a frame is reading a model at least as new as
@@ -3276,6 +3632,7 @@ impl Core {
                     | Event::ClientDetached { .. }
                     | Event::ServerStarted { .. }
                     | Event::TabSelected { .. }
+                    | Event::RemoteState { .. }
             )
         });
         self.subscribers.retain(|(filter, tx)| {
@@ -3299,27 +3656,10 @@ impl Core {
     /// Every pane viewed by a client that draws panes takes the size the one of those used last
     /// gives it (decision 0062). Panes without a drawing client keep their size.
     fn sync_pane_sizes(&mut self) {
-        // One entry per tab with a client that draws panes, carrying the first such client's
-        // size. A below-minimum client draws only the size notice, so it must not resize a PTY
-        // nobody can see. When every client is below the minimum, leave the existing pane size
-        // alone: a resize would churn its program for no visible result. `tab_workpanel` still
-        // raises an absent current size to the minimum, rather than adopting a tiny screen. The
-        // rectangle itself comes from `render::tab_workpanel`, the same function the
-        // renderer lays the boxes out with, so a pane's program and every client agree on
-        // its size. The recorded size is only the fallback for a tab without another drawing
-        // client, which cannot happen here: each entry was made from a drawing client.
-        let mut viewed: Vec<(TabId, Size)> = Vec::new();
-        for view in
-            self.model.clients.iter().filter(|view| {
-                view.size.cols >= render::MIN_COLS && view.size.rows >= render::MIN_ROWS
-            })
-        {
-            if !viewed.iter().any(|(t, _)| t == &view.tab) {
-                viewed.push((view.tab.clone(), view.size));
-            }
-        }
+        // A pane a link watches has the size the other machine gives it (decision 0069).
+        let watched = self.served.watched();
         let mut events = Vec::new();
-        for (tab_id, fallback) in viewed {
+        for (tab_id, fallback) in self.viewed_tabs() {
             let area = render::tab_workpanel(&self.model, &tab_id, fallback);
             let Some(tab) = self.model.tab(&tab_id) else {
                 continue;
@@ -3327,6 +3667,9 @@ impl Core {
             for (pane, rect) in
                 domux_core::model::layout::solve(&tab.layout, area, tab.zoomed.as_ref())
             {
+                if watched.contains(&pane) {
+                    continue;
+                }
                 // The box's chrome comes off in one place, `render::pane_screen`, which
                 // `provisional_size` uses too.
                 let inner = render::pane_screen(rect);
@@ -3351,6 +3694,29 @@ impl Core {
         }
     }
 
+    /// One entry per tab with a client that draws panes, carrying the first such client's size.
+    /// A below-minimum client draws only the size notice, so it must not resize a PTY nobody
+    /// can see. When every client is below the minimum, the existing pane size is left alone:
+    /// a resize would churn its program for no visible result. `tab_workpanel` still raises an
+    /// absent current size to the minimum, rather than adopting a tiny screen. The rectangle
+    /// itself comes from `render::tab_workpanel`, the same function the renderer lays the boxes
+    /// out with, so a pane's program and every client agree on its size. The recorded size is
+    /// only the fallback for a tab without another drawing client, which cannot happen here:
+    /// each entry was made from a drawing client.
+    fn viewed_tabs(&self) -> Vec<(TabId, Size)> {
+        let mut viewed: Vec<(TabId, Size)> = Vec::new();
+        for view in
+            self.model.clients.iter().filter(|view| {
+                view.size.cols >= render::MIN_COLS && view.size.rows >= render::MIN_ROWS
+            })
+        {
+            if !viewed.iter().any(|(t, _)| t == &view.tab) {
+                viewed.push((view.tab.clone(), view.size));
+            }
+        }
+        viewed
+    }
+
     fn render(&mut self) {
         let any_dirty = self.panes.values().any(|p| p.dirty);
         if !self.view_dirty && !any_dirty {
@@ -3364,7 +3730,8 @@ impl Core {
         // One view for every client on this server: the agent list is the same list
         // wherever it is drawn, and the glyph is the core's frame, not each client's.
         let now = self.deps.clock.now();
-        let agents = agents_view(&self.model, &self.facts, &mut self.agents, now);
+        let links = self.links.states();
+        let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         for view in self.model.clients.clone() {
             let Some(conn) = self.clients.get_mut(&view.id) else {
                 continue;
@@ -3393,6 +3760,7 @@ impl Core {
                 navigator: self.config.config.navigator.enabled,
                 theme,
                 dim_unfocused: self.config.config.terminal.dim_unfocused,
+                links: &links,
             };
             let (buffer, cursor) = render::compose(&input);
             conn.queue_frame(buffer, cursor);
@@ -3795,6 +4163,7 @@ pub(crate) fn agents_view(
     model: &Model,
     facts: &FactRegistry,
     state: &mut crate::agents::AgentsState,
+    links: &HashMap<String, domux_core::remote::LinkState>,
     now: DateTime<Local>,
 ) -> crate::render::agents_box::AgentsView {
     use crate::render::agents_box::{AgentEntry, AgentsView};
@@ -3832,6 +4201,8 @@ pub(crate) fn agents_view(
             recap: a.recap.clone(),
             workspace: a.workspace.clone(),
             project: crate::agents::context::project_of(model, a),
+            remote: a.remote.clone(),
+            dimmed: crate::render::remote_down(links, a.remote.as_deref()),
             place_with_tab: crate::agents::context::place_of(model, a),
             place_without_tab: crate::agents::context::place_without_tab(model, a),
             place_in_project: crate::agents::context::place_in_project(model, a),
@@ -3924,6 +4295,7 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | ServerStop(_)
         | ServerUpgrade(_)
         | EventsSubscribe(_)
+        | LinkOpen(_)
         | ConfigReload(_)
         | TabList(_)
         | ProjectList(_)
@@ -3942,7 +4314,11 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | StayAwakeDisable(_)
         | StayAwakeToggle(_)
         | PaneClaimPassthrough(_)
-        | PaneReleasePassthrough(_) => None,
+        | PaneReleasePassthrough(_)
+        | RemoteAdd(_)
+        | RemoteList(_)
+        | RemoteConnect(_)
+        | RemoteRemove(_) => None,
     }
 }
 
@@ -3955,7 +4331,7 @@ mod tests {
     use domux_core::api::NoParams;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    fn core(dir: &Path) -> Core {
+    pub(super) fn core(dir: &Path) -> Core {
         core_with_providers(dir, Vec::new()).0
     }
 
@@ -3968,10 +4344,25 @@ mod tests {
     }
 
     /// The same, over a state file that is there, for a test about what a start makes of one.
-    fn core_with(
+    pub(super) fn core_with(
         dir: &Path,
         providers: Vec<Arc<dyn crate::facts::FactProvider>>,
         state_file: &Path,
+    ) -> (Core, mpsc::Receiver<CoreMsg>) {
+        core_from(
+            dir,
+            providers,
+            state_file,
+            Arc::new(FakeInspector::default()),
+        )
+    }
+
+    /// The same, with an inspector the test holds, for a test about what the tick reads.
+    fn core_from(
+        dir: &Path,
+        providers: Vec<Arc<dyn crate::facts::FactProvider>>,
+        state_file: &Path,
+        inspector: Arc<FakeInspector>,
     ) -> (Core, mpsc::Receiver<CoreMsg>) {
         let project = dir.join("proj");
         std::fs::create_dir_all(&project).unwrap();
@@ -3987,13 +4378,14 @@ mod tests {
             handoff: None,
             deps: CoreDeps {
                 spawner: Arc::new(FakeSpawner::default()),
-                inspector: Arc::new(FakeInspector::default()),
+                inspector,
                 clock: Arc::new(FixedClock::at("2026-09-04T14:32:00")),
                 opener: Arc::new(crate::testing::RecordingOpener::default()),
                 runner: Arc::new(crate::command::FakeRunner::default()),
                 exec: Arc::new(crate::testing::FakeExec::default()),
                 id_seed: 7,
                 platform: "macos".into(),
+                links: Arc::new(crate::remote::spawn::FakeLinkSpawner::default()),
             },
         };
         let core = Core::new(
@@ -4012,7 +4404,7 @@ mod tests {
 
     /// One attached client, without a socket. `attach` is what builds a `ClientView`, so a
     /// test that hand-built one would be testing its own copy of the shape.
-    fn attached(core: &mut Core) -> ClientId {
+    pub(super) fn attached(core: &mut Core) -> ClientId {
         let (tx, rx) = mpsc::channel(8);
         // The receiver outlives the call: `attach` sends `Welcome`, and a closed channel
         // would make that send fail silently and the test read a state it did not set up.
@@ -6131,7 +6523,90 @@ mod tests {
     /// the pool turns on, and it is the same function.
     fn drawn(core: &mut Core) -> crate::render::agents_box::AgentsView {
         let now = core.deps.clock.now();
-        agents_view(&core.model, &core.facts, &mut core.agents, now)
+        agents_view(
+            &core.model,
+            &core.facts,
+            &mut core.agents,
+            &core.links.states(),
+            now,
+        )
+    }
+
+    /// The tick asks nothing about a remote's copy: the inspector's answer for a pane is about a
+    /// local process, and the copy's facts and records come in the remote's tree (decision
+    /// 0069). The copy's pane has a runtime here, as a remote pane has once a link watches it,
+    /// and the inspector puts an agent in front of every pane, so a tick that walked the copy
+    /// would write that agent's name over the tree's command and bind a local process to the
+    /// remote's record. The record's transcript is eleven minutes still, so a quiet check that
+    /// read it would take the row to `unknown`.
+    // A tokio test, because the tick connects the remote it finds, and a link is a task.
+    #[tokio::test]
+    async fn the_tick_leaves_a_remote_record_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let inspector = Arc::new(FakeInspector::default());
+        let (mut core, _rx) = core_from(
+            dir.path(),
+            Vec::new(),
+            &dir.path().join("missing.json"),
+            inspector.clone(),
+        );
+        core.model.add_remote("devbox", "domux").unwrap();
+        let tree = serde_json::from_value(serde_json::json!({
+            "projects": [{
+                "id": "pr_0001", "name": "api", "root": "/home/me/api",
+                "workspaces": [{
+                    "id": "w_0001", "handle": "main", "path": "/home/me/api",
+                    "tabs": [{
+                        "id": "t_0001",
+                        "layout": {"node": "leaf", "kind": "terminal", "id": "p_0001", "cwd": "/home/me/api"},
+                        "focused": "p_0001",
+                        "panes": [{"id": "p_0001", "command": "nvim"}],
+                    }],
+                }],
+            }],
+            "agents": [{"id": "a_0001", "kind": "claude", "state": "working", "workspace": "w_0001", "pane": "p_0001"}],
+        }))
+        .unwrap();
+        core.model.apply_tree("devbox", &tree).unwrap();
+        let ids = core.model.remote("devbox").unwrap().ids.clone();
+        let (pane, agent) = (
+            PaneId(ids["p_0001"].clone()),
+            AgentId(ids["a_0001"].clone()),
+        );
+        core.spawn_pane(&pane, Size { cols: 80, rows: 24 });
+        inspector.set(
+            Some(crate::process::ForegroundProcess {
+                pid: 4242,
+                name: "claude".into(),
+            }),
+            None,
+        );
+        let transcript = dir.path().join("transcript.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+        core.model.agent_mut(&agent).unwrap().transcript_path = Some(transcript);
+
+        core.handle(CoreMsg::Tick);
+        core.handle(CoreMsg::Tick);
+
+        let record = core.model.agent(&agent).expect("the record is still there");
+        assert_eq!(record.state, AgentState::Working);
+        assert_eq!(record.pid, None, "no local process is bound to it");
+        assert_eq!(
+            core.model.pane(&pane).unwrap().command.as_deref(),
+            Some("nvim"),
+            "the pane's command is the tree's"
+        );
+        let local = core.model.local_pane_ids()[0].clone();
+        assert!(
+            core.model.agent_on_pane(&local).is_some(),
+            "while the same tick did see the agent in front of the local pane"
+        );
     }
 
     /// A core and the pane its implicit workspace starts with, for a hook to report from.

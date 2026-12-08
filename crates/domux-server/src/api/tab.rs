@@ -53,7 +53,7 @@ fn info(ctx: &Ctx, ws: &WorkspaceId, tab: &TabId) -> Result<TabInfo, ApiError> {
     })
 }
 
-fn workspace_param(ctx: &Ctx, ws: Option<&str>) -> Result<WorkspaceId, ApiError> {
+pub(crate) fn workspace_param(ctx: &Ctx, ws: Option<&str>) -> Result<WorkspaceId, ApiError> {
     match ws {
         Some(s) => {
             let id: WorkspaceId = s.parse().map_err(|_| {
@@ -167,5 +167,7 @@ pub fn select(ctx: &mut Ctx, p: TabSelectParams) -> Result<Value, ApiError> {
     let events = ctx.model.select_tab(&client, &tab)?;
     ctx.events.extend(events);
     ctx.view_dirty = true;
+    let remote = ctx.model.remote_of_tab(&tab).map(str::to_string);
+    super::remote::connect_if_down(ctx, remote.as_deref());
     ok(Ack { ok: true })
 }

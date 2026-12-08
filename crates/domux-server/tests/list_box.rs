@@ -61,6 +61,7 @@ fn the_overlay_pad_keeps_a_blank_row_a_footer_row_and_two_cells_at_each_side() {
         scroll: 0,
         empty_text: "",
         pad: OVERLAY_PAD,
+        dim: None,
     }
     .render(Theme::domux(), area, &mut buf);
     assert_eq!(scroll, 0);
@@ -117,6 +118,7 @@ fn the_box_draws_its_title_its_rows_and_one_filled_row() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 22, 9), &mut buf);
     assert_eq!(scroll, 0);
@@ -168,6 +170,7 @@ fn the_box_draws_at_the_area_it_is_given_and_touches_nothing_outside_it() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(3, 2, 20, 9), &mut buf);
     assert_eq!(
@@ -203,6 +206,7 @@ fn a_box_that_is_not_focused_keeps_the_plain_border_and_still_fills_the_current_
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 20, 9), &mut buf);
     assert_eq!(buf[(0, 0)].fg, Color::Rgb(0x58, 0x5b, 0x70));
@@ -304,6 +308,7 @@ fn a_row_taller_than_the_box_shows_its_first_line_so_the_fill_stays_visible() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 8, 4), &mut buf);
     assert_eq!(scroll, 1);
@@ -327,6 +332,7 @@ fn a_scrolled_box_starts_at_the_scroll_line_and_never_draws_a_sticky_header() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 22, 5), &mut buf);
     assert_eq!(scroll, 4);
@@ -361,6 +367,7 @@ fn a_row_above_the_scroll_line_is_not_drawn() {
         scroll: 3,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 20, 4), &mut buf);
     assert_eq!(
@@ -391,6 +398,7 @@ fn an_empty_box_says_what_is_missing_rather_than_drawing_nothing() {
         scroll: 2,
         empty_text: "No projects yet. domux open .",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 34, 5), &mut buf);
     assert_eq!(scroll, 0, "there is nothing to scroll past");
@@ -415,6 +423,7 @@ fn an_empty_text_wider_than_the_box_is_cut_rather_than_written_over_the_border()
         scroll: 0,
         empty_text: "No projects yet. domux open .",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 12, 3), &mut buf);
     assert_eq!(row(&buf, 1), "│ No proj… │");
@@ -433,6 +442,7 @@ fn an_empty_text_wider_than_the_box_wraps_onto_the_rows_below_it() {
         scroll: 0,
         empty_text: "No projects yet. open",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 14, 5), &mut buf);
     // 14 wide and not 12: the pad takes a column off each side, and at 12 the last line has
@@ -458,6 +468,7 @@ fn a_line_wider_than_the_box_is_cut_by_grapheme_with_an_ellipsis() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 12, 3), &mut buf);
     // The cell after a wide grapheme is reset to a space, as `render_grid` and `put` leave
@@ -502,6 +513,7 @@ fn nothing_is_drawn_after_the_span_that_was_cut() {
             scroll: 0,
             empty_text: "",
             pad: SIDEBAR_PAD,
+            dim: None,
         }
         .render(Theme::domux(), Rect::new(0, 0, 10, 3), &mut buf);
         (row(&buf, 1), buf[(7, 1)].symbol().to_string())
@@ -545,6 +557,7 @@ fn spans_that_fit_are_drawn_one_after_another_in_their_own_styles() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 20, 3), &mut buf);
     assert_eq!(row(&buf, 1), "│ auth feat/auth   │");
@@ -584,6 +597,7 @@ fn the_fill_brightens_the_row_and_leaves_the_rows_around_it_alone() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 14, 4), &mut buf);
     assert!(
@@ -626,6 +640,7 @@ fn a_row_cannot_write_over_the_border_with_text_a_terminal_cannot_draw() {
         scroll: 0,
         empty_text: "",
         pad: SIDEBAR_PAD,
+        dim: None,
     }
     .render(Theme::domux(), Rect::new(0, 0, 12, 3), &mut buf);
     assert_eq!(
@@ -656,6 +671,7 @@ fn a_box_with_no_room_inside_draws_nothing_and_keeps_the_scroll_it_was_given() {
             scroll: 3,
             empty_text: "nothing",
             pad: SIDEBAR_PAD,
+            dim: None,
         }
         .render(Theme::domux(), Rect::new(0, 0, w, h), &mut buf);
         assert_eq!(scroll, 3, "a {w}x{h} box has no view to correct");

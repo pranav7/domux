@@ -245,7 +245,8 @@ fn built_rows(input: &RenderInput, area: Rect) -> (crate::render::projects_box::
         cursor,
         input.view.workspace.as_str(),
         Extras::compact(content_width(area.width, SIDEBAR_PAD))
-            .with_numbers(input.view.shows_agent_numbers()),
+            .with_numbers(input.view.shows_agent_numbers())
+            .with_links(input.links),
         input.navigator.then_some(input.agents),
     );
     (built, focused)
@@ -334,6 +335,7 @@ fn draw_projects(input: &RenderInput, area: Rect, buf: &mut Buffer) {
         scroll: input.list_scroll(),
         empty_text: &empty,
         pad: pad_for(input.navigator),
+        dim: Some(input.remote_dim()),
     }
     .render(input.theme, area, buf);
 }
@@ -377,6 +379,7 @@ fn draw_agents(input: &RenderInput, area: Rect, buf: &mut Buffer) {
         // row of one starting in a different place from a row of the other would read as an
         // indent nobody meant (decision record 0023).
         pad: SIDEBAR_PAD,
+        dim: Some(input.remote_dim()),
     }
     .render(input.theme, area, buf);
 }
@@ -605,6 +608,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         draw(&input, buf);
     }
@@ -633,6 +637,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         draw(&input, buf);
     }
@@ -707,6 +712,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         hint_row(&input, area, buf);
     }
@@ -1231,6 +1237,8 @@ mod tests {
             recap: Some("read the transcript".into()),
             workspace: domux_core::ids::WorkspaceId("w_c3a1".into()),
             project: "audrey-app".into(),
+            remote: None,
+            dimmed: false,
             place_with_tab: "audrey-app › main › pr1".into(),
             place_without_tab: "audrey-app › main".into(),
             place_in_project: "main › pr1".into(),
@@ -1279,6 +1287,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, 38, 1));
         hint_row(&input, Rect::new(0, 0, 38, 1), &mut buf);
@@ -1355,6 +1364,7 @@ mod tests {
                 navigator: false,
                 theme: domux_core::theme::Theme::domux(),
                 dim_unfocused: 0,
+                links: &std::collections::HashMap::new(),
             };
             let mut buf = Buffer::empty(Rect::new(0, 0, 120, 24));
             draw(&input, &mut buf);

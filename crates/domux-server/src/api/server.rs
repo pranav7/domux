@@ -29,6 +29,7 @@ pub fn info(ctx: &mut Ctx) -> Result<Value, ApiError> {
         pid: std::process::id(),
         started_at: ctx.started_at.to_string(),
         upgraded_at: ctx.upgraded_at.map(str::to_string),
+        last_input_at: ctx.last_input_at.map(str::to_string),
         // The keymap's, not the file's: what answers keys right now.
         leader: ctx.config.keymap.leader.to_string(),
         config_error: ctx.config.error.as_ref().map(|e| e.to_string()),

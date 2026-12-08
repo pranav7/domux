@@ -9,6 +9,7 @@ use domux_core::names::{BIN_NAME, OLD_NAME, PRODUCT_NAME};
 use domux_core::paths;
 use domux_server::pane::RealSpawner;
 use domux_server::process::RealInspector;
+use domux_server::remote::spawn::SshSpawner;
 use domux_server::{load_config, CoreDeps, Server, ServerOptions, SystemClock};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -39,7 +40,11 @@ pub enum ServerAction {
     /// Replace the running server with this binary; every pane keeps running
     Upgrade,
     /// Show version, socket, state directory, config and clients
-    Status,
+    Status {
+        /// Print the server's answer to `server.info` as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the path of the server log
     Log,
     /// Run the server in the foreground (used by start)
@@ -60,7 +65,7 @@ pub async fn run(cmd: ServerCmd) -> anyhow::Result<()> {
         ServerAction::Stop => stop().await,
         ServerAction::Restart => restart().await,
         ServerAction::Upgrade => upgrade().await,
-        ServerAction::Status => status().await,
+        ServerAction::Status { json } => status(json).await,
         ServerAction::Log => super::print_line(&paths::log_file().display().to_string()),
         ServerAction::Run(args) => run_server(args.handoff).await,
     }
@@ -282,8 +287,11 @@ async fn stop_if_running() -> anyhow::Result<bool> {
 /// The report is data, so it goes to stdout. It is read out of the typed result rather
 /// than poked at by field name, so a server whose answer this build cannot read fails
 /// rather than printing a line of question marks.
-async fn status() -> anyhow::Result<()> {
+async fn status(json: bool) -> anyhow::Result<()> {
     let info: ServerInfo = call_as("server.info", serde_json::json!({})).await?;
+    if json {
+        return print_line(&serde_json::to_string_pretty(&info)?);
+    }
     let upgraded = info
         .upgraded_at
         .as_deref()
@@ -398,6 +406,15 @@ fn carry_over_from_the_old_name() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The ssh a link runs: the program `DOMUX_SSH` names, or `ssh` from the `PATH`. A test
+/// points it at a fake, so no test runs ssh against a real machine.
+pub(crate) fn ssh_program() -> PathBuf {
+    std::env::var_os("DOMUX_SSH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ssh"))
+}
+
 async fn serve(state_dir: PathBuf, handoff: Option<PathBuf>) -> anyhow::Result<()> {
     let opts = ServerOptions {
         socket_path: socket(),
@@ -416,6 +433,9 @@ async fn serve(state_dir: PathBuf, handoff: Option<PathBuf>) -> anyhow::Result<(
             runner: Arc::new(domux_server::command::RealRunner::default()),
             exec: Arc::new(domux_server::upgrade::RealExec),
             platform: std::env::consts::OS.into(),
+            links: Arc::new(SshSpawner {
+                program: ssh_program(),
+            }),
         },
     };
     let handle = Server::start(opts).await?;

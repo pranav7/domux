@@ -9,12 +9,17 @@
 //! made. Nothing here computes a path from the machine it runs on.
 
 use domux_core::config::Config;
-use domux_core::facts::{FactKey, FACT_PR};
-use domux_core::ids::WorkspaceId;
+use domux_core::facts::{Fact, FactKey, FACT_BRANCH, FACT_PR};
+use domux_core::ids::{PaneId, WorkspaceId};
+use domux_core::model::{Model, Project};
+use domux_core::remote::tree::Tree;
+use domux_core::state_file;
+use domux_server::facts::{FactProvider, FactTarget, ProviderScope};
 use domux_server::testing::{Harness, HarnessOptions};
 use domux_server::FixedClock;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The clock every harness server runs on. A cached fact stamped from anything else is
@@ -779,4 +784,168 @@ async fn the_facts_of_a_pruned_workspace_are_forgotten_and_its_neighbour_keeps_i
         None,
         "and the pruned one's pull request is not kept for a record nothing holds"
     );
+}
+
+/// A state file holding a git project at `here` and the copy of the remote `devbox`: one git
+/// project whose root is a path this machine does not have, with a tab of two panes in `main`
+/// and no tab in `workspace-1`. Answers the copy as the file holds it.
+fn state_with_a_copy(state: &Path, here: &Path) -> Project {
+    let mut m = Model::new(5);
+    m.add_git_project(here.to_path_buf(), "main".into())
+        .unwrap();
+    m.add_remote("devbox", "domux").unwrap();
+    let leaf =
+        |id: &str| json!({"node": "leaf", "kind": "terminal", "id": id, "cwd": "/home/me/api"});
+    let tree: Tree = serde_json::from_value(json!({
+        "projects": [{
+            "id": "pr_0001",
+            "name": "api",
+            "root": "/home/me/api",
+            "kind": {"kind": "git", "default_branch": "main"},
+            "workspaces": [
+                {
+                    "id": "w_0001", "handle": "main", "path": "/home/me/api",
+                    "tabs": [{
+                        "id": "t_0001",
+                        "layout": {"node": "split", "dir": "right", "ratio": 0.5, "first": leaf("p_0001"), "second": leaf("p_0002")},
+                        "focused": "p_0001",
+                    }],
+                },
+                {"id": "w_0002", "handle": {"slot": 1}, "path": "/home/me/api/.domux/worktrees/workspace-1"},
+            ],
+        }],
+    }))
+    .unwrap();
+    m.apply_tree("devbox", &tree).unwrap();
+    std::fs::create_dir_all(state).unwrap();
+    let json = state_file::to_json(&state_file::snapshot(&m, "2026-12-08T10:00:00Z"));
+    std::fs::write(state.join("state.json"), json).unwrap();
+    m.projects.into_iter().find(|p| p.remote.is_some()).unwrap()
+}
+
+/// A temporary directory with a state file built by `state_with_a_copy` and the local project's
+/// folder, which has to exist or the start prunes it.
+fn fixture() -> (tempfile::TempDir, PathBuf, Project) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, here) = (tmp.path().join("state"), tmp.path().join("here"));
+    std::fs::create_dir_all(&here).unwrap();
+    let copy = state_with_a_copy(&state, &here);
+    (tmp, state, copy)
+}
+
+/// The copy's projects of a model.
+fn copies(m: &Model) -> Vec<&Project> {
+    m.projects.iter().filter(|p| p.remote.is_some()).collect()
+}
+
+/// A remote project is on the remote, so the start leaves it as the file holds it: its root not
+/// being on this machine is no reason to prune it, a workspace of it with no tab gets none, and
+/// no shell starts for any pane of it.
+#[tokio::test]
+async fn a_remote_project_survives_a_restart_and_starts_no_shell() {
+    let (_tmp, state, saved) = fixture();
+    let mut h = Harness::start_with(HarnessOptions {
+        state_dir: Some(state),
+        ..HarnessOptions::new(Config::default(), 80, 24)
+    })
+    .await;
+    h.frame(h.client.clone()).await;
+
+    let model = h.model();
+    let copy = copies(&model);
+    assert_eq!(copy.len(), 1, "the copy survives the start");
+    let shape = |p: &Project| -> Vec<(WorkspaceId, Vec<Vec<PaneId>>)> {
+        p.workspaces
+            .iter()
+            .map(|w| {
+                (
+                    w.id.clone(),
+                    w.tabs.iter().map(|t| t.layout.pane_ids()).collect(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        shape(copy[0]),
+        shape(&saved),
+        "with exactly the tabs the file gave it"
+    );
+    assert!(saved.workspaces[1].tabs.is_empty());
+
+    let spawned: Vec<PaneId> = h
+        .spawner
+        .as_ref()
+        .unwrap()
+        .requests()
+        .into_iter()
+        .map(|r| r.pane)
+        .collect();
+    assert!(!spawned.is_empty(), "the local project's pane started");
+    assert_eq!(
+        spawned,
+        model.local_pane_ids(),
+        "and only the local panes did"
+    );
+}
+
+/// What a recording provider was asked about.
+#[derive(Default)]
+struct Recording(Mutex<Vec<FactKey>>);
+
+impl FactProvider for Recording {
+    fn name(&self) -> &str {
+        FACT_BRANCH
+    }
+    fn interval(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+    fn scope(&self) -> ProviderScope {
+        ProviderScope::Workspace
+    }
+    fn fetch(&self, target: &FactTarget) -> Result<Option<Fact>, String> {
+        self.0.lock().unwrap().push(target.key.clone());
+        Ok(None)
+    }
+}
+
+/// A remote workspace's branch comes in the remote's tree. Asking git on this machine would
+/// run it in a path that is the remote's, or in nothing at all.
+#[tokio::test]
+async fn a_remote_workspace_is_never_asked_for_its_branch() {
+    let (_tmp, state, saved) = fixture();
+    let recording = Arc::new(Recording::default());
+    let mut h = Harness::start_with(HarnessOptions {
+        state_dir: Some(state),
+        providers: vec![recording.clone()],
+        ..HarnessOptions::new(Config::default(), 80, 24)
+    })
+    .await;
+    h.frame(h.client.clone()).await;
+    let here = h
+        .model()
+        .projects
+        .iter()
+        .find(|p| p.remote.is_none())
+        .unwrap()
+        .workspaces[0]
+        .id
+        .clone();
+    let asked = FactKey::workspace(&here, FACT_BRANCH);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !recording.0.lock().unwrap().contains(&asked) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the provider never asked about the local workspace"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let keys = recording.0.lock().unwrap().clone();
+    for w in &saved.workspaces {
+        assert!(
+            !keys.contains(&FactKey::workspace(&w.id, FACT_BRANCH)),
+            "{} of the remote was asked: {keys:?}",
+            w.id
+        );
+    }
 }

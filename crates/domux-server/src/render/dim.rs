@@ -13,6 +13,20 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
+/// One step of dimming for one client: how far, and towards the colours its terminal answered.
+#[derive(Debug, Clone, Copy)]
+pub struct Dim<'a> {
+    pub percent: u8,
+    pub colors: &'a TerminalColors,
+}
+
+impl Dim<'_> {
+    /// `dim` over `area` by this step.
+    pub fn apply(&self, buf: &mut Buffer, area: Rect) {
+        dim(buf, area, self.percent, self.colors);
+    }
+}
+
 /// Mixes every cell of `area` `percent` of the way towards the terminal's background. 0 leaves
 /// the cells as they are.
 pub fn dim(buf: &mut Buffer, area: Rect, percent: u8, colors: &TerminalColors) {

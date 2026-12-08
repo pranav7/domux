@@ -3,6 +3,7 @@
 //! about workspaces or agents; the caller builds the rows.
 
 use crate::render::boxed::{put_within, Boxed};
+use crate::render::dim::Dim;
 use crate::render::theme::color;
 use domux_core::fuzzy;
 use domux_core::text::{
@@ -23,6 +24,9 @@ pub struct ListRow {
     pub key: Option<String>,
     /// What `/` matches against: the row's fields, parted by `fuzzy::FIELD_SEPARATOR`.
     pub filter_text: String,
+    /// Drawn one dimming step past the rest of the box: a row of a remote whose link is not
+    /// live (decision 0069). It stays where it is and acts as it always does.
+    pub dimmed: bool,
 }
 
 impl ListRow {
@@ -31,6 +35,7 @@ impl ListRow {
             lines,
             key: None,
             filter_text: String::new(),
+            dimmed: false,
         }
     }
 
@@ -39,6 +44,7 @@ impl ListRow {
             lines: vec![Line::from("")],
             key: None,
             filter_text: String::new(),
+            dimmed: false,
         }
     }
 
@@ -51,6 +57,23 @@ impl ListRow {
             lines,
             key: Some(key.into()),
             filter_text: filter_text.into().to_lowercase(),
+            dimmed: false,
+        }
+    }
+
+    /// The same row, drawn one dimming step past the rest of the box.
+    pub fn dimmed(self) -> ListRow {
+        ListRow {
+            dimmed: true,
+            ..self
+        }
+    }
+
+    /// The same row with `f` applied to each of its lines.
+    pub fn map_lines(self, f: impl FnMut(Line<'static>) -> Line<'static>) -> ListRow {
+        ListRow {
+            lines: self.lines.into_iter().map(f).collect(),
+            ..self
         }
     }
 
@@ -209,6 +232,9 @@ pub struct ListBox<'a> {
     pub empty_text: &'a str,
     /// The space between the border and the rows. `SIDEBAR_PAD` or `OVERLAY_PAD`.
     pub pad: Pad,
+    /// The step a dimmed row is drawn at, past whatever dims the whole box. `None` draws a
+    /// dimmed row as any other.
+    pub dim: Option<Dim<'a>>,
 }
 
 impl ListBox<'_> {
@@ -302,6 +328,9 @@ impl ListBox<'_> {
                     }
                 }
                 draw_line(theme, line, text_x, at, text_width, fill, buf);
+                if let Some(dim) = self.dim.filter(|_| row.dimmed) {
+                    dim.apply(buf, Rect::new(inner.x, at, inner.width, 1));
+                }
             }
         }
         scroll

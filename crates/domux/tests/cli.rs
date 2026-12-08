@@ -97,6 +97,29 @@ async fn api_server_info_prints_json_and_unknown_methods_fail_on_stderr() {
         .contains("not_found: method pane.explode does not exist"));
 }
 
+/// `link.open` turns the connection into a link that answers in frames, so `api` would wait
+/// for a line that never comes. It is refused before anything is sent.
+#[tokio::test]
+async fn api_link_open_is_refused_rather_than_waiting() {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_domux"))
+            .env("DOMUX_SOCKET", "/nonexistent/sock")
+            .args(["api", "link.open"])
+            .output(),
+    )
+    .await
+    .expect("api link.open returned")
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("link.open turns the connection into a link"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The schema describes this build, so it answers with nothing listening.
 #[tokio::test]
 async fn api_schema_needs_no_server() {
@@ -264,6 +287,27 @@ async fn server_status_reports_a_running_server_and_a_stopped_one() {
         String::from_utf8_lossy(&out.stderr).trim(),
         "The server is not running. Start it with domux server start."
     );
+}
+
+#[tokio::test]
+async fn server_status_json_prints_the_server_info() {
+    let h = Harness::start(Config::default(), 40, 10).await;
+    let out = domux(&h)
+        .args(["server", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: domux_core::api::ServerInfo = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(info.version, domux_core::VERSION);
+    assert_eq!(info.last_input_at, None);
+    let raw: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(raw["last_input_at"].is_null());
 }
 
 /// `events` is the one subcommand that keeps its connection. The subscription has to be

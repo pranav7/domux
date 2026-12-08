@@ -731,3 +731,47 @@ async fn help_inside_the_box_lists_the_box_keys_first_after_the_help_has_been_cl
         "before the leader table:\n{f}"
     );
 }
+
+/// The agents overlay heads a remote's agents with the header the Navigator draws for that
+/// project: the name, then the globe and the host (decision 0069).
+#[tokio::test]
+async fn the_agents_overlay_heads_a_remote_project_with_its_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = HarnessOptions::new(Config::default(), 80, 24);
+    opts.project_root = Some(dir.path().join("audrey-app"));
+    let mut remote = Harness::start_with(opts).await;
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    h.link_to(&remote, "devbox").await;
+    let pane = remote.focused_pane(remote.client.clone());
+    remote.report(pane, AgentKind::Claude, CLAUDE_STARTS).await;
+    let here = h.focused_pane(h.client.clone());
+    h.report(here, AgentKind::Codex, CODEX_STARTS).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while h.model().agents.len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the remote's agent never reached the copy"
+        );
+        h.api("server.info", json!({})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let f = open_overlay(&mut h).await;
+
+    let remote_header = row_holding(&f, "AUDREY-APP \u{f0ac} devbox ─");
+    assert_eq!(
+        row_holding(&f, "claude"),
+        remote_header + 1,
+        "the remote's agent is in its group:\n{f}"
+    );
+    let local_header = row_holding(&f, "PROJ ─");
+    assert!(
+        !row(&f, local_header).contains('\u{f0ac}'),
+        "a project of this machine takes no mark:\n{f}"
+    );
+    assert_eq!(
+        row_holding(&f, "codex"),
+        local_header + 1,
+        "this machine's agent is in its own group:\n{f}"
+    );
+}

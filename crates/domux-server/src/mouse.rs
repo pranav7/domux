@@ -127,9 +127,11 @@ fn alternate_scroll(core: &mut Core, pane: &PaneId, lines: i16) -> bool {
         (false, true) => b"\x1bOB",
         (false, false) => b"\x1b[B",
     };
-    rt.write(&key.repeat(lines.unsigned_abs() as usize));
+    let keys = key.repeat(lines.unsigned_abs() as usize);
     rt.pressed_at = None;
-    if rt.copy.is_some() {
+    let copying = rt.copy.is_some();
+    core.type_into(pane, &keys);
+    if copying {
         crate::input::leave_copy_mode(core, pane);
     }
     for conn in core.clients.values_mut() {
@@ -601,7 +603,7 @@ fn report(core: &mut Core, pane: &PaneId, event: MouseEvent) -> bool {
     if out.is_empty() {
         return false;
     }
-    rt.write(&out);
+    core.type_into(pane, &out);
     true
 }
 

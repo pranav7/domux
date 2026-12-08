@@ -17,6 +17,7 @@ pub mod mouse;
 pub mod pane;
 pub mod persist;
 pub mod process;
+pub mod remote;
 pub mod render;
 pub mod socket;
 pub mod stay_awake;
@@ -234,6 +235,8 @@ pub struct CoreDeps {
     /// The operating system, as `std::env::consts::OS` spells it. Given rather than read, so
     /// a test can ask what this server does on a machine it is not running on.
     pub platform: String,
+    /// How a link to a remote starts (decision 0069): the system `ssh`, or a fake in a test.
+    pub links: Arc<dyn crate::remote::spawn::LinkSpawner>,
 }
 
 pub struct ServerOptions {

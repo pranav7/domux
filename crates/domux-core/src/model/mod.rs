@@ -4,10 +4,12 @@
 pub mod agent;
 pub mod focus;
 pub mod layout;
+pub mod remote;
 
 pub use agent::{transition, Agent, AgentEvent, AgentKind, AgentReport, AgentSource, AgentState};
 pub use focus::{ConfirmKind, Focus, Overlay, PromptKind, RegionKind, RowTarget, TextInput};
 pub use layout::{Direction, LayoutNode, Pane, PaneContent, Rect, SplitDir, SwapDir};
+pub use remote::{Remote, TreeApplied};
 
 use crate::api::{ApiError, Event};
 use crate::ids::{AgentId, ClientId, IdGen, PaneId, ProjectId, TabId, WorkspaceId};
@@ -43,6 +45,10 @@ pub struct Model {
     /// should be one, and the server keeps the two in step (decision 0029).
     #[serde(default)]
     pub stay_awake: bool,
+    /// The machines this server reaches over ssh, each with its table of ids (decision 0069).
+    /// Their projects are in `projects`, marked with the host.
+    #[serde(default)]
+    pub remotes: Vec<Remote>,
     #[serde(skip, default = "default_idgen")]
     idgen: IdGen,
     /// Counts client inputs so `most_recent_client` has an order. Not persisted.
@@ -94,6 +100,7 @@ impl PartialEq for Model {
             last_workspace,
             sidebar_open,
             stay_awake,
+            remotes,
             idgen: _,
             activity_seq: _,
             retired: _,
@@ -104,6 +111,7 @@ impl PartialEq for Model {
             && *last_workspace == other.last_workspace
             && *sidebar_open == other.sidebar_open
             && *stay_awake == other.stay_awake
+            && *remotes == other.remotes
     }
 }
 
@@ -150,6 +158,10 @@ pub struct Project {
     pub root: PathBuf,
     pub kind: ProjectKind,
     pub workspaces: Vec<Workspace>,
+    /// The host of the remote this project is a copy of, or `None` for a project on this
+    /// machine (decision 0069).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// The refusal `main` earns, in one spelling. `Model::remove_workspace` is the last guard
@@ -477,6 +489,7 @@ impl Model {
             last_workspace: None,
             sidebar_open: false,
             stay_awake: false,
+            remotes: Vec::new(),
             idgen: IdGen::from_seed(seed),
             activity_seq: 0,
             retired: VecDeque::new(),
@@ -557,6 +570,13 @@ impl Model {
                 })
         }) || self.clients.iter().any(|c| c.id.as_str() == id)
             || self.agents.iter().any(|a| a.id.as_str() == id)
+            // A remote's table holds the local id of every object it has named, including
+            // agents, which the state file does not keep. An id waiting for its record to come
+            // back in the next tree is still taken.
+            || self
+                .remotes
+                .iter()
+                .any(|r| r.ids.values().any(|local| local == id))
     }
 
     /// Registers a project at `root` with its `main` workspace and no tabs. The project's
@@ -592,6 +612,7 @@ impl Model {
                 tabs: Vec::new(),
                 last_tab: None,
             }],
+            remote: None,
         });
         if self.last_workspace.is_none() {
             self.last_workspace = Some(wid.clone());
@@ -614,6 +635,16 @@ impl Model {
             .first()
             .and_then(|p| p.workspaces.first())
             .map(|w| w.id.clone())
+    }
+
+    /// `last_workspace` names a workspace the model holds, or the first one when it named one
+    /// that went.
+    pub(crate) fn reseat_last_workspace(&mut self) {
+        if let Some(ws) = &self.last_workspace {
+            if self.workspace(ws).is_none() {
+                self.last_workspace = self.first_workspace();
+            }
+        }
     }
 
     pub fn workspace(&self, id: &WorkspaceId) -> Option<&Workspace> {
@@ -731,11 +762,18 @@ impl Model {
     }
 
     pub fn touch_client(&mut self, id: &ClientId) {
-        self.activity_seq += 1;
-        let seq = self.activity_seq;
+        let seq = self.next_activity();
         if let Some(c) = self.client_mut(id) {
             c.last_active_seq = seq;
         }
+    }
+
+    /// The next number in the order clients were last active in, for an actor that is not a
+    /// client here, such as a person typing over a served link (decision 0069), to be ordered
+    /// against them.
+    pub fn next_activity(&mut self) -> u64 {
+        self.activity_seq += 1;
+        self.activity_seq
     }
 
     pub fn attach_client(&mut self, view: ClientView) -> Vec<Event> {
@@ -775,6 +813,7 @@ impl Model {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         };
         w.tabs.push(Tab {
             id: tid.clone(),
@@ -938,6 +977,7 @@ impl Model {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         };
         let t = self.tab_mut(&loc.tab).expect("tab exists");
         // `pane_location` already found `pane` in this tab's layout, so the split cannot
@@ -1275,9 +1315,13 @@ impl Model {
         ))
     }
 
-    /// A project already registered at `root`, so `project.add` is idempotent.
+    /// A project of this machine already registered at `root`, so `project.add` is
+    /// idempotent. A remote's project is never one: its root is a path on another machine, and
+    /// a local project at the same path is a different project (decision 0069).
     pub fn project_at(&self, root: &Path) -> Option<&Project> {
-        self.projects.iter().find(|p| p.root == root)
+        self.projects
+            .iter()
+            .find(|p| p.remote.is_none() && p.root == root)
     }
 
     pub fn project(&self, id: &ProjectId) -> Option<&Project> {
@@ -1486,13 +1530,7 @@ impl Model {
             doomed.extend(Self::ids_under_workspace(w));
         }
         self.projects.retain(|p| &p.id != id);
-        if self
-            .last_workspace
-            .as_ref()
-            .is_some_and(|w| gone.contains(w))
-        {
-            self.last_workspace = self.first_workspace();
-        }
+        self.reseat_last_workspace();
         for doomed_id in doomed {
             self.retire(doomed_id);
         }
@@ -1683,6 +1721,15 @@ impl Model {
         self.agents.iter().find(|a| a.pane.as_ref() == Some(pane))
     }
 
+    /// Every project in the order the Navigator lists them: by name without case, and a
+    /// remote's project after this machine's project of the same name (decision 0069). The
+    /// Navigator draws in this order and `navigator_agents` numbers in it, so the two agree.
+    pub fn projects_in_order(&self) -> Vec<&Project> {
+        let mut projects: Vec<&Project> = self.projects.iter().collect();
+        projects.sort_by_key(|p| (p.name.to_lowercase(), p.remote.clone()));
+        projects
+    }
+
     /// Every agent in the order the Navigator lists them: projects by name without case,
     /// workspaces in their own order, and each workspace's agents in the order they started.
     /// An agent's number is its place here counted from 1, which `D-1` to `D-9` open and the
@@ -1692,9 +1739,7 @@ impl Model {
     /// that opened the third agent of some other list would open a row the reader cannot see
     /// the number of. An agent whose workspace no project holds has no row and no number.
     pub fn navigator_agents(&self) -> Vec<&Agent> {
-        let mut projects: Vec<&Project> = self.projects.iter().collect();
-        projects.sort_by_key(|p| p.name.to_lowercase());
-        projects
+        self.projects_in_order()
             .into_iter()
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| self.agents.iter().filter(move |a| a.workspace == w.id))
@@ -4251,6 +4296,41 @@ mod tests {
         assert!(past.message.contains("numbers 3"), "{}", past.message);
         assert!(m.resolve_agent_target("#0").is_err());
         assert!(m.resolve_agent_target("#two").is_err());
+    }
+
+    /// A remote's project of the same name as one of this machine's comes after it, wherever
+    /// it sits in `projects`, so the numbers run down the Navigator (decisions 0065 and 0069).
+    #[test]
+    fn a_remote_project_of_the_same_name_comes_after_this_machine_s_and_numbers_after_it() {
+        let mut m = Model::new(7);
+        let (_, there, _) = m.add_folder_project(PathBuf::from("/x/audrey")).unwrap();
+        let (_, here, _) = m.add_folder_project(PathBuf::from("/y/audrey")).unwrap();
+        m.projects[0].remote = Some("devbox".into());
+        let start = |m: &mut Model, ws: &WorkspaceId, sid: &str| {
+            let (_, pane, _) = m.create_tab(ws, PathBuf::from("/x")).unwrap();
+            m.report_agent(
+                &pane,
+                AgentKind::Claude,
+                hook(AgentEvent::SessionStart, sid),
+                "2026-09-04T14:00:00+00:00",
+            )
+            .unwrap()
+            .unwrap()
+            .agent
+        };
+        let on_devbox = start(&mut m, &there, "r");
+        let on_laptop = start(&mut m, &here, "l");
+
+        let remotes: Vec<Option<&str>> = m
+            .projects_in_order()
+            .iter()
+            .map(|p| p.remote.as_deref())
+            .collect();
+        assert_eq!(remotes, vec![None, Some("devbox")]);
+        let order: Vec<AgentId> = m.navigator_agents().iter().map(|a| a.id.clone()).collect();
+        assert_eq!(order, vec![on_laptop.clone(), on_devbox.clone()]);
+        assert_eq!(m.resolve_agent_target("#1").unwrap(), on_laptop);
+        assert_eq!(m.resolve_agent_target("#2").unwrap(), on_devbox);
     }
 
     #[test]

@@ -771,6 +771,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         footer(&input, hints, area, buf);
     }

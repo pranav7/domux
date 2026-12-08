@@ -35,7 +35,9 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         &input.view.filter,
         input.list_cursor(),
         input.view.workspace.as_str(),
-        Extras::switcher(inner_width).with_numbers(input.view.shows_agent_numbers()),
+        Extras::switcher(inner_width)
+            .with_numbers(input.view.shows_agent_numbers())
+            .with_links(input.links),
         input.navigator.then_some(input.agents),
     );
     let lines = rows
@@ -55,6 +57,7 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         scroll: input.list_scroll(),
         empty_text: &empty,
         pad: OVERLAY_PAD,
+        dim: Some(input.remote_dim()),
     }
     .render(input.theme, area, buf);
     // The footer's row is the box's last, inside the border (MUX-16), so the keys read as
@@ -126,6 +129,7 @@ mod tests {
             name: "proj".into(),
             root: "/p".into(),
             kind: ProjectKind::Folder,
+            remote: None,
             workspaces,
         });
         model
@@ -161,6 +165,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
         draw(&input, &mut buf);
@@ -352,6 +357,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
+            links: &std::collections::HashMap::new(),
         };
         let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 80, 24));
         draw(&input, &mut buf);

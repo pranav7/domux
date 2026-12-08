@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use domux_core::api::{Request, Response};
+use domux_core::config::Config;
 use domux_core::proto::{
     encode, Capabilities, ClientMsg, Decoder, Hello, ServerMsg, PROTOCOL_VERSION,
 };
@@ -10,8 +11,9 @@ use domux_core::theme::Desktop;
 use domux_server::core::CoreMsg;
 use domux_server::pane::{FakeSpawner, PtyHandle, PtySpawner, SpawnRequest};
 use domux_server::process::FakeInspector;
-use domux_server::testing::RecordingOpener;
-use domux_server::{load_config, CoreDeps, FixedClock, Server, ServerOptions};
+use domux_server::testing::{Harness, RecordingOpener};
+use domux_server::{load_config, Clock, CoreDeps, FixedClock, Server, ServerOptions};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +51,7 @@ async fn start_with_config(config: &str) -> (domux_server::ServerHandle, tempfil
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     (Server::start(opts).await.unwrap(), dir)
@@ -377,6 +380,7 @@ async fn a_broken_config_is_reported_and_the_server_still_starts() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -443,6 +447,7 @@ async fn a_shell_that_exits_immediately_has_bounded_respawns_and_keeps_the_serve
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -542,6 +547,7 @@ async fn a_workspace_whose_shell_survives_gets_its_full_respawn_allowance_back()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -631,6 +637,7 @@ async fn a_client_attached_when_the_guard_trips_is_told_which_shell_failed() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -728,6 +735,7 @@ async fn enter_on_a_retained_pane_starts_no_shell_until_the_config_is_reloaded()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -885,6 +893,7 @@ async fn a_pane_that_is_not_the_workspaces_last_does_not_spend_the_respawn_allow
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -1020,4 +1029,81 @@ fn a_socket_directory_the_server_creates_is_private() {
         & 0o777;
     assert_eq!(mode, 0o700, "directory mode is {mode:o}, not 0700");
     drop(listener);
+}
+
+/// What a person last typed is the `server.info` field the remote design reads, so it is
+/// RFC 3339 in UTC and the same text the clock gives.
+fn utc_now(h: &Harness) -> Value {
+    json!(h
+        .clock
+        .now()
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+async fn last_input_at(h: &mut Harness) -> Value {
+    let info = h.api("server.info", json!({})).await.unwrap();
+    info["last_input_at"].clone()
+}
+
+#[tokio::test]
+async fn last_input_at_is_null_before_any_input() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    let info = h.api("server.info", json!({})).await.unwrap();
+    assert!(info.as_object().unwrap().contains_key("last_input_at"));
+    assert_eq!(info["last_input_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_key_in_a_pane_sets_last_input_at_in_utc() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    h.type_text(h.client.clone(), "x").await;
+    let want = utc_now(&h);
+    assert_eq!(last_input_at(&mut h).await, want);
+    assert!(want.as_str().unwrap().ends_with('Z'));
+}
+
+#[tokio::test]
+async fn a_paste_sets_last_input_at() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    h.paste(h.client.clone(), "hello").await;
+    let want = utc_now(&h);
+    assert_eq!(last_input_at(&mut h).await, want);
+}
+
+#[tokio::test]
+async fn a_mouse_report_to_a_program_sets_last_input_at() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    let pane = h.focused_pane(h.client.clone());
+    h.feed_pane(pane, b"\x1b[?1000h\x1b[?1006h").await;
+    h.frame(h.client.clone()).await;
+    assert_eq!(last_input_at(&mut h).await, Value::Null);
+    h.scroll(h.client.clone(), 5, 5, 3).await;
+    h.frame(h.client.clone()).await;
+    let want = utc_now(&h);
+    assert_eq!(last_input_at(&mut h).await, want);
+}
+
+#[tokio::test]
+async fn a_focus_report_and_send_text_leave_last_input_at_alone() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    h.focus(h.client.clone(), true).await;
+    h.api("pane.send_text", json!({"text": "ls"}))
+        .await
+        .unwrap();
+    h.api("pane.send_key", json!({"key": "Enter"}))
+        .await
+        .unwrap();
+    h.frame(h.client.clone()).await;
+    assert_eq!(last_input_at(&mut h).await, Value::Null);
+}
+
+#[tokio::test]
+async fn an_upgrade_keeps_last_input_at() {
+    let mut h = Harness::start(Config::default(), 100, 30).await;
+    h.type_text(h.client.clone(), "x").await;
+    let want = utc_now(&h);
+    assert_eq!(last_input_at(&mut h).await, want);
+    h.upgrade().await;
+    assert_eq!(last_input_at(&mut h).await, want);
 }

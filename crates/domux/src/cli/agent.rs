@@ -7,6 +7,7 @@ use super::{call, call_as, location, print_line};
 use clap::{Args, Subcommand};
 use domux_core::api::{AgentInfo, AgentListResult, AgentReportResult};
 use domux_core::model::agent::AgentKind;
+use domux_core::remote::remote_mark;
 use domux_server::render::agents_box::{empty_text, RowForm, RECAP_GLYPH};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -153,11 +154,17 @@ const BULLET: &str = "•";
 /// place line always names the kind, which the box drops when a session name has taken the first
 /// line: the command line has no colour to carry the kind, and a reader about to name this record
 /// needs the id from the same block.
+///
+/// A remote's record ends its place line with the mark and the host its project's header
+/// carries in the Navigator (decision 0069).
 pub fn lines_for(a: &AgentInfo) -> String {
     let name = a.name.clone().unwrap_or_else(|| a.kind.to_string());
     let unseen = if a.unseen { "  unseen" } else { "" };
     let mut out = format!("{BULLET} {name}  {}{unseen}", a.state);
     out.push_str(&format!("\n  {} · {}  ({})", a.kind, a.place, a.id));
+    if let Some(host) = &a.remote {
+        out.push_str(&format!("  {}", remote_mark(host)));
+    }
     if let Some(recap) = &a.recap {
         out.push_str(&format!("\n  {RECAP_GLYPH} {recap}"));
     }
@@ -251,7 +258,18 @@ mod tests {
             place: "audrey-app › main › 1".into(),
             started_at: "2026-09-04T14:32:00+00:00".into(),
             last_activity_at: "2026-09-04T14:32:00+00:00".into(),
+            remote: None,
         }
+    }
+
+    #[test]
+    fn a_remote_record_ends_its_place_line_with_the_mark_and_the_host() {
+        let mut a = info();
+        a.remote = Some("devbox".into());
+        assert_eq!(
+            lines_for(&a),
+            "• claude  waiting\n  claude · audrey-app › main › 1  (a_5e21)  \u{f0ac} devbox"
+        );
     }
 
     /// Two lines with no name, no recap and nothing unseen: the kind stands in for the name and

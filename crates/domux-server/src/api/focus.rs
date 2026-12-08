@@ -7,6 +7,7 @@ use domux_core::api::{ApiError, ClientParams, FocusRegionParams, FocusResult, Fo
 use domux_core::ids::ClientId;
 use domux_core::model::layout::{neighbour_by_geometry, solve};
 use domux_core::model::{Direction, Focus, Overlay, RegionKind, RowTarget};
+use domux_core::remote::wire::FocusDir;
 use ratatui::layout::Rect;
 use serde_json::Value;
 
@@ -21,6 +22,15 @@ fn result(ctx: &Ctx) -> Result<Value, ApiError> {
 }
 
 pub fn step(ctx: &mut Ctx, p: FocusStepParams, dir: Direction) -> Result<Value, ApiError> {
+    let towards = match dir {
+        Direction::Left => FocusDir::Left,
+        Direction::Right => FocusDir::Right,
+        Direction::Up => FocusDir::Up,
+        Direction::Down => FocusDir::Down,
+    };
+    if let Some(asked) = ask_the_link(ctx, p.pane.as_deref(), towards) {
+        return asked;
+    }
     let client = ctx.view()?;
     if !may_move_from(ctx, &client, p.pane.as_deref())? {
         return result(ctx);
@@ -203,6 +213,9 @@ fn enter_sidebar_box(ctx: &mut Ctx, client: &ClientId, region: RegionKind) {
 }
 
 pub fn last(ctx: &mut Ctx, p: FocusStepParams) -> Result<Value, ApiError> {
+    if let Some(asked) = ask_the_link(ctx, p.pane.as_deref(), FocusDir::Last) {
+        return asked;
+    }
     let client = ctx.view()?;
     if !may_move_from(ctx, &client, p.pane.as_deref())? {
         return result(ctx);
@@ -218,6 +231,40 @@ pub fn last(ctx: &mut Ctx, p: FocusStepParams) -> Result<Value, ApiError> {
         ctx.view_dirty = true;
     }
     result(ctx)
+}
+
+/// A move out of a pane that a served link watches: the view the program means is on the other
+/// machine, so the move goes to that link as a focus request and the other side decides it
+/// (decision 0069). The answer is the pane, because nothing moved here. `None` for a move
+/// that names no such pane, and for a move that came over a link: that is the other machine
+/// moving its own view, and sending it back would ask it to move again. `None` too when a
+/// client here has the pane focused and acted after anyone on the link: the person using the
+/// program is at this machine, so the move is made here.
+fn ask_the_link(
+    ctx: &mut Ctx,
+    pane: Option<&str>,
+    dir: FocusDir,
+) -> Option<Result<Value, ApiError>> {
+    if ctx.from_link {
+        return None;
+    }
+    let pane = ctx.model.resolve_pane(pane?).ok()?;
+    let link_active = *ctx.link_watched.get(&pane)?;
+    let here_later = ctx.model.clients.iter().any(|view| {
+        view.last_active_seq > link_active
+            && matches!(view.focus, Focus::Pane(_))
+            && ctx
+                .model
+                .tab(&view.tab)
+                .is_some_and(|tab| tab.focused == pane)
+    });
+    if here_later {
+        return None;
+    }
+    ctx.focus_requests.push((pane.clone(), dir));
+    Some(ok(FocusResult {
+        focus: Focus::Pane(pane),
+    }))
 }
 
 /// Whether a move that names `pane` may happen: the keys are on that pane in this client's

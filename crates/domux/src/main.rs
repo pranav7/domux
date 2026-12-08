@@ -61,6 +61,11 @@ enum Command {
     /// Hold this machine awake: on, off, toggle, status, install
     #[command(name = "stay-awake")]
     StayAwake(cli::stay_awake::StayAwakeCmd),
+    /// Machines this domux reaches over ssh: add, list, connect, remove
+    Remote(cli::remote::RemoteCmd),
+    /// Serve this machine's server to another machine's domux over stdio; ssh runs it
+    #[command(hide = true)]
+    Link,
 }
 
 /// Errors go to stderr and leave a status of 1, so a script can tell a failure from an
@@ -90,6 +95,8 @@ async fn main() {
         // The one subcommand that is not an API call: installing hooks needs no server.
         Some(Command::Install(c)) => cli::install::run(c),
         Some(Command::StayAwake(c)) => cli::stay_awake::run(c).await,
+        Some(Command::Remote(c)) => cli::remote::run(c).await,
+        Some(Command::Link) => cli::link::run().await,
     };
     if let Err(e) = result {
         // The whole chain, so the context and the reason under it both reach the reader:

@@ -6,9 +6,11 @@ pub mod agents;
 pub mod client;
 pub mod config;
 pub mod focus;
+pub mod forward;
 pub mod list;
 pub mod pane;
 pub mod project;
+pub mod remote;
 pub mod server;
 pub mod sidebar;
 pub mod stay_awake;
@@ -21,9 +23,10 @@ use crate::core::{CoreJob, CoreMsg};
 use crate::facts::FactRegistry;
 use crate::pane::PaneRuntime;
 use crate::{CoreDeps, LoadedConfig};
-use domux_core::api::{ApiError, Event, Method, PaneInfo};
+use domux_core::api::{Ack, ApiError, Event, Method, PaneInfo};
 use domux_core::ids::{ClientId, PaneId, TabId};
 use domux_core::model::{Direction, Model, Rect};
+use domux_core::remote::wire::FocusDir;
 use domux_term::Size;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +60,8 @@ pub struct Ctx<'a> {
     pub started_at: &'a str,
     /// When this server took over from an upgrade, if it did (decision 0046).
     pub upgraded_at: Option<&'a str>,
+    /// When input last reached a pane from a person, for `server.info`.
+    pub last_input_at: Option<&'a str>,
     /// Whether an upgrade is under way, which refuses a second.
     pub upgrading: bool,
     /// Set by `server.upgrade` to the binary it accepted. The core starts the upgrade, and
@@ -73,6 +78,9 @@ pub struct Ctx<'a> {
     /// press. `agent.report` walks up from it to tell a nested agent from the pane's own
     /// (decision record 0045).
     pub caller: Option<u32>,
+    /// True when the call came over a link from another machine's domux (decision 0069). Such
+    /// a call names its targets, and never acts for a client attached to this server.
+    pub from_link: bool,
     pub events: Vec<Event>,
     /// The lines a handler wants said in the corner of the screen. The core keeps the newest
     /// and draws it for its six seconds; see `crate::toast`.
@@ -102,6 +110,28 @@ pub struct Ctx<'a> {
     /// told when the job finishes, and the value this handler returns is not the answer.
     /// The first job queued is the one that carries it.
     pub defer_reply: bool,
+    /// The area each tab is laid out in on the other side of a served link (decision 0069),
+    /// which `tab_area` answers for a tab no client here shows.
+    pub link_areas: &'a HashMap<TabId, Rect>,
+    /// The panes some served link watches, each with when a person on a link that watches it
+    /// last acted (`ServedLink::active_seq`). A focus move out of one belongs to the view on
+    /// the other machine, unless a client here that shows it acted more recently.
+    pub link_watched: &'a HashMap<PaneId, u64>,
+    /// Focus moves a program in a watched pane asked for, which the core sends to each link
+    /// that watches the pane.
+    pub focus_requests: Vec<(PaneId, FocusDir)>,
+    /// This server's links to its remotes (decision 0069). `remote.list` reads their state and
+    /// `remote.remove` ends one.
+    pub links: &'a mut crate::remote::Links,
+    /// The links the core connects once the handler returns. One that carries the reply
+    /// answers the call when the link is live, with `defer_reply` set.
+    pub connects: Vec<crate::remote::Connect>,
+    /// Calls whose target is a remote's, which the core sends to that remote's handler once
+    /// `dispatch` returns. The first carries the reply, with `defer_reply` set.
+    pub forwards: Vec<forward::Forwarded>,
+    /// The links the core forgets once the handler returns: each attempt ends, and every call
+    /// still waiting on it is answered.
+    pub drop_links: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -119,15 +149,27 @@ impl Ctx<'_> {
     /// name. Only for a method that has something to do with no client attached: today that
     /// is `workspace.focus`, which records the workspace for the client that attaches next
     /// (decision record 0021). Everything else asks `view` and refuses.
+    ///
+    /// A call over a link has no client here, so this answers `None` for one.
     pub fn view_or_none(&self) -> Option<ClientId> {
+        if self.from_link {
+            return None;
+        }
         self.client
             .clone()
             .or_else(|| self.model.most_recent_client())
     }
 
     /// The tab a `tab` param names (number, id or name in the view's workspace), or the
-    /// view's current tab.
+    /// view's current tab. A call over a link has no view and names its tab by id.
     pub fn resolve_tab_param(&self, tab: Option<&str>) -> Result<TabId, ApiError> {
+        if self.from_link {
+            if let Some(id) = tab.and_then(|t| t.parse::<TabId>().ok()) {
+                if self.model.tab(&id).is_some() {
+                    return Ok(id);
+                }
+            }
+        }
         let client = self.view()?;
         let view = self
             .model
@@ -153,10 +195,14 @@ impl Ctx<'_> {
         }
     }
 
-    /// The workpanel area of the client used last on `tab`, or 80x24 when none shows it.
-    /// The same rectangle `render::draw_panes` draws and `Core::sync_pane_sizes` sizes for.
+    /// The workpanel area of the client used last on `tab`. When no client here shows it, the
+    /// area a served link laid it out in, so a pane resized over a link moves by the other
+    /// machine's cells, and 80x24 when no link sent one. The same rectangle
+    /// `render::draw_panes` draws and `Core::sync_pane_sizes` sizes for.
     pub fn tab_area(&self, tab: &TabId) -> Rect {
-        crate::render::tab_workpanel(self.model, tab, UNVIEWED_SIZE)
+        crate::render::latest_among(self.model, tab)
+            .or_else(|| self.link_areas.get(tab).copied())
+            .unwrap_or_else(|| crate::render::tab_workpanel(self.model, tab, UNVIEWED_SIZE))
     }
 
     /// Types bytes into a pane's shell, as if they had been typed at the keyboard.
@@ -244,7 +290,21 @@ impl Ctx<'_> {
 /// handler that refused in its own words about agents rather than in the register's, and M3
 /// replaced that handler with the real resume; both directions key off the words "is not built
 /// yet", so a method that refuses in words of its own stays off either way.
+///
+/// A call whose target is a remote's never reaches the match: `forward::route` sends it to the
+/// remote's handler (decision 0069).
 pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
+    match forward::route(&method, ctx)? {
+        forward::Routed::Local => {}
+        forward::Routed::Refused(e) => return Err(e),
+        forward::Routed::Forward(call) => {
+            ctx.forwards.push(call);
+            ctx.defer_reply = true;
+            // Discarded, as a job's handler value is: the remote's answer is the caller's. A key
+            // has nobody waiting, and a failure reaches its hint row when the reply arrives.
+            return ok(Ack { ok: true });
+        }
+    }
     use Method::*;
     match method {
         ServerInfo(_) => server::info(ctx),
@@ -252,6 +312,9 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         ServerUpgrade(p) => server::upgrade(ctx, p),
         EventsSubscribe(_) => Err(ApiError::invalid_params(
             "events.subscribe only works on a control API connection, where it turns the connection into a stream",
+        )),
+        LinkOpen(_) => Err(ApiError::invalid_params(
+            "link.open only works on a control API connection, where it turns the connection into a link",
         )),
         ConfigReload(_) => config::reload(ctx),
         ClientDetach(p) => client::detach(ctx, p),
@@ -327,6 +390,10 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         StayAwakeEnable(_) => stay_awake::enable(ctx),
         StayAwakeDisable(_) => stay_awake::disable(ctx),
         StayAwakeToggle(_) => stay_awake::toggle(ctx),
+        RemoteAdd(p) => remote::add(ctx, p),
+        RemoteList(_) => remote::list(ctx),
+        RemoteConnect(p) => remote::connect(ctx, p),
+        RemoteRemove(p) => remote::remove(ctx, p),
     }
 }
 

@@ -114,6 +114,10 @@ pub struct Pane {
     pub pid: Option<u32>,
     #[serde(skip)]
     pub copy_mode: bool,
+    /// True while a program in the pane holds the passthrough keys. Only a remote pane's copy
+    /// sets it, from the tree; a local pane's claim is asked at the key press (decision 0054).
+    #[serde(skip)]
+    pub holds_keys: bool,
 }
 
 /// The leaf content. One variant on purpose: a non-terminal pane later is an added variant
@@ -533,6 +537,7 @@ mod tests {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         }
     }
 

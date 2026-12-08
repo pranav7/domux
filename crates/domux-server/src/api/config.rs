@@ -53,11 +53,7 @@ pub fn reload(ctx: &mut Ctx) -> Result<Value, ApiError> {
     // error already stands in the top bar naming the file, the line and the way to fix it,
     // which is more than this line has room to repeat.
     if error.is_none() {
-        if let Some(client) = ctx
-            .client
-            .clone()
-            .or_else(|| ctx.model.most_recent_client())
-        {
+        if let Some(client) = ctx.view_or_none() {
             if let Some(conn) = ctx.clients.get_mut(&client) {
                 conn.hint = Some(Hint::action(reload_notice(&warnings)));
             }

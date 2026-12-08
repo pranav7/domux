@@ -116,6 +116,12 @@ pub trait PtyHandle: Send {
     /// (decision 0046). The reader stops for good. `None` when there is nothing to carry: the
     /// child has already exited.
     fn hand_over(self: Box<Self>) -> Option<HandedPty>;
+    /// Whether this server's emulator answers the program's queries, such as device attributes
+    /// or a colour. A remote pane's program talks to the remote's emulator, which answers it,
+    /// so a second answer from here would reach the program too (decision 0069).
+    fn answers_queries(&self) -> bool {
+        true
+    }
 }
 
 /// What crosses an upgrade of one pane's PTY: the master descriptor, still open, and the
@@ -790,6 +796,9 @@ pub struct PaneRuntime {
     /// The programs in this pane that claimed its passthrough keys (decision 0054). They end
     /// with the pane and are never written to the state file; an upgrade carries them.
     pub claims: crate::claims::Claims,
+    /// A remote pane that has asked its link for a screen and has not had it yet. Output that
+    /// arrives meanwhile is dropped, because the screen already holds it (decision 0069).
+    pub awaiting_screen: bool,
     responses: Vec<u8>,
 }
 
@@ -806,19 +815,21 @@ impl PaneRuntime {
             copy: None,
             pressed_at: None,
             claims: crate::claims::Claims::default(),
+            awaiting_screen: false,
             responses: Vec::new(),
         }
     }
 
-    /// Feeds output and writes any replies straight back to the child.
+    /// Feeds output and writes any replies straight back to the child, when this server's
+    /// emulator is the one that answers it (`PtyHandle::answers_queries`).
     pub fn feed(&mut self, bytes: &[u8]) {
         self.emulator.feed(bytes);
         self.dirty = true;
         self.emulator.take_responses(&mut self.responses);
-        if !self.responses.is_empty() {
+        if !self.responses.is_empty() && self.pty.answers_queries() {
             let _ = self.pty.write(&self.responses);
-            self.responses.clear();
         }
+        self.responses.clear();
     }
 
     pub fn write(&mut self, bytes: &[u8]) {

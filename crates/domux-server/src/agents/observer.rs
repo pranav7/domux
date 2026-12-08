@@ -43,6 +43,10 @@ pub fn run(
 ) -> Vec<Event> {
     let mut events = Vec::new();
     for p in panes {
+        // A remote pane's records are the remote's own observer's to keep (decision 0069).
+        if model.remote_of_pane(&p.pane).is_some() {
+            continue;
+        }
         // The kind and process id of a known agent in front of the pane, if one is there. The
         // process in front is the agent itself, or the wrapper that started it with the agent
         // in its group, which is what `front` answers for (decision record 0056).

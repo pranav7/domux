@@ -7,6 +7,7 @@ use domux_core::api::{
 };
 use domux_core::ids::{AgentId, ProjectId, WorkspaceId};
 use domux_core::model::{ConfirmKind, Focus, Overlay, Project, ProjectKind, RegionKind};
+use domux_core::text::projects_phrase;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,7 @@ pub fn list(ctx: &mut Ctx, _p: domux_core::api::NoParams) -> Result<Value, ApiEr
             kind: kind_word(&p.kind).to_string(),
             default_branch: default_branch_of(&p.kind),
             workspaces: p.workspaces.len(),
+            remote: p.remote.clone(),
         })
         .collect();
     ok(projects)
@@ -248,16 +250,9 @@ fn removes_everything(names: &[String]) -> String {
     )
 }
 
-/// `1 project` or `3 projects`.
-fn projects_phrase(count: usize) -> String {
-    match count {
-        1 => "1 project".to_string(),
-        n => format!("{n} projects"),
-    }
-}
-
-/// Lets every project go at once: the way back to an empty domux without deleting the state
-/// file by hand.
+/// Lets every project on this machine go at once: the way back to an empty domux without
+/// deleting the state file by hand. A remote's projects stay until you remove the remote: they
+/// are the remote's, and the next tree would put them back (decision 0069).
 ///
 /// It removes records and never files, exactly as removing one project does. What is left is
 /// a server with no workspace, which is a state the screen already has words for: the
@@ -270,7 +265,7 @@ fn projects_phrase(count: usize) -> String {
 /// on the screen is not a key anybody should be one keystroke away from; the command line
 /// asks first and takes `--yes`.
 fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
-    let names: Vec<String> = ctx.model.projects.iter().map(|p| p.name.clone()).collect();
+    let names: Vec<String> = own_projects(ctx).map(|p| p.name.clone()).collect();
     // Nothing to remove is not a failure: the caller asked for no projects and there are
     // none. It answers without asking, because a question about an empty list has no answer
     // worth giving.
@@ -284,9 +279,7 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
                 .iter()
                 .map(|name| format!("the record of {name}"))
                 .collect(),
-            ctx.model
-                .projects
-                .iter()
+            own_projects(ctx)
                 .map(|p| {
                     format!(
                         "the folder at {} and every worktree under it",
@@ -296,7 +289,7 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
                 .collect(),
         ));
     }
-    let projects: Vec<ProjectId> = ctx.model.projects.iter().map(|p| p.id.clone()).collect();
+    let projects: Vec<ProjectId> = own_projects(ctx).map(|p| p.id.clone()).collect();
     for project in projects {
         // Every pane under the project, before the records go, for the reason the single
         // removal gives: `remove_project` takes the tabs and the panes with it without
@@ -319,6 +312,11 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
     ok(Ack { ok: true })
 }
 
+/// The projects this machine holds, without the copies of its remotes.
+fn own_projects<'a>(ctx: &'a Ctx) -> impl Iterator<Item = &'a domux_core::model::Project> {
+    ctx.model.projects.iter().filter(|p| p.remote.is_none())
+}
+
 /// Leaves no client pointing at a workspace that is gone: the one it is in, and the one its
 /// cursor rests on.
 ///
@@ -333,6 +331,10 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
 /// question and then leave the box with nothing marked in it. Clearing it puts the fill back
 /// on the workspace the client is in, which is what the box shows when nobody has moved the
 /// cursor (domain model, section 3.3).
+///
+/// A tree from a remote can also take a tab from a workspace that stands (decision 0069). A
+/// client on such a tab moves to that workspace's remembered tab, or its first, and to the
+/// first tab anywhere when the workspace has none.
 ///
 /// Over the model rather than over a `Ctx`, because `workspace.delete` strands a client the
 /// same way and answers from the core's `Deleted` arm, where there is no `Ctx`. One rule,
@@ -364,17 +366,25 @@ pub fn reseat_stranded_clients(
         .flat_map(|w| w.tabs.first())
         .map(|t| t.id.clone())
         .next();
-    let Some(tab) = landing else {
-        return Vec::new();
-    };
-    let stranded: Vec<domux_core::ids::ClientId> = model
+    let stranded: Vec<(domux_core::ids::ClientId, domux_core::ids::TabId)> = model
         .clients
         .iter()
-        .filter(|view| model.workspace(&view.workspace).is_none())
-        .map(|view| view.id.clone())
+        .filter(|view| model.tab(&view.tab).is_none())
+        .filter_map(|view| {
+            let tab = model
+                .workspace(&view.workspace)
+                .and_then(|w| {
+                    w.last_tab
+                        .clone()
+                        .filter(|t| w.tabs.iter().any(|x| &x.id == t))
+                        .or_else(|| w.tabs.first().map(|t| t.id.clone()))
+                })
+                .or_else(|| landing.clone())?;
+            Some((view.id.clone(), tab))
+        })
         .collect();
     let mut events = Vec::new();
-    for client in stranded {
+    for (client, tab) in stranded {
         match model.select_tab(&client, &tab) {
             Ok(more) => events.extend(more),
             Err(e) => tracing::error!("could not seat client {client} on tab {tab}: {}", e.message),

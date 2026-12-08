@@ -4,11 +4,13 @@
 
 use crate::client::HintKind;
 use crate::render::boxed::{put, put_within};
+use crate::render::projects_box::{host_style, remote_label};
 use crate::render::tab_row::{TabRow, TabTarget};
 use crate::render::theme::color;
 use crate::render::RenderInput;
 use domux_core::ids::TabId;
 use domux_core::model::{ConfirmKind, Focus, Overlay};
+use domux_core::remote::REMOTE_MARK;
 use domux_core::text::{display_width, sanitize_for_display, truncate_to_width};
 use domux_core::theme::{Role, Theme};
 use ratatui::buffer::Buffer;
@@ -119,35 +121,81 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         buf[(x, y)].reset();
         buf[(x, y)].set_style(Style::default().bg(bg));
     }
-    let Some(location) = location_label(input) else {
+    let last_x = right_edge.saturating_sub(1);
+    let Some(x) = draw_location(input, area.x, y, last_x, bg, buf) else {
         return;
     };
-    let x = put(
-        buf,
-        area.x,
-        y,
-        &location,
-        Style::default()
-            .fg(color(input.theme, Role::Text))
-            .bg(bg)
-            .add_modifier(Modifier::BOLD),
-    );
     let Some(tabs) = tab_row_of(input) else {
         return;
     };
     draw_tabs_and_right(input, &tabs, x, y, right_edge, bg, buf);
 }
 
-/// `project › workspace`, the label the full-width bar opens with. `None` when this client's
-/// workspace is gone, which is when the bar draws nothing at all.
-pub fn location_label(input: &RenderInput) -> Option<String> {
+/// `project › workspace`, the label the full-width bar opens with, as drawn in `width` cells.
+/// `None` when this client's workspace is gone, which is when the bar draws nothing at all.
+pub fn location_label(input: &RenderInput, width: usize) -> Option<String> {
+    let parts = location_parts(input, Color::Reset, width)?;
+    Some(parts.into_iter().map(|(text, _)| text).collect())
+}
+
+/// The location label as runs of text with their styles on `bg`, for `width` cells.
+/// Everything is bold `text` but a remote's mark: its project names its host as its header in
+/// the Navigator does, the globe in `dim_text` and the host in `soft_text` (decision 0069), and
+/// shortens the same way, by `remote_label`. A local label is clipped at the edge as drawn.
+fn location_parts(input: &RenderInput, bg: Color, width: usize) -> Option<Vec<(String, Style)>> {
     let ws = input.model.workspace(&input.view.workspace)?;
-    let project = input
-        .model
-        .project_of_workspace(&ws.id)
-        .map(|p| p.name.as_str())
-        .unwrap_or("");
-    Some(format!(" {project} › {} ", ws.display_name()))
+    let project = input.model.project_of_workspace(&ws.id);
+    let name = project.map(|p| p.name.as_str()).unwrap_or("");
+    let text = Style::default().fg(color(input.theme, Role::Text)).bg(bg);
+    let bold = text.add_modifier(Modifier::BOLD);
+    let place = (format!(" › {} ", ws.display_name()), bold);
+    let Some(host) = project.and_then(|p| p.remote.as_deref()) else {
+        return Some(vec![(format!(" {name}"), bold), place]);
+    };
+    Some(remote_location(input.theme, name, host, place, bg, width))
+}
+
+/// A remote place's label, ` name <globe> host › workspace `, in `width` cells: the host goes
+/// first, then the workspace is cut, then the name is shortened, and the globe goes last.
+fn remote_location(
+    theme: &Theme,
+    name: &str,
+    host: &str,
+    place: (String, Style),
+    bg: Color,
+    width: usize,
+) -> Vec<(String, Style)> {
+    let bold = Style::default()
+        .fg(color(theme, Role::Text))
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let mark = Style::default().fg(color(theme, Role::DimText)).bg(bg);
+    remote_label(
+        (format!(" {name}"), bold),
+        (format!(" {REMOTE_MARK}"), mark),
+        (format!(" {host}"), host_style(theme).bg(bg)),
+        vec![place],
+        width,
+    )
+}
+
+/// Draws the location label from `x`, clipped at `last_x`, and answers the column after it.
+/// The full-width bar and the row on the panes both draw it here. `None` when this client's
+/// workspace is gone.
+pub fn draw_location(
+    input: &RenderInput,
+    x: u16,
+    y: u16,
+    last_x: u16,
+    bg: Color,
+    buf: &mut Buffer,
+) -> Option<u16> {
+    let mut x = x;
+    let width = usize::from(last_x.saturating_add(1).saturating_sub(x));
+    for (text, style) in location_parts(input, bg, width)? {
+        x = put_within(buf, x, y, last_x, &text, style);
+    }
+    Some(x)
 }
 
 /// This client's tab row. The full-width bar draws it, the row on the panes draws it, and the
@@ -184,7 +232,7 @@ pub fn tab_row_of(input: &RenderInput) -> Option<TabRow> {
 /// `put` stops at the edge.
 pub fn bar_tab_hit(input: &RenderInput, column: u16) -> Option<TabTarget> {
     let right_edge = input.view.size.cols;
-    let label = location_label(input)?;
+    let label = location_label(input, usize::from(right_edge))?;
     let start = display_width(&sanitize_for_display(&label));
     let x = start.min(right_edge as usize) as u16;
     tab_target_at(input, &tab_row_of(input)?, x, right_edge, column)
@@ -505,6 +553,37 @@ mod tests {
 
     fn text(pieces: &[Piece]) -> String {
         pieces.iter().map(|p| p.text.as_str()).collect()
+    }
+
+    fn location(width: usize) -> String {
+        let place = (" › main ".to_string(), Style::default());
+        remote_location(
+            Theme::domux(),
+            "audrey",
+            "devbox",
+            place,
+            Color::Reset,
+            width,
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    }
+
+    /// The bar's label for a remote place gives way as the Navigator's header does: the host
+    /// first, then the workspace, then the name, and the globe last.
+    #[test]
+    fn a_narrow_bar_drops_the_host_then_shortens_and_keeps_the_globe_last() {
+        assert_eq!(location(30), " audrey \u{f0ac} devbox › main ");
+        assert_eq!(
+            location(17),
+            " audrey \u{f0ac} › main ",
+            "the host goes first"
+        );
+        assert_eq!(location(12), " audrey \u{f0ac} ›…", "then the workspace");
+        assert_eq!(location(8), " audr… \u{f0ac}", "then the name");
+        assert_eq!(location(4), "\u{f0ac}", "the globe is the last to go");
+        assert_eq!(location(0), "");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::ids::{AgentId, ClientId, PaneId, ProjectId, TabId, WorkspaceId};
 use crate::keymap::Action;
 use crate::model::{AgentKind, AgentSource, AgentState, Direction, Focus, RegionKind, SwapDir};
 use crate::names::BIN_NAME;
+use crate::remote::LinkState;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -217,6 +218,16 @@ pub enum Event {
     StayAwakeChanged { on: bool },
     #[serde(rename = "agent.unseen_changed")]
     AgentUnseenChanged { agent: AgentId, unseen: bool },
+    // The remote events of decision 0069. `remote` is the host.
+    #[serde(rename = "remote.added")]
+    RemoteAdded { remote: String },
+    #[serde(rename = "remote.removed")]
+    RemoteRemoved { remote: String },
+    /// A tree from the remote changed the copy. Sent once per tree, not once per object.
+    #[serde(rename = "remote.updated")]
+    RemoteUpdated { remote: String },
+    #[serde(rename = "remote.state")]
+    RemoteState { remote: String, state: LinkState },
 }
 
 /// Builds `Event::NAMES` and `Event::name` from one list, so a variant cannot exist
@@ -271,6 +282,10 @@ event_names! {
     Event::AgentExited { .. } => "agent.exited",
     Event::AgentUnseenChanged { .. } => "agent.unseen_changed",
     Event::StayAwakeChanged { .. } => "stay_awake.changed",
+    Event::RemoteAdded { .. } => "remote.added",
+    Event::RemoteRemoved { .. } => "remote.removed",
+    Event::RemoteUpdated { .. } => "remote.updated",
+    Event::RemoteState { .. } => "remote.state",
 }
 
 impl Event {
@@ -697,6 +712,10 @@ pub struct ServerInfo {
     /// own: it is one more thing about the running server, and `stay-awake status` reads it
     /// without a call that changes anything.
     pub stay_awake: bool,
+    /// When a person last typed into a pane, as RFC 3339 in UTC (`2026-12-08T09:14:03Z`), and
+    /// `null` before the first input. A key, a paste or a mouse report a program asked for
+    /// counts; a focus report and `pane.send_text` do not. An upgrade keeps it.
+    pub last_input_at: Option<String>,
     pub clients: Vec<ClientInfo>,
 }
 
@@ -824,6 +843,8 @@ methods! {
     ServerStop = "server.stop": NoParams => Ack,
     ServerUpgrade = "server.upgrade": ServerUpgradeParams => Ack,
     EventsSubscribe = "events.subscribe": SubscribeParams => Ack,
+    // Turns a control API connection into a link, which answers no JSON (decision 0069).
+    LinkOpen = "link.open": NoParams => Ack,
     ConfigReload = "config.reload": NoParams => ConfigReloadResult,
     ClientDetach = "client.detach": ClientParams => Ack,
     Help = "help": ClientParams => Ack,
@@ -890,6 +911,12 @@ methods! {
     StayAwakeEnable = "stay_awake.enable": NoParams => StayAwakeResult,
     StayAwakeDisable = "stay_awake.disable": NoParams => StayAwakeResult,
     StayAwakeToggle = "stay_awake.toggle": NoParams => StayAwakeResult,
+    // Remotes (decision 0069): another machine's domux server, reached over ssh. No client:
+    // a remote is the server's, as a project is.
+    RemoteAdd = "remote.add": RemoteAddParams => RemoteInfo,
+    RemoteList = "remote.list": NoParams => Vec<RemoteInfo>,
+    RemoteConnect = "remote.connect": RemoteTargetParams => RemoteInfo,
+    RemoteRemove = "remote.remove": RemoteTargetParams => Ack,
 }
 
 /// Replace the running server with `binary`, keeping every pane (decision 0046). A server that
@@ -931,8 +958,9 @@ pub struct ProjectRemoveParams {
     pub project: Option<String>,
     #[serde(default)]
     pub yes: bool,
-    /// Let every project go at once, for starting over. Names no project, because the answer
-    /// to "which one" is all of them.
+    /// Let every project on this machine go at once, for starting over; a remote's projects
+    /// stay until you remove the remote. Names no project, because the answer to "which one"
+    /// is all of them.
     #[serde(default)]
     pub all: bool,
 }
@@ -1096,6 +1124,9 @@ pub struct ProjectInfo {
     pub kind: String,
     pub default_branch: Option<String>,
     pub workspaces: usize,
+    /// The host of the remote the project is on, absent for a project on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// `adopted` lists the handles of the worktrees `project.add` found on disk, so the CLI's
@@ -1284,6 +1315,10 @@ pub struct AgentInfo {
     pub place: String,
     pub started_at: String,
     pub last_activity_at: String,
+    /// The host of the remote the record is a copy of, absent for a record of this machine
+    /// (decision 0069).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1313,6 +1348,53 @@ pub struct StayAwakeResult {
     pub note: Option<String>,
 }
 
+/// Records a machine as a remote and connects to it in the foreground. The answer comes once
+/// the link is live, or with the reason it could not be reached.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAddParams {
+    /// The ssh host, as you give it to ssh.
+    pub host: String,
+    /// The command ssh runs on the remote before `link`. Absent means `domux`.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+impl Params for RemoteAddParams {
+    fn from_args(args: &[String]) -> Result<Self, ApiError> {
+        Ok(RemoteAddParams {
+            host: arg(args, 0, "host")?,
+            command: args.get(1).cloned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteTargetParams {
+    /// The ssh host the remote was added with.
+    pub host: String,
+}
+impl Params for RemoteTargetParams {
+    fn from_args(args: &[String]) -> Result<Self, ApiError> {
+        Ok(RemoteTargetParams {
+            host: arg(args, 0, "host")?,
+        })
+    }
+}
+
+/// One remote as `remote.list` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteInfo {
+    pub host: String,
+    /// The command ssh runs on the remote before `link`.
+    pub command: String,
+    pub state: LinkState,
+    /// The last line ssh printed, or the reason the link ended, when there is one.
+    pub last_line: Option<String>,
+    /// How many of the remote's projects the copy holds.
+    pub projects: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1322,6 +1404,7 @@ mod tests {
         "server.stop",
         "server.upgrade",
         "events.subscribe",
+        "link.open",
         "config.reload",
         "client.detach",
         "help",
@@ -1385,6 +1468,10 @@ mod tests {
         "stay_awake.enable",
         "stay_awake.disable",
         "stay_awake.toggle",
+        "remote.add",
+        "remote.list",
+        "remote.connect",
+        "remote.remove",
     ];
 
     #[test]
@@ -1513,6 +1600,7 @@ mod tests {
                 serde_json::json!({"binary": "/bin/domux", "handoff": 1}),
             ),
             ("events.subscribe", serde_json::json!({})),
+            ("link.open", serde_json::json!({})),
             ("config.reload", serde_json::json!({})),
             ("client.detach", serde_json::json!({})),
             ("help", serde_json::json!({})),
@@ -1594,6 +1682,10 @@ mod tests {
             ("stay_awake.enable", serde_json::json!({})),
             ("stay_awake.disable", serde_json::json!({})),
             ("stay_awake.toggle", serde_json::json!({})),
+            ("remote.add", serde_json::json!({"host": "devbox"})),
+            ("remote.list", serde_json::json!({})),
+            ("remote.connect", serde_json::json!({"host": "devbox"})),
+            ("remote.remove", serde_json::json!({"host": "devbox"})),
         ];
         assert_eq!(cases.len(), EXPECTED_METHOD_NAMES.len());
         for (name, mut params) in cases {
@@ -1998,6 +2090,19 @@ mod tests {
                 unseen: true,
             },
             Event::StayAwakeChanged { on: true },
+            Event::RemoteAdded {
+                remote: "devbox".into(),
+            },
+            Event::RemoteRemoved {
+                remote: "devbox".into(),
+            },
+            Event::RemoteUpdated {
+                remote: "devbox".into(),
+            },
+            Event::RemoteState {
+                remote: "devbox".into(),
+                state: LinkState::Live,
+            },
         ];
         assert_eq!(
             samples.len(),
@@ -2130,6 +2235,7 @@ mod tests {
             kind: "git".into(),
             default_branch: Some("main".into()),
             workspaces: 2,
+            remote: None,
         };
         assert_eq!(
             serde_json::to_string(&project).unwrap(),
@@ -2424,11 +2530,21 @@ mod tests {
             place: "audrey-app › workspace-1 › 2".into(),
             started_at: "2026-09-09T12:00:00Z".into(),
             last_activity_at: "2026-09-09T12:05:00Z".into(),
+            remote: None,
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
             r#"{"id":"a_5e21","kind":"claude","name":"auth cleanup","session_id":"s1","state":"working","unseen":false,"recap":"ran the tests","reason":null,"cwd":"/x","pane":"p_1234","workspace":"w_1","project":"pr_1","tab":"t_1","place":"audrey-app › workspace-1 › 2","started_at":"2026-09-09T12:00:00Z","last_activity_at":"2026-09-09T12:05:00Z"}"#
         );
+        // A remote's record names its host, and only a remote's record has the key at all
+        // (decision 0069).
+        let copied = AgentInfo {
+            remote: Some("devbox".into()),
+            ..info.clone()
+        };
+        assert!(serde_json::to_string(&copied)
+            .unwrap()
+            .ends_with(r#""last_activity_at":"2026-09-09T12:05:00Z","remote":"devbox"}"#));
 
         let list = AgentListResult {
             agents: Vec::new(),
