@@ -263,8 +263,11 @@ fn removes_everything(names: &[String]) -> String {
 /// There is no key for it and there is not going to be one. A key that removed every record
 /// on the screen is not a key anybody should be one keystroke away from; the command line
 /// asks first and takes `--yes`.
+///
+/// Every project of this machine. A remote's projects are its own, and the next tree would put
+/// them back (decision 0069).
 fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
-    let names: Vec<String> = ctx.model.projects.iter().map(|p| p.name.clone()).collect();
+    let names: Vec<String> = own_projects(ctx).map(|p| p.name.clone()).collect();
     // Nothing to remove is not a failure: the caller asked for no projects and there are
     // none. It answers without asking, because a question about an empty list has no answer
     // worth giving.
@@ -278,9 +281,7 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
                 .iter()
                 .map(|name| format!("the record of {name}"))
                 .collect(),
-            ctx.model
-                .projects
-                .iter()
+            own_projects(ctx)
                 .map(|p| {
                     format!(
                         "the folder at {} and every worktree under it",
@@ -290,7 +291,7 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
                 .collect(),
         ));
     }
-    let projects: Vec<ProjectId> = ctx.model.projects.iter().map(|p| p.id.clone()).collect();
+    let projects: Vec<ProjectId> = own_projects(ctx).map(|p| p.id.clone()).collect();
     for project in projects {
         // Every pane under the project, before the records go, for the reason the single
         // removal gives: `remove_project` takes the tabs and the panes with it without
@@ -311,6 +312,11 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
     ctx.events.extend(moved);
     ctx.view_dirty = true;
     ok(Ack { ok: true })
+}
+
+/// The projects this machine holds, without the copies of its remotes.
+fn own_projects<'a>(ctx: &'a Ctx) -> impl Iterator<Item = &'a domux_core::model::Project> {
+    ctx.model.projects.iter().filter(|p| p.remote.is_none())
 }
 
 /// Leaves no client pointing at a workspace that is gone: the one it is in, and the one its

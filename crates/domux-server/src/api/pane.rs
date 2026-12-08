@@ -58,10 +58,14 @@ pub fn focus(ctx: &mut Ctx, p: PaneTargetParams) -> Result<Value, ApiError> {
         .model
         .pane_location(&pane)
         .ok_or_else(|| ApiError::not_found(format!("pane {pane} does not exist")))?;
-    let client = ctx.view()?;
-    if ctx.model.client(&client).is_some_and(|c| c.tab != loc.tab) {
-        let events = ctx.model.select_tab(&client, &loc.tab)?;
-        ctx.events.extend(events);
+    // A call over a link focuses the pane in its tab and moves no view: the view is on the other
+    // machine.
+    if !ctx.from_link {
+        let client = ctx.view()?;
+        if ctx.model.client(&client).is_some_and(|c| c.tab != loc.tab) {
+            let events = ctx.model.select_tab(&client, &loc.tab)?;
+            ctx.events.extend(events);
+        }
     }
     let events = ctx.model.focus_pane(&pane)?;
     ctx.events.extend(events);

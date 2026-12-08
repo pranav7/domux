@@ -53,7 +53,7 @@ fn info(ctx: &Ctx, ws: &WorkspaceId, tab: &TabId) -> Result<TabInfo, ApiError> {
     })
 }
 
-fn workspace_param(ctx: &Ctx, ws: Option<&str>) -> Result<WorkspaceId, ApiError> {
+pub(crate) fn workspace_param(ctx: &Ctx, ws: Option<&str>) -> Result<WorkspaceId, ApiError> {
     match ws {
         Some(s) => {
             let id: WorkspaceId = s.parse().map_err(|_| {

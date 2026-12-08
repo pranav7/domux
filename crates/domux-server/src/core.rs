@@ -1,13 +1,14 @@
 //! The core task: the one owner of the Model, every PaneRuntime and every ClientConn.
 
 use crate::agents::observer::{self, PaneProcess};
+use crate::api::forward::{FollowUp, Forwarded};
 use crate::api::{self, Ctx};
 use crate::client::{ClientConn, Hint, HintKind};
 use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
 use crate::remote::serve::{self, Served, ServedId};
-use crate::remote::{unreadable_tree, Connect, FirstTree, Links};
+use crate::remote::{not_connected, unreadable_tree, Connect, FirstTree, Links, PendingCall};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -335,6 +336,8 @@ struct Dispatched {
     upgrade: Option<PathBuf>,
     /// The links the handler asked to connect.
     connects: Vec<Connect>,
+    /// The calls the handler sent to a remote's handler.
+    forwards: Vec<Forwarded>,
 }
 
 /// An upgrade under way (decision 0046). It moves through its stages between batches, on the
@@ -1785,6 +1788,29 @@ impl Core {
             self.view_dirty = true;
             return;
         }
+        // Input for a remote's tab waits while a call to that remote is in flight, so a key
+        // typed straight after a split or a focus move reaches the pane the call leaves behind
+        // (decision 0069). It runs in order when the last reply arrives.
+        if matches!(
+            msg,
+            ClientMsg::Key(_)
+                | ClientMsg::Paste(_)
+                | ClientMsg::Mouse { .. }
+                | ClientMsg::Scroll { .. }
+        ) {
+            let host = self
+                .model
+                .client(&client)
+                .and_then(|view| self.model.remote_of_tab(&view.tab))
+                .map(str::to_string);
+            let busy = host
+                .and_then(|host| self.links.runtimes.get_mut(&host))
+                .filter(|runtime| !runtime.calls.is_empty());
+            if let Some(runtime) = busy {
+                runtime.held.push_back((client, msg));
+                return;
+            }
+        }
         // A screen losing the terminal's focus is the reader leaving it, so it is no activity:
         // counted, it could make the screen just left the one the panes take their size from.
         if !matches!(msg, ClientMsg::Focus(false)) {
@@ -2208,6 +2234,11 @@ impl Core {
             };
             self.start_job(job, carried, client.clone());
         }
+        // A call whose target is a remote's is answered by the remote (decision 0069).
+        for call in done.forwards {
+            let carried = reply.take().map(|tx| JobReply { id: id.clone(), tx });
+            self.send_forwarded(call, carried);
+        }
         // A connect that carries the answer takes it when no job did: `remote.add` and
         // `remote.connect` are answered once the link is live (decision 0069).
         for connect in done.connects {
@@ -2217,7 +2248,7 @@ impl Core {
             };
             self.connect_carrying(&connect.host, connect.foreground, carried);
         }
-        // A handler that deferred and queued neither a job nor a connect would leave the
+        // A handler that deferred and queued no job, forwarded call or connect would leave the
         // caller waiting for ever. No handler does that today, so nothing reaches this and no
         // test pins it. It is here because the cost of the state it guards against is a hung
         // caller rather than a wrong answer, and a hung caller is invisible in a suite.
@@ -2225,7 +2256,7 @@ impl Core {
             let _ = tx.send(Response::err(
                 id,
                 ApiError::internal(
-                    "the handler deferred its answer and queued neither a job nor a connect",
+                    "the handler deferred its answer and queued no job, forwarded call or connect",
                 ),
             ));
         }
@@ -2549,6 +2580,7 @@ impl Core {
         runtime.state = LinkState::Live;
         runtime.failures = 0;
         runtime.next_at = None;
+        runtime.start_calls();
         // A line from the connect is not a reason for anything that happens after it.
         runtime.last_line = None;
         if let (Some(tx), Some(colours)) = (&runtime.tx, colours) {
@@ -2579,15 +2611,21 @@ impl Core {
         }
         match msg {
             FromRemote::Tree(tree) => {
-                self.apply_remote_tree(host, &tree);
+                let taken = self
+                    .links
+                    .current(host, attempt)
+                    .and_then(|runtime| runtime.take_tree(tree));
+                if let Some(tree) = taken {
+                    self.apply_link_tree(host, &tree);
+                }
                 self.answer_waiters(host, attempt);
             }
             FromRemote::Screen { pane, bytes } => self.remote_screen(host, &pane, &bytes),
             FromRemote::Output { pane, bytes } => self.remote_output(host, &pane, &bytes),
             FromRemote::FocusRequest(request) => self.remote_focus_request(host, &request),
-            // A second hello says nothing new. Replies answer a call, and this server sends
-            // none yet.
-            FromRemote::Hello(_) | FromRemote::Reply(_) => {}
+            FromRemote::Reply(reply) => self.remote_reply(host, reply),
+            // A second hello says nothing new.
+            FromRemote::Hello(_) => {}
         }
     }
 
@@ -2771,6 +2809,11 @@ impl Core {
             None => format!("{host} could not be reached"),
         };
         runtime.refuse_waiters(&ApiError::unavailable(said.clone()));
+        // The remote forgets this link's calls with it, so none of them will be answered.
+        let unanswered = not_connected(host, runtime.last_line.as_deref());
+        let calls: Vec<PendingCall> = runtime.calls.drain().map(|(_, call)| call).collect();
+        let dropped = !runtime.held.is_empty();
+        runtime.held.clear();
         let toast = runtime.foreground && !was_live;
         match was_live {
             true => tracing::info!("the link to {host} ended, so it is tried again"),
@@ -2783,7 +2826,257 @@ impl Core {
         if toast {
             self.toast = Some(crate::toast::Toast::new(said, now));
         }
+        if dropped {
+            self.toast = Some(crate::toast::Toast::new(
+                format!("{host} is not connected, so the input waiting for it was dropped"),
+                now,
+            ));
+        }
+        for call in calls {
+            self.answer_call(call, Err(unanswered.clone()));
+        }
         self.view_dirty = true;
+    }
+
+    /// Swaps the copy of `host` for a tree the link no longer holds back, and records each of
+    /// its tabs' focus and zoom as the remote's, so `sync_remote_focus` sends none of them
+    /// back.
+    fn apply_link_tree(&mut self, host: &str, tree: &domux_core::remote::tree::Tree) {
+        self.apply_remote_tree(host, tree);
+        let focus = self.remote_tab_focus(host);
+        if let Some(runtime) = self.links.runtimes.get_mut(host) {
+            runtime.focus = focus;
+        }
+    }
+
+    /// The focused and zoomed pane of every tab of `host` in the copy.
+    fn remote_tab_focus(&self, host: &str) -> HashMap<TabId, (PaneId, Option<PaneId>)> {
+        self.model
+            .projects
+            .iter()
+            .filter(|p| p.remote.as_deref() == Some(host))
+            .flat_map(|p| p.workspaces.iter())
+            .flat_map(|w| w.tabs.iter())
+            .map(|t| (t.id.clone(), (t.focused.clone(), t.zoomed.clone())))
+            .collect()
+    }
+
+    /// Applies each tree a link kept back while nothing is in flight on it: a seen has no reply,
+    /// and one the remote had nothing to change for sends no tree after it.
+    fn apply_settled_trees(&mut self) {
+        let settled: Vec<(String, domux_core::remote::tree::Tree)> = self
+            .links
+            .runtimes
+            .iter_mut()
+            .filter(|(_, runtime)| runtime.state == LinkState::Live)
+            .filter_map(|(host, runtime)| runtime.settled_tree().map(|tree| (host.clone(), tree)))
+            .collect();
+        for (host, tree) in settled {
+            self.apply_link_tree(&host, &tree);
+        }
+    }
+
+    /// Sends a call to its remote's handler, with the caller's answer to come with the reply.
+    fn send_forwarded(&mut self, call: Forwarded, reply: Option<JobReply>) {
+        let pending = PendingCall {
+            reply,
+            client: call.client,
+            follow_up: call.follow_up,
+        };
+        // An upgrade drops the links, so a call sent now would only be refused by it.
+        if self.upgrade.is_some() {
+            let busy = ApiError::busy("the server is upgrading; try again once it has");
+            self.answer_call(pending, Err(busy));
+            return;
+        }
+        self.send_call(&call.host, &call.method, call.params, pending);
+    }
+
+    /// Sends one call over `host`'s link, or answers it with the reason it could not go.
+    fn send_call(
+        &mut self,
+        host: &str,
+        method: &str,
+        params: serde_json::Value,
+        call: PendingCall,
+    ) {
+        let sent = match self.links.runtimes.get_mut(host) {
+            Some(runtime) => runtime.call(host, method, params, call),
+            None => Err(Box::new((call, not_connected(host, None)))),
+        };
+        if let Err(refused) = sent {
+            let (call, error) = *refused;
+            self.answer_call(call, Err(error));
+        }
+    }
+
+    /// A remote answered a call: the result in local ids, what the handler would have done here
+    /// for the calling client, and the answer. When it was the last call in flight, the tree
+    /// kept back is applied and the input held behind the calls runs.
+    fn remote_reply(&mut self, host: &str, reply: LinkReply) {
+        let Some(runtime) = self.links.runtimes.get_mut(host) else {
+            return;
+        };
+        let Some(call) = runtime.calls.remove(&reply.seq) else {
+            return;
+        };
+        let settled = runtime.settled_tree();
+        let quiet = runtime.calls.is_empty();
+        if let Some(tree) = settled {
+            self.apply_link_tree(host, &tree);
+        }
+        let result = match (reply.response.result, reply.response.error) {
+            (_, Some(error)) => Err(error),
+            (Some(mut value), None) => self.model.ids_to_local(host, &mut value).map(|()| value),
+            (None, None) => Err(ApiError::internal(format!(
+                "{host} answered a call with neither a result nor an error"
+            ))),
+        };
+        if let (Ok(value), Some(client)) = (&result, &call.client) {
+            self.follow_up(call.follow_up, client, value);
+        }
+        self.answer_call(call, result);
+        if quiet {
+            self.release_held(host);
+        }
+    }
+
+    /// What a handler does here for the calling client once its remote has answered.
+    fn follow_up(&mut self, follow_up: FollowUp, client: &ClientId, value: &serde_json::Value) {
+        match follow_up {
+            FollowUp::None => {}
+            FollowUp::SelectTab => {
+                let Some(tab) = value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|id| id.parse::<TabId>().ok())
+                else {
+                    return;
+                };
+                let workspace = self.model.workspace_of_tab(&tab).map(|w| w.id.clone());
+                let here = self.model.client(client).map(|view| view.workspace.clone());
+                if workspace.is_none() || workspace != here {
+                    return;
+                }
+                match self.model.select_tab(client, &tab) {
+                    Ok(events) => {
+                        self.pending_events.extend(events);
+                        self.view_dirty = true;
+                    }
+                    Err(e) => tracing::debug!("the new tab {tab} was not selected: {}", e.message),
+                }
+            }
+        }
+    }
+
+    /// Answers a call to a remote: its caller, or, for a key and for a focus or zoom the core
+    /// sent, a failure in the client's hint row and as a red pill, as a key's job does.
+    fn answer_call(&mut self, call: PendingCall, result: Result<serde_json::Value, ApiError>) {
+        if call.reply.is_none() {
+            if let Err(e) = &result {
+                self.set_pill(call.client.as_ref(), e.message.clone(), false);
+            }
+        }
+        self.answer(result, call.reply, call.client);
+    }
+
+    /// Runs the input held for `host`'s tabs, in order. The panes the calls made are watched
+    /// first, so a key typed into one of them reaches it.
+    fn release_held(&mut self, host: &str) {
+        let held = match self.links.runtimes.get_mut(host) {
+            Some(runtime) if !runtime.held.is_empty() => std::mem::take(&mut runtime.held),
+            _ => return,
+        };
+        self.sync_remote_watches();
+        for (client, msg) in held {
+            self.client_input(client, msg);
+        }
+    }
+
+    /// Sends `Seen` for every dot this batch cleared on a remote's agent, naming the agent's
+    /// pane in the remote's ids, so the dot clears there for every viewer (decision 0069).
+    fn send_seen(&mut self) {
+        let seen: Vec<(String, String)> = self
+            .pending_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AgentUnseenChanged {
+                    agent,
+                    unseen: false,
+                } => {
+                    let host = self.model.remote_of_agent(agent)?;
+                    let pane = self.model.agent(agent)?.pane.as_ref()?;
+                    Some((host.to_string(), self.model.remote_id(host, pane.as_str())?))
+                }
+                _ => None,
+            })
+            .collect();
+        for (host, pane) in seen {
+            if let Some(runtime) = self.links.runtimes.get_mut(&host) {
+                runtime.seen(&host, pane);
+            }
+        }
+    }
+
+    /// Sends `pane.focus` or `pane.zoom` for each tab of a live remote whose focused or zoomed
+    /// pane moved here since the remote last said, which catches every key, click and handler
+    /// that moves them. Nobody waits on the reply; a failure reaches the hint row of the client
+    /// on that tab.
+    fn sync_remote_focus(&mut self) {
+        let hosts: Vec<String> = self.model.remotes.iter().map(|r| r.host.clone()).collect();
+        for host in hosts {
+            if self.links.state(&host) != LinkState::Live {
+                continue;
+            }
+            let now = self.remote_tab_focus(&host);
+            let Some(runtime) = self.links.runtimes.get_mut(&host) else {
+                continue;
+            };
+            let before = std::mem::replace(&mut runtime.focus, now.clone());
+            for (tab, (focused, zoomed)) in now {
+                let Some((was_focused, was_zoomed)) = before.get(&tab) else {
+                    continue;
+                };
+                // `pane.zoom` toggles the tab's zoom and focuses the pane it names.
+                let zooms = match (was_zoomed, &zoomed) {
+                    (None, Some(pane)) | (Some(pane), None) => vec![pane.clone()],
+                    (Some(was), Some(is)) if was != is => vec![was.clone(), is.clone()],
+                    _ => Vec::new(),
+                };
+                let there = zooms.last().unwrap_or(was_focused).clone();
+                for pane in zooms {
+                    self.send_view_call(&host, &tab, pane, true);
+                }
+                if focused != there {
+                    self.send_view_call(&host, &tab, focused, false);
+                }
+            }
+        }
+    }
+
+    /// One `pane.focus`, or `pane.zoom` when `zoom`, for a pane of `host`'s tab `tab`.
+    fn send_view_call(&mut self, host: &str, tab: &TabId, pane: PaneId, zoom: bool) {
+        let Some(theirs) = self.model.remote_id(host, pane.as_str()) else {
+            return;
+        };
+        let method = match zoom {
+            true => Method::PaneZoom(Default::default()),
+            false => Method::PaneFocus(Default::default()),
+        };
+        let client = self
+            .model
+            .clients
+            .iter()
+            .filter(|view| view.tab == *tab)
+            .max_by_key(|view| view.last_active_seq)
+            .map(|view| view.id.clone());
+        let pending = PendingCall {
+            reply: None,
+            client,
+            follow_up: FollowUp::None,
+        };
+        let params = serde_json::json!({ "pane": theirs });
+        self.send_call(host, method.name(), params, pending);
     }
 
     /// The one entry point for methods, from the API and from keys.
@@ -2821,6 +3114,9 @@ impl Core {
         // failure reaches that client's hint row instead (`Core::answer`).
         for job in done.jobs {
             self.start_job(job, None, client.clone());
+        }
+        for call in done.forwards {
+            self.send_forwarded(call, None);
         }
         for connect in done.connects {
             self.connect_carrying(&connect.host, connect.foreground, None);
@@ -2878,6 +3174,7 @@ impl Core {
             focus_requests: Vec::new(),
             links: &mut self.links,
             connects: Vec::new(),
+            forwards: Vec::new(),
         };
         let result = api::dispatch(method, &mut ctx);
         let events = std::mem::take(&mut ctx.events);
@@ -2894,6 +3191,7 @@ impl Core {
         let upgrade = ctx.upgrade.take();
         let focus_requests = std::mem::take(&mut ctx.focus_requests);
         let connects = std::mem::take(&mut ctx.connects);
+        let forwards = std::mem::take(&mut ctx.forwards);
         drop(ctx);
         self.served.focus_requests(&focus_requests);
         if stop {
@@ -2917,6 +3215,7 @@ impl Core {
             deferred,
             upgrade,
             connects,
+            forwards,
         }
     }
 
@@ -3743,6 +4042,7 @@ impl Core {
             self.persist();
         }
         self.refresh_holds();
+        self.apply_settled_trees();
         if self.upgrade.is_none() {
             self.start_due_fetches();
             self.connect_due_links();
@@ -3826,6 +4126,9 @@ impl Core {
         self.advance_upgrade();
         self.reset_respawn_guards_for_surviving_panes();
         self.close_exited_panes();
+        // Before the events go: a seen is sent for each dot this batch cleared on a remote.
+        self.send_seen();
+        self.sync_remote_focus();
         self.publish_events();
         self.sync_remote_watches();
         self.sync_pane_sizes();

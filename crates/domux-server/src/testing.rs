@@ -641,6 +641,21 @@ impl Harness {
         .await;
     }
 
+    /// A key let go of, by its config name: what a client whose terminal reports releases sends
+    /// after the press.
+    pub async fn key_release(&mut self, client: ClientId, key: &str) {
+        let name = KeyName::parse(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+        self.send(
+            &client,
+            ClientMsg::Key(KeyEvent {
+                key: name.key,
+                mods: name.mods,
+                action: KeyAction::Release,
+            }),
+        )
+        .await;
+    }
+
     pub async fn type_text(&mut self, client: ClientId, text: &str) {
         for ch in text.chars() {
             let mods = if ch.is_uppercase() {

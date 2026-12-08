@@ -10,18 +10,22 @@ pub mod pty;
 pub mod serve;
 pub mod spawn;
 
+use crate::api::forward::FollowUp;
 use crate::core::{CoreMsg, JobReply};
 use chrono::{DateTime, Local};
 use domux_core::api::ApiError;
-use domux_core::ids::{PaneId, TabId};
+use domux_core::ids::{ClientId, PaneId, TabId};
 use domux_core::names::{BIN_NAME, PRODUCT_NAME};
+use domux_core::proto::ClientMsg;
+use domux_core::remote::tree::Tree;
 use domux_core::remote::wire::{
-    encode, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder, LinkHello,
+    encode, json_error_head, Frame, FromLocal, FromRemote, LinkCall, LinkDecoder, LinkHello, Seen,
 };
 use domux_core::remote::{version_mismatch, LinkState};
 use domux_term::Size;
+use serde_json::Value;
 use spawn::LinkTransport;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -49,6 +53,24 @@ pub struct Connect {
     pub foreground: bool,
     /// The call is answered when this connect is live, or with the reason it is not.
     pub carries_reply: bool,
+}
+
+/// A call this server sent over a link, waiting for its reply (decision 0069).
+pub struct PendingCall {
+    /// The caller waiting on the answer. `None` for a key, which is told on its hint row, and
+    /// for a focus or zoom the core sent on its own.
+    pub reply: Option<JobReply>,
+    /// The client the call acts for here: the one a follow-up moves and a failure is told to.
+    pub client: Option<ClientId>,
+    pub follow_up: FollowUp,
+}
+
+/// The refusal for a call to a remote whose link is not live, with the last line ssh printed.
+pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
+    ApiError::unavailable(match last_line {
+        Some(line) => format!("{host} is not connected: {line}"),
+        None => format!("{host} is not connected"),
+    })
 }
 
 /// What the core knows about one remote's link.
@@ -81,6 +103,19 @@ pub struct LinkRuntime {
     /// The size of the area each shown tab is laid out in, by local id, as the remote was last
     /// told it.
     pub areas: HashMap<TabId, Size>,
+    /// The calls sent on this attempt that the remote has not answered yet, by sequence number.
+    pub calls: HashMap<u64, PendingCall>,
+    /// Keys, pastes and pointer events for a tab of this remote, which wait while a call is in
+    /// flight so they reach the panes the call leaves behind. They run in order once the last
+    /// reply arrives.
+    pub held: VecDeque<(ClientId, ClientMsg)>,
+    /// The focused and zoomed pane of each tab of this remote, by local id, as the remote last
+    /// said or was last told. A tab of the copy that differs has been moved here, and the move is
+    /// sent.
+    pub focus: HashMap<TabId, (PaneId, Option<PaneId>)>,
+    /// The newest tree that came before the remote had seen everything sent to it. The remote
+    /// sends no tree when only its `through` moved, so this is applied once no call is in flight.
+    pub kept_tree: Option<Tree>,
 }
 
 impl LinkRuntime {
@@ -99,7 +134,87 @@ impl LinkRuntime {
             waiters: Vec::new(),
             watched: HashMap::new(),
             areas: HashMap::new(),
+            calls: HashMap::new(),
+            held: VecDeque::new(),
+            focus: HashMap::new(),
+            kept_tree: None,
         }
+    }
+
+    /// Sends a call to the remote's handler with the next sequence number, and keeps `pending`
+    /// until its reply arrives. A link that is not live, or whose queue is full, hands
+    /// `pending` back with the reason, boxed because a pending call is large.
+    pub fn call(
+        &mut self,
+        host: &str,
+        method: &str,
+        params: Value,
+        pending: PendingCall,
+    ) -> Result<(), Box<(PendingCall, ApiError)>> {
+        let Some(tx) = self.tx.as_ref().filter(|_| self.state == LinkState::Live) else {
+            return Err(Box::new((
+                pending,
+                not_connected(host, self.last_line.as_deref()),
+            )));
+        };
+        let seq = self.seq + 1;
+        let call = FromLocal::Call(LinkCall {
+            seq,
+            method: method.to_string(),
+            params,
+        });
+        if let Err(e) = tx.try_send(call) {
+            tracing::warn!("a call to {host} could not be queued: {e}");
+            return Err(Box::new((
+                pending,
+                not_connected(host, self.last_line.as_deref()),
+            )));
+        }
+        self.seq = seq;
+        self.calls.insert(seq, pending);
+        Ok(())
+    }
+
+    /// Tells the remote that the view here focused `pane`, named in the remote's ids, with the
+    /// next sequence number.
+    pub fn seen(&mut self, host: &str, pane: String) {
+        let Some(tx) = self.tx.as_ref().filter(|_| self.state == LinkState::Live) else {
+            return;
+        };
+        let seq = self.seq + 1;
+        match tx.try_send(FromLocal::Seen(Seen { seq, pane })) {
+            Ok(()) => self.seq = seq,
+            Err(e) => tracing::warn!("a seen for {host} could not be queued: {e}"),
+        }
+    }
+
+    /// A tree from the remote: answered when it holds everything sent to the remote so far, and
+    /// kept otherwise, because the copy has already moved ahead of it and the tree the remote
+    /// sends before the reply replaces it.
+    pub fn take_tree(&mut self, tree: Tree) -> Option<Tree> {
+        if tree.through < self.seq {
+            self.kept_tree = Some(tree);
+            return None;
+        }
+        self.kept_tree = None;
+        Some(tree)
+    }
+
+    /// The tree kept back, once no call is in flight. The remote skips a tree that would differ
+    /// from the last only in its `through`, so the newest tree it sent is the one that holds
+    /// every call it has answered.
+    pub fn settled_tree(&mut self) -> Option<Tree> {
+        match self.calls.is_empty() {
+            true => self.kept_tree.take(),
+            false => None,
+        }
+    }
+
+    /// Starts this attempt's calls from nothing: the remote numbers what it has seen per link.
+    pub fn start_calls(&mut self) {
+        self.seq = 0;
+        self.kept_tree = None;
+        self.focus.clear();
     }
 
     /// Ends the attempt in flight, if there is one: the task sees its queue close, kills ssh
@@ -117,6 +232,19 @@ impl LinkRuntime {
                 .tx
                 .send(domux_core::api::Response::err(waiter.id, error.clone()));
         }
+    }
+
+    /// Answers every caller waiting on a call with `error`, and forgets the calls and the input
+    /// held behind them.
+    pub fn refuse_calls(&mut self, error: &ApiError) {
+        for (_, call) in self.calls.drain() {
+            if let Some(reply) = call.reply {
+                let _ = reply
+                    .tx
+                    .send(domux_core::api::Response::err(reply.id, error.clone()));
+            }
+        }
+        self.held.clear();
     }
 }
 
@@ -172,6 +300,7 @@ impl Links {
     pub fn drop_link(&mut self, host: &str, error: &ApiError) -> Option<JoinHandle<()>> {
         let mut runtime = self.runtimes.remove(host)?;
         runtime.refuse_waiters(error);
+        runtime.refuse_calls(error);
         runtime.end_attempt()
     }
 
@@ -690,6 +819,94 @@ mod tests {
             .expect("the task ended")
             .unwrap();
         assert!(core_rx.try_recv().is_err(), "the core was told something");
+    }
+
+    /// A live runtime whose link writes to the receiver answered.
+    fn live() -> (LinkRuntime, mpsc::Receiver<FromLocal>) {
+        let (tx, rx) = mpsc::channel(8);
+        let mut runtime = LinkRuntime::new();
+        runtime.state = LinkState::Live;
+        runtime.tx = Some(tx);
+        (runtime, rx)
+    }
+
+    fn pending() -> PendingCall {
+        PendingCall {
+            reply: None,
+            client: None,
+            follow_up: FollowUp::None,
+        }
+    }
+
+    fn tree(through: u64) -> Tree {
+        Tree {
+            through,
+            ..Tree::default()
+        }
+    }
+
+    #[test]
+    fn a_tree_older_than_the_last_call_is_not_applied() {
+        let (mut runtime, mut rx) = live();
+        runtime
+            .call("devbox", "pane.split", Value::Null, pending())
+            .map_err(|refused| refused.1)
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FromLocal::Call(LinkCall { seq: 1, .. }))
+        ));
+
+        assert_eq!(
+            runtime.take_tree(tree(0)),
+            None,
+            "a tree from before the call"
+        );
+        assert_eq!(
+            runtime.settled_tree(),
+            None,
+            "kept while the call is in flight"
+        );
+        assert_eq!(runtime.take_tree(tree(1)), Some(tree(1)));
+        runtime.calls.clear();
+        assert_eq!(
+            runtime.settled_tree(),
+            None,
+            "the tree that held the call replaced the one kept"
+        );
+    }
+
+    /// The remote sends no tree for a call that changed nothing, so the tree kept back is the
+    /// newest there is once the reply has come.
+    #[test]
+    fn a_kept_tree_is_applied_once_no_call_is_in_flight() {
+        let (mut runtime, _rx) = live();
+        runtime
+            .call("devbox", "pane.read", Value::Null, pending())
+            .map_err(|refused| refused.1)
+            .unwrap();
+        assert_eq!(runtime.take_tree(tree(0)), None);
+
+        runtime.calls.remove(&1);
+
+        assert_eq!(runtime.settled_tree(), Some(tree(0)));
+        assert_eq!(runtime.settled_tree(), None);
+    }
+
+    #[test]
+    fn a_call_to_a_link_that_is_not_live_is_refused_with_the_last_line() {
+        let mut runtime = LinkRuntime::new();
+        runtime.last_line = Some("devbox is asleep".into());
+        let refused = runtime.call("devbox", "pane.split", Value::Null, pending());
+        let Err(refused) = refused else {
+            panic!("a call went to a link that is down");
+        };
+        assert_eq!(
+            refused.1.message,
+            "devbox is not connected: devbox is asleep"
+        );
+        assert!(runtime.calls.is_empty());
+        assert_eq!(runtime.seq, 0);
     }
 
     #[test]

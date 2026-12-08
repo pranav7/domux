@@ -6,6 +6,7 @@ pub mod agents;
 pub mod client;
 pub mod config;
 pub mod focus;
+pub mod forward;
 pub mod list;
 pub mod pane;
 pub mod project;
@@ -22,7 +23,7 @@ use crate::core::{CoreJob, CoreMsg};
 use crate::facts::FactRegistry;
 use crate::pane::PaneRuntime;
 use crate::{CoreDeps, LoadedConfig};
-use domux_core::api::{ApiError, Event, Method, PaneInfo};
+use domux_core::api::{Ack, ApiError, Event, Method, PaneInfo};
 use domux_core::ids::{ClientId, PaneId, TabId};
 use domux_core::model::{Direction, Model, Rect};
 use domux_core::remote::wire::FocusDir;
@@ -124,6 +125,9 @@ pub struct Ctx<'a> {
     /// The links the core connects once the handler returns. One that carries the reply
     /// answers the call when the link is live, with `defer_reply` set.
     pub connects: Vec<crate::remote::Connect>,
+    /// Calls whose target is a remote's, which the core sends to that remote's handler once
+    /// `dispatch` returns. The first carries the reply, with `defer_reply` set.
+    pub forwards: Vec<forward::Forwarded>,
 }
 
 impl Ctx<'_> {
@@ -153,8 +157,15 @@ impl Ctx<'_> {
     }
 
     /// The tab a `tab` param names (number, id or name in the view's workspace), or the
-    /// view's current tab.
+    /// view's current tab. A call over a link has no view and names its tab by id.
     pub fn resolve_tab_param(&self, tab: Option<&str>) -> Result<TabId, ApiError> {
+        if self.from_link {
+            if let Some(id) = tab.and_then(|t| t.parse::<TabId>().ok()) {
+                if self.model.tab(&id).is_some() {
+                    return Ok(id);
+                }
+            }
+        }
         let client = self.view()?;
         let view = self
             .model
@@ -275,7 +286,21 @@ impl Ctx<'_> {
 /// handler that refused in its own words about agents rather than in the register's, and M3
 /// replaced that handler with the real resume; both directions key off the words "is not built
 /// yet", so a method that refuses in words of its own stays off either way.
+///
+/// A call whose target is a remote's never reaches the match: `forward::route` sends it to the
+/// remote's handler (decision 0069).
 pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
+    match forward::route(&method, ctx)? {
+        forward::Routed::Local => {}
+        forward::Routed::Refused(e) => return Err(e),
+        forward::Routed::Forward(call) => {
+            ctx.forwards.push(call);
+            ctx.defer_reply = true;
+            // Discarded, as a job's handler value is: the remote's answer is the caller's. A key
+            // has nobody waiting, and a failure reaches its hint row when the reply arrives.
+            return ok(Ack { ok: true });
+        }
+    }
     use Method::*;
     match method {
         ServerInfo(_) => server::info(ctx),
