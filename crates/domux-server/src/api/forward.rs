@@ -287,6 +287,10 @@ fn asks_here(ctx: &Ctx, yes: bool) -> bool {
 /// The call for `host`'s handler, or `Local` when the target is this machine's. The link
 /// must be live. `params` names its targets in local ids and has no client; the ids go out as
 /// the remote's, and nothing else in the params is rewritten.
+///
+/// A field left out goes out absent rather than `null`. The params are part of the link
+/// (decision 0069), and the remote may be an older build whose params deny a field this build
+/// added: a field the caller did not give must not be what refuses the call there.
 fn forward(
     ctx: &Ctx,
     host: Option<&str>,
@@ -306,6 +310,7 @@ fn forward(
     let mut params = serde_json::to_value(params).map_err(|e| ApiError::internal(e.to_string()))?;
     if let Value::Object(map) = &mut params {
         map.remove("client");
+        map.retain(|_, value| !value.is_null());
     }
     ctx.model.ids_to_remote(host, &mut params)?;
     Ok(Routed::Forward(Forwarded {

@@ -180,7 +180,10 @@ flag the remote sets on its tick.
 ### Changing remote things
 
 Every API handler whose target is remote sends the call to the remote, with the ids translated,
-and the change comes back in the next tree. This keeps one implementation per operation: the
+and the change comes back in the next tree. A forwarded method's params are part of the link, as
+the tree is: a remote can run an older build whose params deny a field it does not know, so a
+field the caller did not give is left out rather than sent as `null`, and a new field a
+forwarded method takes has to be one an older remote can do without. This keeps one implementation per operation: the
 remote's handler is the one that runs. A tab, pane or workspace made inside a remote project is
 made on the remote. Focus and zoom inside a remote tab are calls too. Only the fields that hold
 ids are translated; text such as a tab name or what `pane.send_text` types is sent as written.

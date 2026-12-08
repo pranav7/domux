@@ -8599,6 +8599,29 @@ mod tests {
     /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
     /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
     /// pane of this machine.
+    /// A field the caller left out is not sent as `null`: an older remote whose params deny a
+    /// field this build added would refuse the call over it.
+    #[test]
+    fn a_forwarded_call_leaves_out_the_fields_it_was_not_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        sent(&mut rx);
+
+        split(&mut core, &client);
+
+        let call = sent(&mut rx)
+            .into_iter()
+            .find_map(|msg| match msg {
+                FromLocal::Call(call) if call.method == "pane.split" => Some(call),
+                _ => None,
+            })
+            .expect("the split went to the remote");
+        let params = call.params.as_object().unwrap();
+        assert!(params.values().all(|v| !v.is_null()), "{params:?}");
+        assert!(!params.contains_key("cwd"), "{params:?}");
+        assert_eq!(params["dir"], "right");
+    }
+
     #[test]
     fn a_slow_workspace_create_on_a_remote_holds_no_key() {
         let dir = tempfile::tempdir().unwrap();
