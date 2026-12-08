@@ -203,6 +203,119 @@ impl GhosttyEmulator {
         Ok(bytes)
     }
 
+    /// The active screen and its history as VT sequences, with the modes, the scrolling
+    /// region, the tab stops, the working directory and the keyboard modes the program set.
+    /// Feeding them to a fresh emulator of the same size draws the same screen.
+    ///
+    /// This is the form a screen takes between machines (decision 0069). A snapshot has no
+    /// compatibility guarantee across Ghostty commits, and the two machines can run different
+    /// pins; VT is read by any Ghostty. The palette is left out: it is the viewer's, sent as
+    /// colours, and an OSC 4 would pin it against a later theme change. Trailing blanks stay,
+    /// because a trailing cell can carry a background. A soft wrap stays a soft wrap: the
+    /// formatter writes the wrapped rows as one line and the receiving emulator wraps it again
+    /// at the same width.
+    ///
+    /// What does not cross, because this Ghostty's VT formatter leaves it out: the OSC 8
+    /// hyperlinks on cells already drawn, the background an erase gave a cell that holds no
+    /// text, and the primary screen under an alternate one.
+    pub fn encode_screen(&self) -> Result<Vec<u8>, String> {
+        let whole = self.format_screen(true)?;
+        let blank_rows = self.trailing_blank_rows();
+        if blank_rows == 0 {
+            return Ok(whole);
+        }
+        // The formatter leaves out the blank rows below the last row with content. A screen
+        // taller than the output would then land that row on the bottom row, so the rows
+        // below it are written as line feeds: each scrolls one row up into the history, which
+        // puts the content where it was. The line feeds go before the screen extras (cursor
+        // position, style) so those still apply last.
+        let content = self.format_screen(false)?;
+        if !whole.starts_with(&content) {
+            return Err("the screen extras do not follow the screen's content".into());
+        }
+        let extras = &whole[content.len()..];
+        let mut out = content;
+        out.extend_from_slice(b"\x1b[0m");
+        out.extend(std::iter::repeat_n(*b"\r\n", blank_rows).flatten());
+        out.extend_from_slice(extras);
+        Ok(out)
+    }
+
+    /// One run of the VT formatter over the active screen: `extras` says whether the screen
+    /// extras (cursor position, style, hyperlink, protection, keyboard flags, charsets) follow
+    /// the content.
+    fn format_screen(&self, extras: bool) -> Result<Vec<u8>, String> {
+        fn sized<T>() -> usize {
+            std::mem::size_of::<T>()
+        }
+        let options = ffi::GhosttyFormatterTerminalOptions {
+            size: sized::<ffi::GhosttyFormatterTerminalOptions>(),
+            emit: ffi::GhosttyFormatterFormat_GHOSTTY_FORMATTER_FORMAT_VT,
+            unwrap: true,
+            trim: false,
+            extra: ffi::GhosttyFormatterTerminalExtra {
+                size: sized::<ffi::GhosttyFormatterTerminalExtra>(),
+                palette: false,
+                modes: true,
+                scrolling_region: true,
+                tabstops: true,
+                pwd: true,
+                keyboard: true,
+                screen: ffi::GhosttyFormatterScreenExtra {
+                    size: sized::<ffi::GhosttyFormatterScreenExtra>(),
+                    cursor: extras,
+                    style: extras,
+                    hyperlink: extras,
+                    protection: extras,
+                    kitty_keyboard: extras,
+                    charsets: extras,
+                },
+            },
+            selection: ptr::null(),
+        };
+        let mut raw: ffi::GhosttyFormatter = ptr::null_mut();
+        let rc = unsafe {
+            ffi::ghostty_formatter_terminal_new(ptr::null(), &mut raw, self.terminal.raw, options)
+        };
+        if rc != ffi::GhosttyResult_GHOSTTY_SUCCESS {
+            return Err(format!("ghostty_formatter_terminal_new failed ({rc})"));
+        }
+        // The formatter borrows the terminal, which outlives it: it is freed at the end of
+        // this function, on every path.
+        let formatter = Handle {
+            raw,
+            free: ffi::ghostty_formatter_free,
+        };
+        let mut data: *mut u8 = ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe {
+            ffi::ghostty_formatter_format_alloc(formatter.raw, ptr::null(), &mut data, &mut len)
+        };
+        if rc != ffi::GhosttyResult_GHOSTTY_SUCCESS {
+            return Err(format!("ghostty_formatter_format_alloc failed ({rc})"));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        unsafe { ffi::ghostty_free(ptr::null(), data, len) };
+        Ok(bytes)
+    }
+
+    /// How many rows at the bottom of the active screen the formatter treats as blank.
+    fn trailing_blank_rows(&self) -> usize {
+        let first = self.scrollback_len();
+        (0..self.size.rows as usize)
+            .rev()
+            .take_while(|&row| {
+                (0..self.size.cols).all(|col| {
+                    self.grid_ref_at(ScrollbackPos {
+                        row: first + row,
+                        col,
+                    })
+                    .is_some_and(|reference| cell_is_blank(&reference))
+                })
+            })
+            .count()
+    }
+
     /// An emulator in the state `encode_snapshot` recorded. The size and the default colors
     /// are the snapshot's, and `scrollback_lines` is the limit from here on. Bytes that are
     /// not a whole snapshot are refused. The format has no compatibility guarantee across
@@ -1176,6 +1289,24 @@ unsafe fn fill_cell(cells: ffi::GhosttyRenderStateRowCells, out: &mut Cell) {
     if let Some(bg) = content_bg {
         out.bg = bg;
     }
+}
+
+/// Whether the cell is one the VT formatter leaves out at the end of a screen: no text and no
+/// styling. A cell that only an erase gave a background colour is blank to the formatter too.
+fn cell_is_blank(reference: &ffi::GhosttyGridRef) -> bool {
+    let mut cell: ffi::GhosttyCell = 0;
+    if unsafe { ffi::ghostty_grid_ref_cell(reference, &mut cell) }
+        != ffi::GhosttyResult_GHOSTTY_SUCCESS
+    {
+        return false;
+    }
+    let flag = |data: ffi::GhosttyCellData| {
+        let mut value = false;
+        unsafe { ffi::ghostty_cell_get(cell, data, &mut value as *mut bool as *mut c_void) };
+        value
+    };
+    !flag(ffi::GhosttyCellData_GHOSTTY_CELL_DATA_HAS_TEXT)
+        && !flag(ffi::GhosttyCellData_GHOSTTY_CELL_DATA_HAS_STYLING)
 }
 
 /// Reads the background Ghostty stores directly in a blank cell after an erase. Text cells
