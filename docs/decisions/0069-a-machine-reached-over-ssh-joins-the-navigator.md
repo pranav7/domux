@@ -1,0 +1,192 @@
+# 0069: A machine reached over ssh joins the Navigator
+
+**Date:** 2026-12-08
+**Status:** Accepted. The author chose three things: a remote machine's projects show up in the
+local Navigator like local ones, each remote checkout is a project of its own with a mark, and a
+remote pane's screen reaches the laptop as the pane's raw output. The rest of this record is the
+design that follows from those three.
+**Decision:** The local server connects to the domux server on another machine through the
+system `ssh`, keeps a copy of that server's projects, workspaces, tabs, panes and agent records,
+and draws them in its own Navigator, switcher, agents overlay and `peek`, marked with the
+machine's name. A remote pane on screen is fed with the pane's raw output, so the local server's
+own emulator draws it and every local feature works on it. Every change to a remote object is a
+control API call that the remote server runs.
+
+## Context
+
+The author runs coding agents on a cloud machine, `devbox`, so they keep working while the
+laptop is closed. `ssh devbox` is the only way to it: a ProxyCommand in `~/.ssh/config` starts
+the machine when it is stopped and opens an AWS Session Manager tunnel. The machine stops itself
+after 30 idle minutes, the first connection can take a minute, and the connection drops when the
+laptop sleeps. The author wants the machine to be one more place in the local domux, with the
+same look, feel and keys, and not a domux client running inside an ssh session.
+
+## Prior art
+
+- herdr has two modes. `herdr --remote host` is a separate attach to one remote session.
+  Saved machines put local and remote workspaces in one window. Only the machine on screen sends
+  pane screens; the others send their workspaces, agent states and notifications. A dropped
+  machine stays on screen dimmed, input to it is off, and herdr reconnects with a backoff of up
+  to two minutes. Versions do not have to match: the two sides agree on capabilities.
+- Rex sends each pane's raw output to every client, and every client runs libghostty on it.
+  Its `rex open` opens a link on the laptop, and an image paste uploads the image and types its
+  remote path.
+
+## Where the merged view lives
+
+1. **A separate attach**, where the laptop shows the remote server's screen. It is small, but it
+   is a second screen and not one more place, which is what the author asked for.
+2. **Merged in the client**, as herdr does it. In domux the client only shows frames: the
+   server draws the Navigator and owns the agent records and `peek`. Merging there would move
+   rendering into the client.
+3. **Merged in the local server.** Chosen. The server that already draws the Navigator draws
+   the remote's objects too, and the client does not change.
+
+## How a remote pane's screen reaches the laptop
+
+1. **Raw output, with the local emulator drawing it.** Chosen. A remote pane is an ordinary
+   pane whose PTY is on another machine: rendering, scrollback, a drag that selects, link
+   clicks, copy mode, themes and the mouse all work unchanged.
+2. **Cell changes.** Lighter on a slow link, but the laptop would not hold the pane's screen,
+   so scrollback, selection and links would each need a remote counterpart.
+3. **Nested frames.** As 2, with mouse coordinates translated both ways.
+
+## The words
+
+A **remote** is another machine's domux server that this server connects to, named by its ssh
+host, such as `devbox`. The **link** is that connection. A **remote project** is a project that
+lives on a remote. Everything else keeps its word: a remote pane is a pane.
+
+## The design
+
+### Adding a remote
+
+`domux remote add <host>` connects once in the foreground, prints what ssh prints while it
+connects, checks that the remote speaks a link version this build reads, and records the remote
+in `state.json`. `domux remote list`, `domux remote connect <host>` and `domux remote
+remove <host>` do what they say. A remote lives in the state file, as a project does, because a
+command adds it.
+
+When the remote has no domux, or one too old for the link, `remote add` prints the install
+line with this build's version pinned, `curl -fsSL https://domux.dev/install.sh |
+DOMUX_VERSION=v<x.y.z> sh`, and asks before running it over ssh. Nothing else ever installs,
+upgrades or restarts anything on a remote.
+
+### The link
+
+The local server runs
+
+    ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <host> domux link
+
+`ControlPath=none` keeps the connection the link's own and keeps the ProxyCommand's messages on
+ssh's stderr, where the link reads them. On the remote, `domux link` starts the server if none
+is running, connects to its socket, sends the control API call `link.open`, and then copies
+bytes between its stdio and the socket. `link.open` turns the connection into a link, as
+`events.subscribe` turns one into a stream.
+
+On the link each message is a length, a type and a body. Bodies that describe things are JSON;
+pane output and pane input are raw bytes. The first message each way is a hello with the domux
+version, `LINK_VERSION` and a list of capabilities. `LINK_VERSION` is its own number, apart
+from `PROTOCOL_VERSION`: the attach protocol between a server and its own client can change in
+any release, and the link has to work across versions. A link version the other side does not
+read ends the link with a sentence that names both versions.
+
+What the remote sends:
+
+- **The tree**: its projects, workspaces, tabs, layouts, the facts of each pane (working
+  directory, foreground command, title, whether a program holds the passthrough keys), each
+  workspace's branch and pull request, and its agent records. One complete document at hello and
+  after every change, at most every 100 ms. A complete document cannot leave the copy half
+  updated, and it is small.
+- **A pane's screen**, when the local server starts watching that pane: Ghostty's VT formatter
+  output for the pane, with its modes, cursor, styles, links, keyboard modes and working
+  directory, then the pane's raw output from that point on.
+- **A focus request**, when a program in a watched pane asks to move the focus out of itself
+  (the Neovim plugin's `focus.<dir>`, 0054). The view is on the laptop, so the laptop moves it.
+- **Replies** to calls.
+
+What the local server sends:
+
+- **Calls**: control API requests in the remote's own ids.
+- **Watch** and **unwatch** for a pane, with its size; **input** and **resize** for a watched
+  pane; **seen** for a pane the local view focused.
+- **The terminal's colours** that the attached client read, so the remote's answers to a
+  program's colour query match the laptop's terminal.
+
+### The copy in the local server
+
+The local model holds a remote's projects next to the local ones, each marked with its remote.
+Local ids are made locally, and each link keeps a table from the remote's ids to local ones, so
+a local id never collides and stays the same across trees, reconnects and restarts. The CLI and
+the API on the laptop take the local ids. The copy is written to `state.json`, so a remote's
+projects are on screen, dimmed, from the moment the server starts.
+
+A remote project draws as a project, alphabetical among the others, with `⇅` and the host
+after its name in the dimmed text the row already uses. The mark is the only difference, and it
+is drawn with an existing role, so it adds none.
+
+### Remote panes
+
+A remote pane's runtime holds a PTY handle that sends its writes and resizes over the link. Its
+emulator is fed from the link. The remote's emulator is the one the program talks to, so it
+answers the program's queries, and the local emulator's answers are dropped. The process
+inspector does not look at remote panes; their facts come in the tree.
+
+A remote pane is watched while an attached client shows it. Watching sends the size, then the
+screen, then the output. Unwatching stops the output; watching again replaces the local
+emulator with a fresh screen. A pane nobody looks at costs nothing on the link.
+
+The local server encodes keys with the local emulator, whose modes the screen it was given
+carries. A key the keymap does not take, a paste and a mouse report go to the remote pane as
+input. Passthrough by name uses the foreground command from the tree, and a claim uses the held
+flag the remote sets on its tick.
+
+### Changing remote things
+
+Every API handler whose target is remote sends the call to the remote, with the ids translated,
+and the change comes back in the next tree. This keeps one implementation per operation: the
+remote's handler is the one that runs. A tab, pane or workspace made inside a remote project is
+made on the remote. Focus and zoom inside a remote tab are calls too.
+
+### Agents
+
+A remote's agent records show up in the Navigator, the agents overlay, `peek` and the laptop's
+`domux agent list`, with their place and a `remote` field. Focusing a remote agent's pane
+sends **seen**; input to it counts as input on the remote, so `unseen` clears there for every
+viewer. The remote's own `domux agent list --json` lists only its own agents and keeps its
+shape.
+
+### A link that drops
+
+A link is `connecting`, `live` or `down`. While it is down, the remote's rows stay where they
+are, dimmed, input to its panes is refused with a toast, and the last line ssh printed says why.
+The local server tries again in the background, from 2 seconds up to 2 minutes, with
+`DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment, so a ProxyCommand that honours it does not
+wake a stopped machine. Selecting a remote's row while its link is down, or `domux remote
+connect`, connects in the foreground without that variable, and ssh's lines appear as toasts
+while it connects. Nothing about a host is special-cased: domux shows what ssh printed.
+
+`domux server upgrade` drops the links and connects them again afterwards. The remote's panes
+are on the remote, so the upgrade does not touch them.
+
+### Input time
+
+`domux server status --json` prints the server's information, with `last_input_at`: the time
+the last key, paste or mouse report reached any pane, from a client or a link, in RFC 3339 UTC,
+and null before the first. The cloud machine's idle check reads it.
+
+## Not in this record
+
+- Image paste into a remote agent (the image goes to a file on the remote and its path is
+  pasted). It comes next.
+- A command that upgrades a remote's domux.
+- Any network path other than ssh.
+
+## Consequences
+
+- The laptop shows the remote's agents with its own: one Navigator, one `peek`.
+- A remote pane feels local because it is drawn locally. Every keystroke still crosses the
+  link, so typing has the link's round trip.
+- The link is a second protocol that has to stay readable across versions. `LINK_VERSION` and
+  the capability list are how it changes.
+- A change to the tree's shape is a change to the link, not to the attach protocol.
