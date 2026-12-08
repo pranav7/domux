@@ -11,7 +11,8 @@
 #
 #   With localhost, the far end is a second scratch server: an ssh wrapper runs this build's
 #   domux link there with scratch settings of its own, so neither end is your server. The
-#   wrapper runs nothing but domux link, so nothing is installed on this machine.
+#   wrapper runs nothing but domux link, so nothing is installed on this machine. Other names
+#   for this machine, 127.0.0.1, ::1 and its host name, are refused: use localhost.
 #
 #   DOMUX_BIN names the binary, target/release/domux by default. DOMUX_SSH names the ssh to
 #   run, ssh by default.
@@ -21,7 +22,7 @@ host=localhost
 for arg in "$@"; do
   case $arg in
     -h | --help)
-      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*)
@@ -31,6 +32,16 @@ for arg in "$@"; do
     *) host=$arg ;;
   esac
 done
+
+# Another name for this machine would reach your own server at the far end, because only
+# localhost gets the scratch far end. Host names compare without case, as ssh's do.
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+case $(lower "$host") in
+  127.0.0.1 | ::1 | "$(lower "$(hostname)")" | "$(lower "$(hostname -s)")")
+    printf 'remote-check: %s is this machine; run it with localhost, which keeps the far end a scratch server\n' "$host" >&2
+    exit 2
+    ;;
+esac
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin=${DOMUX_BIN:-target/release/domux}
@@ -46,6 +57,14 @@ fi
 scratch=$(mktemp -d)
 far="$scratch/far"
 
+# What every domux in this script reads, so none of them reaches your server. Set before the
+# trap, so the cleanup it runs never stops your server either.
+DOMUX_SOCKET="$scratch/domux.sock"
+DOMUX_STATE_DIR="$scratch/state"
+DOMUX_CONFIG_FILE="$scratch/domux.toml"
+export DOMUX_SOCKET DOMUX_STATE_DIR DOMUX_CONFIG_FILE
+unset DOMUX_TAB DOMUX_PANE DOMUX_WORKSPACE
+
 # Stops each scratch server that may be running and removes the directory.
 cleanup() {
   "$bin" server stop >/dev/null 2>&1 || true
@@ -58,12 +77,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# What every domux in this script reads, so none of them reaches your server.
-DOMUX_SOCKET="$scratch/domux.sock"
-DOMUX_STATE_DIR="$scratch/state"
-DOMUX_CONFIG_FILE="$scratch/domux.toml"
-export DOMUX_SOCKET DOMUX_STATE_DIR DOMUX_CONFIG_FILE
-unset DOMUX_TAB DOMUX_PANE DOMUX_WORKSPACE
 printf '[terminal]\nshell = "/bin/sh"\n' >"$DOMUX_CONFIG_FILE"
 mkdir -p "$scratch/laptop"
 

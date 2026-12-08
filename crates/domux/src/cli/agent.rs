@@ -7,8 +7,8 @@ use super::{call, call_as, location, print_line};
 use clap::{Args, Subcommand};
 use domux_core::api::{AgentInfo, AgentListResult, AgentReportResult};
 use domux_core::model::agent::AgentKind;
+use domux_core::remote::remote_mark;
 use domux_server::render::agents_box::{empty_text, RowForm, RECAP_GLYPH};
-use domux_server::render::projects_box::REMOTE_MARK;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 
@@ -163,7 +163,7 @@ pub fn lines_for(a: &AgentInfo) -> String {
     let mut out = format!("{BULLET} {name}  {}{unseen}", a.state);
     out.push_str(&format!("\n  {} · {}  ({})", a.kind, a.place, a.id));
     if let Some(host) = &a.remote {
-        out.push_str(&format!("  {REMOTE_MARK} {host}"));
+        out.push_str(&format!("  {}", remote_mark(host)));
     }
     if let Some(recap) = &a.recap {
         out.push_str(&format!("\n  {RECAP_GLYPH} {recap}"));

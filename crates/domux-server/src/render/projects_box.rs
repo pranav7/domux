@@ -14,7 +14,7 @@ use crate::render::theme::color;
 use domux_core::facts::{Fact, FactKey, FactState, FACT_BRANCH, FACT_PR};
 use domux_core::fuzzy::FIELD_SEPARATOR;
 use domux_core::model::{Model, Project, Workspace, WorkspaceHandle};
-use domux_core::remote::LinkState;
+use domux_core::remote::{remote_mark, LinkState};
 use domux_core::text::{display_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
 use ratatui::style::{Modifier, Style};
@@ -144,12 +144,9 @@ pub fn rows(
     extras: Extras,
     agents: Option<&AgentsView>,
 ) -> Rows {
-    let mut projects: Vec<&Project> = model.projects.iter().collect();
-    // A remote's project sorts among this machine's by name, and after this machine's own
-    // project of the same name (decision 0069).
-    projects.sort_by_key(|p| (p.name.to_lowercase(), p.remote.clone()));
     let mut out: Vec<ListRow> = Vec::new();
-    for project in projects {
+    // The order `navigator_agents` numbers the agents in, so the numbers run down the box.
+    for project in model.projects_in_order() {
         if !out.is_empty() {
             out.push(ListRow::blank());
         }
@@ -227,9 +224,6 @@ pub fn rows_at(
     rows(theme, model, facts, filter, Some(&key), extras, agents)
 }
 
-/// What follows a remote project's name in its header, before the host (decision 0069).
-pub const REMOTE_MARK: &str = "⇅";
-
 /// `AUDREY-APP ─────────`: the name in upper case, one space, a rule to the box's edge.
 /// A name too long for the box is shortened like any other (interface spec 5.6), and the
 /// rule then has nothing left to draw.
@@ -241,7 +235,7 @@ pub const REMOTE_MARK: &str = "⇅";
 pub(crate) fn header(theme: &Theme, name: &str, remote: Option<&str>, width: usize) -> ListRow {
     let name = name.to_uppercase();
     let mark = remote
-        .map(|host| format!(" {REMOTE_MARK} {host}"))
+        .map(|host| format!(" {}", remote_mark(host)))
         .unwrap_or_default();
     let label = truncate_with_ellipsis(&format!("{name}{mark} "), width);
     let rule = "─".repeat(width.saturating_sub(display_width(&label)));

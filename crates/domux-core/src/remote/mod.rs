@@ -20,6 +20,16 @@ pub enum LinkState {
     Down,
 }
 
+/// What follows a remote project's name, before the host, wherever the project is named
+/// (decision 0069).
+pub const REMOTE_MARK: &str = "⇅";
+
+/// `⇅ devbox`: the mark and the host, written as given, because an ssh name is case sensitive.
+/// The Navigator's header, the top bar's place and `peek` all write it from here.
+pub fn remote_mark(host: &str) -> String {
+    format!("{REMOTE_MARK} {host}")
+}
+
 /// The command ssh runs on the remote when the remote has not recorded another one.
 pub const DEFAULT_COMMAND: &str = "domux";
 
@@ -102,6 +112,11 @@ pub fn version_mismatch(host: &str, theirs: &LinkHello) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_remote_mark_keeps_the_host_s_own_spelling() {
+        assert_eq!(remote_mark("DevBox-2"), "⇅ DevBox-2");
+    }
 
     fn hello(link: u32) -> LinkHello {
         LinkHello {

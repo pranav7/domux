@@ -1710,6 +1710,15 @@ impl Model {
         self.agents.iter().find(|a| a.pane.as_ref() == Some(pane))
     }
 
+    /// Every project in the order the Navigator lists them: by name without case, and a
+    /// remote's project after this machine's project of the same name (decision 0069). The
+    /// Navigator draws in this order and `navigator_agents` numbers in it, so the two agree.
+    pub fn projects_in_order(&self) -> Vec<&Project> {
+        let mut projects: Vec<&Project> = self.projects.iter().collect();
+        projects.sort_by_key(|p| (p.name.to_lowercase(), p.remote.clone()));
+        projects
+    }
+
     /// Every agent in the order the Navigator lists them: projects by name without case,
     /// workspaces in their own order, and each workspace's agents in the order they started.
     /// An agent's number is its place here counted from 1, which `D-1` to `D-9` open and the
@@ -1719,9 +1728,7 @@ impl Model {
     /// that opened the third agent of some other list would open a row the reader cannot see
     /// the number of. An agent whose workspace no project holds has no row and no number.
     pub fn navigator_agents(&self) -> Vec<&Agent> {
-        let mut projects: Vec<&Project> = self.projects.iter().collect();
-        projects.sort_by_key(|p| p.name.to_lowercase());
-        projects
+        self.projects_in_order()
             .into_iter()
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| self.agents.iter().filter(move |a| a.workspace == w.id))
@@ -4278,6 +4285,41 @@ mod tests {
         assert!(past.message.contains("numbers 3"), "{}", past.message);
         assert!(m.resolve_agent_target("#0").is_err());
         assert!(m.resolve_agent_target("#two").is_err());
+    }
+
+    /// A remote's project of the same name as one of this machine's comes after it, wherever
+    /// it sits in `projects`, so the numbers run down the Navigator (decisions 0065 and 0069).
+    #[test]
+    fn a_remote_project_of_the_same_name_comes_after_this_machine_s_and_numbers_after_it() {
+        let mut m = Model::new(7);
+        let (_, there, _) = m.add_folder_project(PathBuf::from("/x/audrey")).unwrap();
+        let (_, here, _) = m.add_folder_project(PathBuf::from("/y/audrey")).unwrap();
+        m.projects[0].remote = Some("devbox".into());
+        let start = |m: &mut Model, ws: &WorkspaceId, sid: &str| {
+            let (_, pane, _) = m.create_tab(ws, PathBuf::from("/x")).unwrap();
+            m.report_agent(
+                &pane,
+                AgentKind::Claude,
+                hook(AgentEvent::SessionStart, sid),
+                "2026-09-04T14:00:00+00:00",
+            )
+            .unwrap()
+            .unwrap()
+            .agent
+        };
+        let on_devbox = start(&mut m, &there, "r");
+        let on_laptop = start(&mut m, &here, "l");
+
+        let remotes: Vec<Option<&str>> = m
+            .projects_in_order()
+            .iter()
+            .map(|p| p.remote.as_deref())
+            .collect();
+        assert_eq!(remotes, vec![None, Some("devbox")]);
+        let order: Vec<AgentId> = m.navigator_agents().iter().map(|a| a.id.clone()).collect();
+        assert_eq!(order, vec![on_laptop.clone(), on_devbox.clone()]);
+        assert_eq!(m.resolve_agent_target("#1").unwrap(), on_laptop);
+        assert_eq!(m.resolve_agent_target("#2").unwrap(), on_devbox);
     }
 
     #[test]

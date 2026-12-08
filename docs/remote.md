@@ -69,8 +69,7 @@ answered. `remote list --json` shows it as `command`.
 
 A link is `connecting`, `live` or `down`. When it is down, the remote's rows stay where they
 were, with the states they had last, and are drawn dimmed one step more than the rest of the
-Navigator. Its panes keep their last screen, dimmed the same way. When the link is live again,
-they are drawn at full strength.
+Navigator. When the link is live again, they are drawn at full strength.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
 minutes. A live link that ends is tried again at once.

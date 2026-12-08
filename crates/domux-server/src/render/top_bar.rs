@@ -147,7 +147,7 @@ pub fn location_label(input: &RenderInput) -> Option<String> {
     // A remote's project names its host, as its header in the Navigator does (decision 0069).
     let mark = project
         .and_then(|p| p.remote.as_deref())
-        .map(|host| format!(" {} {host}", crate::render::projects_box::REMOTE_MARK))
+        .map(|host| format!(" {}", domux_core::remote::remote_mark(host)))
         .unwrap_or_default();
     Some(format!(" {name}{mark} › {} ", ws.display_name()))
 }
