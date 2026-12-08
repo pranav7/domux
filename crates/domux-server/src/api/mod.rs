@@ -24,6 +24,7 @@ use crate::{CoreDeps, LoadedConfig};
 use domux_core::api::{ApiError, Event, Method, PaneInfo};
 use domux_core::ids::{ClientId, PaneId, TabId};
 use domux_core::model::{Direction, Model, Rect};
+use domux_core::remote::wire::FocusDir;
 use domux_term::Size;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -107,6 +108,15 @@ pub struct Ctx<'a> {
     /// told when the job finishes, and the value this handler returns is not the answer.
     /// The first job queued is the one that carries it.
     pub defer_reply: bool,
+    /// The area each tab is laid out in on the other side of a served link (decision 0069),
+    /// which `tab_area` answers for a tab no client here shows.
+    pub link_areas: &'a HashMap<TabId, Rect>,
+    /// The panes some served link watches. A focus move out of one belongs to the view on the
+    /// other machine.
+    pub link_watched: &'a HashSet<PaneId>,
+    /// Focus moves a program in a watched pane asked for, which the core sends to each link
+    /// that watches the pane.
+    pub focus_requests: Vec<(PaneId, FocusDir)>,
 }
 
 impl Ctx<'_> {
@@ -163,10 +173,14 @@ impl Ctx<'_> {
         }
     }
 
-    /// The workpanel area of the client used last on `tab`, or 80x24 when none shows it.
-    /// The same rectangle `render::draw_panes` draws and `Core::sync_pane_sizes` sizes for.
+    /// The workpanel area of the client used last on `tab`. When no client here shows it, the
+    /// area a served link laid it out in, so a pane resized over a link moves by the other
+    /// machine's cells, and 80x24 when no link sent one. The same rectangle
+    /// `render::draw_panes` draws and `Core::sync_pane_sizes` sizes for.
     pub fn tab_area(&self, tab: &TabId) -> Rect {
-        crate::render::tab_workpanel(self.model, tab, UNVIEWED_SIZE)
+        crate::render::latest_among(self.model, tab)
+            .or_else(|| self.link_areas.get(tab).copied())
+            .unwrap_or_else(|| crate::render::tab_workpanel(self.model, tab, UNVIEWED_SIZE))
     }
 
     /// Types bytes into a pane's shell, as if they had been typed at the keyboard.

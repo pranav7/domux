@@ -22,7 +22,7 @@ use domux_core::model::{
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
-use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkReply};
+use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkReply, Watch};
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
 use std::collections::{HashMap, HashSet};
@@ -1412,15 +1412,19 @@ impl Core {
         }
     }
 
+    /// The colours a new pane's emulator answers a colour query with: the terminal of the
+    /// client used last, or, with no client attached, the terminal of the newest link that
+    /// sent its colours, so a pane started for another machine answers with that machine's
+    /// (decision 0069).
     fn default_colors(&self) -> (Rgb, Rgb) {
-        let recent = self
-            .model
-            .most_recent_client()
-            .and_then(|id| self.model.client(&id).map(|c| c.caps.clone()));
-        match recent {
-            Some(caps) => (
-                caps.colors.fg.unwrap_or(DEFAULT_FG),
-                caps.colors.bg.unwrap_or(DEFAULT_BG),
+        let colours = match self.model.most_recent_client() {
+            Some(id) => self.model.client(&id).map(|c| c.caps.colors.clone()),
+            None => self.served.colours(),
+        };
+        match colours {
+            Some(colours) => (
+                colours.fg.unwrap_or(DEFAULT_FG),
+                colours.bg.unwrap_or(DEFAULT_BG),
             ),
             None => (DEFAULT_FG, DEFAULT_BG),
         }
@@ -1465,6 +1469,9 @@ impl Core {
                 let bell = match self.panes.get_mut(&pane) {
                     Some(p) => {
                         p.feed(&bytes);
+                        // After this server's own emulator, so a fresh screen sent later
+                        // already holds these bytes.
+                        self.served.output(&pane, &bytes);
                         p.emulator.take_bell()
                     }
                     None => false,
@@ -2104,11 +2111,95 @@ impl Core {
             }
             return;
         }
-        // A second hello says nothing new. The rest is about watching panes, which this server
-        // does not serve yet.
-        if let FromLocal::Call(call) = msg {
-            self.served_call(link, call);
+        match msg {
+            // A second hello says nothing new.
+            FromLocal::Hello(_) => {}
+            FromLocal::Call(call) => self.served_call(link, call),
+            FromLocal::Watch(watch) => self.served_watch(link, watch),
+            FromLocal::Unwatch { pane } => {
+                if let Some(served) = self.served.links.get_mut(&link) {
+                    let pane = PaneId(pane);
+                    served.watched.remove(&pane);
+                    served.stale.remove(&pane);
+                }
+            }
+            // Input from a person at the other machine, so it counts for `last_input_at`. It
+            // does not clear `unseen`: the other side says so with `Seen` when its view
+            // focuses the pane.
+            FromLocal::Input { pane, bytes } => self.type_into(&PaneId(pane), &bytes),
+            FromLocal::Resize(size) => self.resize_for_link(
+                &PaneId(size.pane),
+                Size {
+                    cols: size.cols,
+                    rows: size.rows,
+                },
+            ),
+            FromLocal::Area(area) => {
+                if let Some(served) = self.served.links.get_mut(&link) {
+                    served.areas.insert(
+                        TabId(area.tab),
+                        domux_core::model::Rect {
+                            x: 0,
+                            y: 0,
+                            width: area.cols,
+                            height: area.rows,
+                        },
+                    );
+                }
+            }
+            FromLocal::Seen(seen) => {
+                let cleared = self.model.clear_unseen_for_pane(&PaneId(seen.pane));
+                self.view_dirty |= !cleared.is_empty();
+                self.pending_events.extend(cleared);
+                self.served.seen(link, seen.seq);
+                self.serve_trees();
+            }
+            FromLocal::Colours(colours) => {
+                if let Some(served) = self.served.links.get_mut(&link) {
+                    served.colours = Some(colours);
+                }
+            }
         }
+    }
+
+    /// The other side shows `pane` at the size given: the pane takes that size, the link is
+    /// sent its screen, and from then on its output (decision 0069).
+    fn served_watch(&mut self, link: ServedId, watch: Watch) {
+        let pane = PaneId(watch.pane);
+        self.resize_for_link(
+            &pane,
+            Size {
+                cols: watch.cols,
+                rows: watch.rows,
+            },
+        );
+        let screen = serve::screen(self.panes.get(&pane));
+        if let Some(served) = self.served.links.get_mut(&link) {
+            served.watched.insert(pane.clone());
+            served.send_screen(&pane, screen);
+        }
+    }
+
+    /// A size the other side of a link gives a pane. `sync_pane_sizes` leaves a watched pane
+    /// alone, so a client attached here does not take it back.
+    fn resize_for_link(&mut self, pane: &PaneId, size: Size) {
+        let size = Size {
+            cols: size.cols.max(1),
+            rows: size.rows.max(1),
+        };
+        let Some(rt) = self.panes.get_mut(pane) else {
+            return;
+        };
+        if rt.size() == size {
+            return;
+        }
+        rt.resize(size);
+        self.pending_events.push(Event::PaneResized {
+            pane: pane.clone(),
+            cols: size.cols,
+            rows: size.rows,
+        });
+        self.view_dirty = true;
     }
 
     /// Runs a call from a served link through the handler every other caller reaches, with no
@@ -2216,6 +2307,8 @@ impl Core {
         caller: Option<u32>,
         from_link: bool,
     ) -> Dispatched {
+        let link_areas = self.served.areas();
+        let link_watched = self.served.watched();
         let mut ctx = Ctx {
             model: &mut self.model,
             panes: &mut self.panes,
@@ -2248,6 +2341,9 @@ impl Core {
             jobs: Vec::new(),
             claims: &self.claims,
             defer_reply: false,
+            link_areas: &link_areas,
+            link_watched: &link_watched,
+            focus_requests: Vec::new(),
         };
         let result = api::dispatch(method, &mut ctx);
         let events = std::mem::take(&mut ctx.events);
@@ -2262,7 +2358,9 @@ impl Core {
         let release_blocks = ctx.release_respawn_blocks;
         let deferred = ctx.defer_reply;
         let upgrade = ctx.upgrade.take();
+        let focus_requests = std::mem::take(&mut ctx.focus_requests);
         drop(ctx);
+        self.served.focus_requests(&focus_requests);
         if stop {
             self.stopping = true;
         }
@@ -3012,6 +3110,8 @@ impl Core {
     /// the records, twelve and a half times a second, and it cannot fail.
     fn animation_tick(&mut self) {
         self.serve_trees();
+        let panes = &self.panes;
+        self.served.flush(|pane| serve::screen(panes.get(pane)));
         // A drag held past a pane's edge keeps scrolling while the pointer stays still, so the
         // step is the ticker's rather than the pointer's (MUX-56).
         self.view_dirty |= crate::mouse::drag_scroll_tick(self);
@@ -3458,6 +3558,8 @@ impl Core {
                 viewed.push((view.tab.clone(), view.size));
             }
         }
+        // A pane a link watches has the size the other machine gives it (decision 0069).
+        let watched = self.served.watched();
         let mut events = Vec::new();
         for (tab_id, fallback) in viewed {
             let area = render::tab_workpanel(&self.model, &tab_id, fallback);
@@ -3467,6 +3569,9 @@ impl Core {
             for (pane, rect) in
                 domux_core::model::layout::solve(&tab.layout, area, tab.zoomed.as_ref())
             {
+                if watched.contains(&pane) {
+                    continue;
+                }
                 // The box's chrome comes off in one place, `render::pane_screen`, which
                 // `provisional_size` uses too.
                 let inner = render::pane_screen(rect);

@@ -376,7 +376,7 @@ fn draws_panes(view: &ClientView) -> bool {
 /// own business: two clients that disagree about the sidebar draw the same boxes at
 /// different columns. A larger screen leaves the rest blank, and a smaller one shows the
 /// boxes cut off at its edge until it is used and the panes take its size.
-fn latest_among(model: &Model, tab: &TabId) -> Option<domux_core::model::Rect> {
+pub fn latest_among(model: &Model, tab: &TabId) -> Option<domux_core::model::Rect> {
     model
         .clients
         .iter()

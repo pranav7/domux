@@ -5,12 +5,14 @@
 
 use crate::core::CoreMsg;
 use crate::facts::FactRegistry;
+use crate::pane::PaneRuntime;
 use domux_core::facts::{FactKey, FACT_BRANCH, FACT_PR};
 use domux_core::ids::{PaneId, TabId};
 use domux_core::model::{Model, Rect};
 use domux_core::remote::tree::{Tree, TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
 use domux_core::remote::wire::{
-    encode, Decoded, FromLocal, FromRemote, LinkDecoder, LinkHello, LinkReply, LINK_VERSION,
+    encode, Decoded, FocusDir, FocusRequest, FromLocal, FromRemote, LinkDecoder, LinkHello,
+    LinkReply, LINK_VERSION,
 };
 use domux_core::theme::TerminalColors;
 use std::collections::{HashMap, HashSet};
@@ -20,14 +22,32 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 /// How many messages a link's writer may fall behind before the link is closed.
+///
+/// A pane's output stops short of that: it takes the queue only while more than an eighth of
+/// it is free (`OUTPUT_RESERVE`), and output that finds less is dropped and its pane sent a
+/// fresh screen once there is room. The rest is kept for the trees, the replies and the focus
+/// requests, so a link closes only when even those fall that far behind: a writer that has
+/// stopped, not one that is slow.
 pub const SERVED_QUEUE: usize = 1024;
+
+/// The part of a link's queue that a pane's output and screens leave free, as a divisor: an
+/// eighth.
+const OUTPUT_RESERVE: usize = 8;
 
 /// The shortest time between two trees on one link.
 pub const TREE_INTERVAL: Duration = Duration::from_millis(100);
 
-/// One served link, numbered by the core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// One served link, numbered by the core. A higher number is a newer link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ServedId(pub u64);
+
+/// What became of a pane's output or screen on a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    Sent,
+    /// It was dropped, and the pane gets a fresh screen when the link has room.
+    Stale,
+}
 
 /// What the core knows about one served link.
 pub struct ServedLink {
@@ -47,9 +67,13 @@ pub struct ServedLink {
     /// Replies waiting for the next slot, oldest first. Each goes out after the tree that
     /// holds its change.
     pub replies: Vec<LinkReply>,
+    /// The panes the other side shows, whose output goes out as it arrives.
     pub watched: HashSet<PaneId>,
+    /// Watched panes whose output was dropped, each owed a fresh screen.
     pub stale: HashSet<PaneId>,
+    /// The colours the other side's terminal answered with.
     pub colours: Option<TerminalColors>,
+    /// The area each tab is laid out in on the other side.
     pub areas: HashMap<TabId, Rect>,
 }
 
@@ -78,6 +102,61 @@ impl ServedLink {
             && self
                 .tree_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= TREE_INTERVAL)
+    }
+
+    /// Whether a pane's output or screen may take the queue now: more than the reserve is free.
+    fn has_room(&self) -> bool {
+        self.tx.capacity() > self.tx.max_capacity() / OUTPUT_RESERVE
+    }
+
+    /// Sends a pane's output as it arrives, after the core has fed its own emulator. Output
+    /// that finds no room is dropped and the pane is marked stale; so is the output of a pane
+    /// already stale, which would otherwise land on a screen missing what came before it.
+    pub fn send_output(&mut self, pane: &PaneId, bytes: &[u8]) -> Sent {
+        if self.stale.contains(pane) {
+            return Sent::Stale;
+        }
+        self.send_pane(
+            pane,
+            FromRemote::Output {
+                pane: pane.0.clone(),
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    /// Sends a pane's screen, which replaces whatever the other side drew for it.
+    pub fn send_screen(&mut self, pane: &PaneId, bytes: Vec<u8>) -> Sent {
+        let sent = self.send_pane(
+            pane,
+            FromRemote::Screen {
+                pane: pane.0.clone(),
+                bytes,
+            },
+        );
+        if sent == Sent::Sent {
+            self.stale.remove(pane);
+        }
+        sent
+    }
+
+    fn send_pane(&mut self, pane: &PaneId, msg: FromRemote) -> Sent {
+        if self.has_room() && self.tx.try_send(msg).is_ok() {
+            return Sent::Sent;
+        }
+        self.stale.insert(pane.clone());
+        Sent::Stale
+    }
+
+    /// Sends each stale pane a fresh screen while the link has room. `screen` encodes one,
+    /// and is asked only for a pane that is sent.
+    pub fn flush(&mut self, mut screen: impl FnMut(&PaneId) -> Vec<u8>) {
+        let stale: Vec<PaneId> = self.stale.iter().cloned().collect();
+        for pane in stale {
+            if !self.has_room() || self.send_screen(&pane, screen(&pane)) == Sent::Stale {
+                break;
+            }
+        }
     }
 
     fn send(&self, msg: FromRemote) -> Result<(), Closed> {
@@ -158,6 +237,81 @@ impl Served {
         }
     }
 
+    /// The local view focused `pane` (`FromLocal::Seen`): the next tree carries `seq` as
+    /// `through`, as it does for a call whose reply is queued.
+    pub fn seen(&mut self, id: ServedId, seq: u64) {
+        if let Some(link) = self.links.get_mut(&id) {
+            link.through = link.through.max(seq);
+        }
+    }
+
+    /// Every pane some link watches.
+    pub fn watched(&self) -> HashSet<PaneId> {
+        self.links
+            .values()
+            .flat_map(|link| link.watched.iter().cloned())
+            .collect()
+    }
+
+    /// The area each tab is laid out in on the other side, the newest link's where two send
+    /// one for the same tab.
+    pub fn areas(&self) -> HashMap<TabId, Rect> {
+        let mut links: Vec<(&ServedId, &ServedLink)> = self.links.iter().collect();
+        links.sort_by_key(|(id, _)| **id);
+        links
+            .into_iter()
+            .flat_map(|(_, link)| link.areas.iter().map(|(tab, area)| (tab.clone(), *area)))
+            .collect()
+    }
+
+    /// The colours the newest link that sent any reported.
+    pub fn colours(&self) -> Option<TerminalColors> {
+        self.links
+            .iter()
+            .filter_map(|(id, link)| link.colours.as_ref().map(|c| (id, c)))
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, colours)| colours.clone())
+    }
+
+    /// A pane's output, to every link that watches it.
+    pub fn output(&mut self, pane: &PaneId, bytes: &[u8]) {
+        for link in self.links.values_mut() {
+            if link.watched.contains(pane) {
+                link.send_output(pane, bytes);
+            }
+        }
+    }
+
+    /// Sends the stale panes of every link a fresh screen while that link has room.
+    pub fn flush(&mut self, mut screen: impl FnMut(&PaneId) -> Vec<u8>) {
+        for link in self.links.values_mut() {
+            link.flush(&mut screen);
+        }
+    }
+
+    /// Sends each request to every link that watches its pane. A link that cannot take one is
+    /// closed.
+    pub fn focus_requests(&mut self, requests: &[(PaneId, FocusDir)]) {
+        let mut closed = Vec::new();
+        for (id, link) in self.links.iter() {
+            for (pane, dir) in requests {
+                let request = FocusRequest {
+                    pane: pane.0.clone(),
+                    dir: *dir,
+                };
+                if link.watched.contains(pane)
+                    && link.send(FromRemote::FocusRequest(request)).is_err()
+                {
+                    closed.push(*id);
+                    break;
+                }
+            }
+        }
+        for id in closed {
+            self.links.remove(&id);
+        }
+    }
+
     /// Whether any link has a slot open at `now`, which is when the tree has to be built.
     pub fn due(&self, now: Instant) -> bool {
         self.links.values().any(|link| link.due(now))
@@ -184,6 +338,17 @@ impl Served {
             self.links.remove(&id);
         }
     }
+}
+
+/// A pane's screen as Ghostty's VT formatter writes it, or nothing for a pane with no runtime.
+pub fn screen(runtime: Option<&PaneRuntime>) -> Vec<u8> {
+    let Some(runtime) = runtime else {
+        return Vec::new();
+    };
+    runtime.emulator.encode_screen().unwrap_or_else(|e| {
+        tracing::warn!(pane = %runtime.id, "the screen could not be encoded: {e}");
+        Vec::new()
+    })
 }
 
 /// This server's Navigator as the link's tree: its projects, workspaces, tabs and panes, each
@@ -510,6 +675,67 @@ mod tests {
         assert!(served.hello(id, &LinkHello::ours()));
         served.slot(&tree_with(1), Instant::now());
         assert!(served.links.is_empty());
+    }
+
+    #[test]
+    fn a_link_that_cannot_keep_up_gets_a_fresh_screen_instead_of_lost_output() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut link = ServedLink::new(tx);
+        let pane = PaneId("p_0001".into());
+        link.watched.insert(pane.clone());
+
+        assert_eq!(link.send_output(&pane, b"one"), Sent::Sent);
+        assert_eq!(link.send_output(&pane, b"two"), Sent::Stale);
+        assert!(link.stale.contains(&pane));
+        let output = |bytes: &[u8]| FromRemote::Output {
+            pane: pane.0.clone(),
+            bytes: bytes.to_vec(),
+        };
+        assert_eq!(sent(&mut rx), [output(b"one")]);
+        // There is room again, but the output of a stale pane would land on a screen that
+        // is missing what came before it, so it waits for the fresh screen.
+        assert_eq!(link.send_output(&pane, b"three"), Sent::Stale);
+        assert!(sent(&mut rx).is_empty());
+
+        link.flush(|asked| {
+            assert_eq!(asked, &pane);
+            b"screen".to_vec()
+        });
+
+        let screen = FromRemote::Screen {
+            pane: pane.0.clone(),
+            bytes: b"screen".to_vec(),
+        };
+        assert_eq!(sent(&mut rx), [screen]);
+        assert!(link.stale.is_empty());
+        assert_eq!(link.send_output(&pane, b"four"), Sent::Sent);
+        assert_eq!(sent(&mut rx), [output(b"four")]);
+    }
+
+    /// Output that cannot go is dropped before it fills the queue, so the tree and the replies
+    /// still have room and the link is not closed for it.
+    #[test]
+    fn output_leaves_room_for_the_tree() {
+        let mut served = Served::default();
+        let t0 = Instant::now();
+        let (id, mut rx) = live(&mut served, t0);
+        let pane = PaneId("p_0001".into());
+        let link = served.links.get_mut(&id).unwrap();
+        link.watched.insert(pane.clone());
+        let mut sent_outputs = 0;
+        while link.send_output(&pane, b"x") == Sent::Sent {
+            sent_outputs += 1;
+        }
+        assert!(sent_outputs > 0);
+        assert!(link.tx.capacity() > 0, "output filled the queue");
+
+        served.reply(id, reply(1));
+        served.slot(&tree_with(2), t0 + TREE_INTERVAL);
+
+        assert!(served.links.contains_key(&id), "the link was closed");
+        let msgs = sent(&mut rx);
+        assert_eq!(msgs.len(), sent_outputs + 2);
+        assert_eq!(kinds(&msgs[sent_outputs..]), ["tree", "reply"]);
     }
 
     #[test]
