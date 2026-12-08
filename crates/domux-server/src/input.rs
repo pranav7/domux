@@ -177,9 +177,7 @@ fn forward_to_pane(core: &mut Core, client: &ClientId, key: &KeyEvent) {
         if let Some(rt) = core.panes.get_mut(&pane) {
             let mut out = Vec::new();
             rt.emulator.encode_key(key, &mut out);
-            if !out.is_empty() {
-                rt.write(&out);
-            }
+            core.type_into(&pane, &out);
         }
     }
 }

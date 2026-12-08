@@ -39,7 +39,11 @@ pub enum ServerAction {
     /// Replace the running server with this binary; every pane keeps running
     Upgrade,
     /// Show version, socket, state directory, config and clients
-    Status,
+    Status {
+        /// Print the server's answer to `server.info` as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the path of the server log
     Log,
     /// Run the server in the foreground (used by start)
@@ -60,7 +64,7 @@ pub async fn run(cmd: ServerCmd) -> anyhow::Result<()> {
         ServerAction::Stop => stop().await,
         ServerAction::Restart => restart().await,
         ServerAction::Upgrade => upgrade().await,
-        ServerAction::Status => status().await,
+        ServerAction::Status { json } => status(json).await,
         ServerAction::Log => super::print_line(&paths::log_file().display().to_string()),
         ServerAction::Run(args) => run_server(args.handoff).await,
     }
@@ -282,8 +286,11 @@ async fn stop_if_running() -> anyhow::Result<bool> {
 /// The report is data, so it goes to stdout. It is read out of the typed result rather
 /// than poked at by field name, so a server whose answer this build cannot read fails
 /// rather than printing a line of question marks.
-async fn status() -> anyhow::Result<()> {
+async fn status(json: bool) -> anyhow::Result<()> {
     let info: ServerInfo = call_as("server.info", serde_json::json!({})).await?;
+    if json {
+        return print_line(&serde_json::to_string_pretty(&info)?);
+    }
     let upgraded = info
         .upgraded_at
         .as_deref()

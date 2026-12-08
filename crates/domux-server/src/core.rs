@@ -416,6 +416,8 @@ pub struct Core {
     socket_path: PathBuf,
     state_dir: PathBuf,
     started_at: String,
+    /// When input last reached a pane from a person (`type_into`), for `server.info`.
+    last_input_at: Option<String>,
     core_tx: mpsc::Sender<CoreMsg>,
     persist_tx: mpsc::Sender<StateFile>,
     pending_events: Vec<Event>,
@@ -583,6 +585,7 @@ impl Core {
             socket_path: opts.socket_path,
             state_dir: opts.state_dir,
             started_at,
+            last_input_at: None,
             core_tx,
             persist_tx,
             pending_events: Vec::new(),
@@ -956,6 +959,7 @@ impl Core {
             handoff.from_version
         );
         self.started_at = handoff.started_at;
+        self.last_input_at = handoff.last_input_at;
         self.upgraded_at = Some(self.deps.clock.now().to_rfc3339());
         self.restore_agents(handoff.agents, &handoff.agent_pids);
         let mut handed: HashMap<PaneId, HandedPane> = handoff
@@ -1273,6 +1277,7 @@ impl Core {
             format: crate::upgrade::HANDOFF_FORMAT,
             from_version: domux_core::VERSION.to_string(),
             started_at: self.started_at.clone(),
+            last_input_at: self.last_input_at.clone(),
             listener,
             panes: panes.clone(),
             agents,
@@ -1678,7 +1683,7 @@ impl Core {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         let mut out = Vec::new();
                         p.emulator.encode_paste(&text, &mut out);
-                        p.write(&out);
+                        self.type_into(&pane, &out);
                     }
                     self.seen_by_input(&pane);
                 }
@@ -1738,6 +1743,26 @@ impl Core {
             }
         }
         self.view_dirty = true;
+    }
+
+    /// The one place a key, a paste or a mouse report is written to a pane, so that the time of
+    /// the last input is recorded wherever it came from. A focus report and `pane.send_text`
+    /// write through `PaneRuntime::write` instead: neither is a person typing.
+    pub(crate) fn type_into(&mut self, pane: &PaneId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(rt) = self.panes.get_mut(pane) else {
+            return;
+        };
+        rt.write(bytes);
+        self.last_input_at = Some(
+            self.deps
+                .clock
+                .now()
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
     }
 
     /// Input reached `pane`, so the agent there has been seen (interface spec 6.5). The one
@@ -2073,6 +2098,7 @@ impl Core {
             state_dir: &self.state_dir,
             started_at: &self.started_at,
             upgraded_at: self.upgraded_at.as_deref(),
+            last_input_at: self.last_input_at.as_deref(),
             upgrading: self.upgrade.is_some(),
             upgrade: None,
             client,

@@ -697,6 +697,10 @@ pub struct ServerInfo {
     /// own: it is one more thing about the running server, and `stay-awake status` reads it
     /// without a call that changes anything.
     pub stay_awake: bool,
+    /// When a person last typed into a pane, as RFC 3339 in UTC (`2026-12-08T09:14:03Z`), and
+    /// `null` before the first input. A key, a paste or a mouse report a program asked for
+    /// counts; a focus report and `pane.send_text` do not. An upgrade keeps it.
+    pub last_input_at: Option<String>,
     pub clients: Vec<ClientInfo>,
 }
 

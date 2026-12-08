@@ -266,6 +266,27 @@ async fn server_status_reports_a_running_server_and_a_stopped_one() {
     );
 }
 
+#[tokio::test]
+async fn server_status_json_prints_the_server_info() {
+    let h = Harness::start(Config::default(), 40, 10).await;
+    let out = domux(&h)
+        .args(["server", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: domux_core::api::ServerInfo = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(info.version, domux_core::VERSION);
+    assert_eq!(info.last_input_at, None);
+    let raw: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(raw["last_input_at"].is_null());
+}
+
 /// `events` is the one subcommand that keeps its connection. The subscription has to be
 /// live before the event happens, and nothing tells the test when it is, so tabs are
 /// created until a line arrives.

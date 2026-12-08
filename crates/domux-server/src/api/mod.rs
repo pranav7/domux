@@ -57,6 +57,8 @@ pub struct Ctx<'a> {
     pub started_at: &'a str,
     /// When this server took over from an upgrade, if it did (decision 0046).
     pub upgraded_at: Option<&'a str>,
+    /// When input last reached a pane from a person, for `server.info`.
+    pub last_input_at: Option<&'a str>,
     /// Whether an upgrade is under way, which refuses a second.
     pub upgrading: bool,
     /// Set by `server.upgrade` to the binary it accepted. The core starts the upgrade, and

@@ -29,6 +29,10 @@ pub struct Handoff {
     /// When the first server of this process started. An upgrade does not restart the
     /// process, so `server status` goes on saying when it did.
     pub started_at: String,
+    /// When a person last typed into a pane, for `server.info`. A handover written before it
+    /// has none, so the format stays as it was.
+    #[serde(default)]
+    pub last_input_at: Option<String>,
     /// The listening socket.
     pub listener: RawFd,
     pub panes: Vec<HandedPane>,
@@ -166,6 +170,7 @@ mod tests {
             format: HANDOFF_FORMAT,
             from_version: "1.0.1".into(),
             started_at: "2026-09-14T11:54:57+01:00".into(),
+            last_input_at: Some("2026-09-14T11:55:03Z".into()),
             listener: 9,
             panes: vec![
                 HandedPane {
