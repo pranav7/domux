@@ -40,13 +40,32 @@ impl SshSpawner {
     /// other removes it, so a variable left in the server's environment never reaches a
     /// foreground attempt.
     pub fn command(&self, remote: &Remote, background: bool) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.program);
+        let mut command = self.ssh(background);
         command
             .args(ssh_args(&remote.host, &remote.command))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        command
+    }
+
+    /// The ssh command that runs `remote add`'s install line on `host`: `ssh -T <host>
+    /// '<line>'`. Only `remote add` runs it, after the user says yes, and always in the
+    /// foreground. Its output is the user's to read, so only stdin is set here.
+    pub fn install_command(&self, host: &str, line: &str) -> tokio::process::Command {
+        let mut command = self.ssh(false);
+        command
+            .args(["-T", host, line])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// The program, with `BACKGROUND_ENV` set for a background attempt and removed for any
+    /// other.
+    fn ssh(&self, background: bool) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.program);
         if background {
             command.env(BACKGROUND_ENV, "1");
         } else {
@@ -233,5 +252,22 @@ mod tests {
         // reach ssh.
         let foreground = ssh.command(&remote(), false);
         assert_eq!(variable(&foreground), Some(None));
+    }
+
+    #[test]
+    fn the_install_command_runs_the_line_in_the_foreground() {
+        let ssh = SshSpawner {
+            program: PathBuf::from("ssh"),
+        };
+        let line = domux_core::remote::install_line("0.1.4");
+        let install = ssh.install_command("devbox", &line);
+        let args: Vec<String> = install
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-T", "devbox", line.as_str()]);
+        assert_eq!(install.as_std().get_program(), OsStr::new("ssh"));
+        assert_eq!(variable(&install), Some(None));
     }
 }

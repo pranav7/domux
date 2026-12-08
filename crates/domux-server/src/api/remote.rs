@@ -27,7 +27,7 @@ pub fn info(model: &Model, links: &Links, host: &str) -> Option<RemoteInfo> {
 }
 
 /// Records the remote and connects to it in the foreground. The answer comes once the link is
-/// live, or with the reason it could not be reached; a remote that could not be reached stays
+/// live and the copy holds the remote's projects, or with the reason it could not be reached; a remote that could not be reached stays
 /// recorded, and the server tries it again in the background.
 pub fn add(ctx: &mut Ctx, p: RemoteAddParams) -> Result<Value, ApiError> {
     let command = p.command.unwrap_or_else(|| DEFAULT_COMMAND.to_string());
@@ -53,8 +53,8 @@ pub fn list(ctx: &mut Ctx) -> Result<Value, ApiError> {
     ok(infos)
 }
 
-/// Connects in the foreground, and answers once the link is live. A link that is already live
-/// answers at once.
+/// Connects in the foreground, and answers once the link is live and has sent its first tree. A
+/// link that is already live answers at once.
 pub fn connect(ctx: &mut Ctx, p: RemoteTargetParams) -> Result<Value, ApiError> {
     if ctx.model.remote(&p.host).is_none() {
         return Err(not_a_remote(&p.host));

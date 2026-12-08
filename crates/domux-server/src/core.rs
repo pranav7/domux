@@ -2388,10 +2388,16 @@ impl Core {
         }
         let runtime = self.links.runtime(host);
         match runtime.state {
-            LinkState::Live => {
+            // Before its first tree a live link has nothing to count yet, so the caller waits
+            // with the others for it.
+            LinkState::Live if runtime.copied => {
                 if let Some(waiter) = waiter {
                     self.answer_with_remote(waiter, host);
                 }
+                return;
+            }
+            LinkState::Live => {
+                runtime.waiters.extend(waiter);
                 return;
             }
             LinkState::Connecting if runtime.foreground || !foreground => {
@@ -2406,6 +2412,7 @@ impl Core {
         let runtime = self.links.runtime(host);
         runtime.attempt = attempt;
         runtime.state = LinkState::Connecting;
+        runtime.copied = false;
         runtime.foreground = foreground;
         runtime.next_at = None;
         runtime.waiters.extend(waiter);
@@ -2460,8 +2467,9 @@ impl Core {
         }
     }
 
-    /// The remote said a hello this build reads: the link is live, the remote is told the
-    /// colours of the terminal used last, and every caller waiting on the connect is answered.
+    /// The remote said a hello this build reads: the link is live and the remote is told the
+    /// colours of the terminal used last. The callers waiting on the connect are answered with
+    /// the first tree, which the remote sends next, so the answer counts its projects.
     fn link_opened(&mut self, host: &str, attempt: u64, hello: &LinkHello) {
         let now = self.deps.clock.now();
         let colours = self
@@ -2485,11 +2493,7 @@ impl Core {
         if let (Some(tx), Some(colours)) = (&runtime.tx, colours) {
             let _ = tx.try_send(FromLocal::Colours(colours));
         }
-        let waiters = std::mem::take(&mut runtime.waiters);
         let foreground = runtime.foreground;
-        for waiter in waiters {
-            self.answer_with_remote(waiter, host);
-        }
         self.pending_events.push(Event::RemoteState {
             remote: host.to_string(),
             state: LinkState::Live,
@@ -2513,7 +2517,10 @@ impl Core {
             return;
         }
         match msg {
-            FromRemote::Tree(tree) => self.apply_remote_tree(host, &tree),
+            FromRemote::Tree(tree) => {
+                self.apply_remote_tree(host, &tree);
+                self.answer_waiters(host, attempt);
+            }
             // A second hello says nothing new. Screens, output and focus requests answer a
             // watch, and replies answer a call, and this server sends neither yet.
             FromRemote::Hello(_)
@@ -2521,6 +2528,19 @@ impl Core {
             | FromRemote::Output { .. }
             | FromRemote::FocusRequest(_)
             | FromRemote::Reply(_) => {}
+        }
+    }
+
+    /// A tree arrived on a live link: from here the copy holds the remote's projects, and every
+    /// caller waiting on the connect is answered. A tree the model refused still answers them,
+    /// with the copy it kept, rather than leaving them waiting on a tree that may not come.
+    fn answer_waiters(&mut self, host: &str, attempt: u64) {
+        let Some(runtime) = self.links.current(host, attempt) else {
+            return;
+        };
+        runtime.copied = true;
+        for waiter in std::mem::take(&mut runtime.waiters) {
+            self.answer_with_remote(waiter, host);
         }
     }
 

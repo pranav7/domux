@@ -118,6 +118,34 @@ async fn adding_a_remote_brings_its_projects_into_the_copy() {
     assert_eq!(info.projects, 1);
 }
 
+/// `domux remote add` prints the count from this answer, so the answer waits for the first
+/// tree rather than coming at the hello, when the copy is still empty.
+#[tokio::test]
+async fn remote_add_answers_once_the_copy_holds_the_remote_s_projects() {
+    let remote = harness().await;
+    let mut local = harness().await;
+    local.links.route(HOST, remote.socket_path().to_path_buf());
+
+    let answer = local
+        .api("remote.add", json!({"host": HOST}))
+        .await
+        .unwrap();
+
+    let info: RemoteInfo = serde_json::from_value(answer).unwrap();
+    assert_eq!(info.state, LinkState::Live);
+    assert_eq!(info.projects, remote.model().projects.len());
+    assert_eq!(copy(&local.model()).len(), info.projects);
+    // A connect to the live link answers at once, with the same count.
+    let again: RemoteInfo = serde_json::from_value(
+        local
+            .api("remote.connect", json!({"host": HOST}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again.projects, info.projects);
+}
+
 #[tokio::test]
 async fn a_remote_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
     let mut local = harness().await;

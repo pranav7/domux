@@ -66,7 +66,10 @@ pub struct LinkRuntime {
     pub child_task: Option<JoinHandle<()>>,
     /// The sequence number of the last call or seen sent on this link.
     pub seq: u64,
-    /// Calls answered when the attempt is live, or with the reason it is not.
+    /// Whether the current attempt has sent its first tree since it went live.
+    pub copied: bool,
+    /// Calls answered once the attempt is live and has sent its first tree, or with the reason
+    /// it could not be reached.
     pub waiters: Vec<JobReply>,
 }
 
@@ -82,6 +85,7 @@ impl LinkRuntime {
             tx: None,
             child_task: None,
             seq: 0,
+            copied: false,
             waiters: Vec::new(),
         }
     }

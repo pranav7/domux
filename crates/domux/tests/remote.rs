@@ -1,8 +1,14 @@
-//! `domux link` end to end: the command ssh runs on a remote (decision 0069). It starts the
-//! server when none is running and then carries the link between its stdio and the socket.
+//! `domux link` and `domux remote` end to end (decision 0069). `domux link` is the command ssh
+//! runs on a remote: it starts the server when none is running and then carries the link between
+//! its stdio and the socket. `domux remote` runs on the local machine and reaches the remote
+//! through a fake ssh, a shell script that runs `domux link` against a second scratch server.
 //! Nothing here runs ssh or touches a real server's state directory.
 
+use domux_core::remote::install_line;
 use domux_core::remote::wire::{encode, Decoded, FromLocal, FromRemote, LinkDecoder, LinkHello};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde_json::Value;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -48,7 +54,14 @@ impl Scratch {
     }
 
     async fn run(&self, args: &[&str]) -> std::process::Output {
-        tokio::time::timeout(Duration::from_secs(90), self.cli().args(args).output())
+        self.run_with(args, &[]).await
+    }
+
+    /// Runs one command with `env` added to its environment.
+    async fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        let mut command = self.cli();
+        command.args(args).envs(env.iter().copied());
+        tokio::time::timeout(Duration::from_secs(90), command.output())
             .await
             .unwrap_or_else(|_| panic!("domux {args:?} did not finish"))
             .unwrap()
@@ -124,4 +137,442 @@ async fn domux_link_starts_the_server_and_answers_with_a_hello() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The host every `remote` test adds.
+const HOST: &str = "devbox";
+
+/// A local scratch server whose ssh is a fake that reaches `remote`, a second scratch server.
+struct Remotes {
+    local: Scratch,
+    remote: Scratch,
+    /// Every ssh the fake ran: its arguments, then `|` and `DOMUX_BACKGROUND_RECONNECT`.
+    log: PathBuf,
+    /// Present while the fake fails as an ssh that cannot reach the host.
+    down: PathBuf,
+    ssh: PathBuf,
+    /// The fake's settings, given to the local server and to every command.
+    env: Vec<(String, String)>,
+}
+
+/// What the fake says when it cannot reach the host.
+const SSH_REFUSED: &str = "ssh: connect to host devbox port 22: Connection refused";
+
+impl Remotes {
+    /// Writes the fake ssh. It logs its arguments, says `$FAKE_SSH_SAY` on stderr, skips the
+    /// options up to the host, and exits 127 for a command `$FAKE_SSH_MISSING` names, until an
+    /// install has run. It runs the real binary as `link` against the remote scratch, and
+    /// anything else is the install line, which it records as having run.
+    fn new(env: &[(&str, &str)]) -> Remotes {
+        let local = Scratch::new();
+        let remote = Scratch::new();
+        let log = local.root.join("ssh.log");
+        let down = local.root.join("down");
+        let installed = local.root.join("installed");
+        let ssh = local.root.join("fake-ssh");
+        let script = format!(
+            r#"#!/bin/sh
+set -f
+printf '%s | %s\n' "$*" "${{DOMUX_BACKGROUND_RECONNECT-}}" >> '{log}'
+if [ -n "${{FAKE_SSH_SAY-}}" ]; then printf '%s\n' "$FAKE_SSH_SAY" >&2; fi
+if [ -e '{down}' ]; then echo '{refused}' >&2; exit 255; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+command=$1
+shift
+missing=${{FAKE_SSH_MISSING-}}
+if [ -e '{installed}' ]; then missing=; fi
+for m in $missing; do
+  if [ "$m" = "$command" ]; then echo "sh: $command: command not found" >&2; exit 127; fi
+done
+if [ "$#" -eq 1 ] && [ "$1" = link ]; then
+  cd '{proj}' || exit 1
+  DOMUX_SOCKET='{socket}' DOMUX_STATE_DIR='{state}' DOMUX_CONFIG_FILE='{config}' exec '{bin}' link
+fi
+touch '{installed}'
+echo "domux installed"
+"#,
+            log = log.display(),
+            down = down.display(),
+            refused = SSH_REFUSED,
+            installed = installed.display(),
+            proj = remote.root.join("proj").display(),
+            socket = remote.socket.display(),
+            state = remote.state.display(),
+            config = remote.config.display(),
+            bin = env!("CARGO_BIN_EXE_domux"),
+        );
+        std::fs::write(&ssh, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut all = vec![("DOMUX_SSH".to_string(), ssh.display().to_string())];
+        all.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Remotes {
+            local,
+            remote,
+            log,
+            down,
+            ssh,
+            env: all,
+        }
+    }
+
+    /// Starts both servers. The local one reads the fake's settings now, as a real server
+    /// reads its environment once.
+    async fn start(env: &[(&str, &str)]) -> Remotes {
+        let r = Remotes::new(env);
+        let started = r.domux(&["server", "start"]).await;
+        assert!(started.status.success(), "{}", text(&started.stderr));
+        let started = r.remote.run(&["server", "start"]).await;
+        assert!(started.status.success(), "{}", text(&started.stderr));
+        r
+    }
+
+    /// Runs `domux` on the local machine with the fake's settings.
+    async fn domux(&self, args: &[&str]) -> std::process::Output {
+        let env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.local.run_with(args, &env).await
+    }
+
+    /// `remote list --json` on the local machine.
+    async fn list(&self) -> Vec<Value> {
+        let out = self.domux(&["remote", "list", "--json"]).await;
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// How many projects the remote server itself holds.
+    async fn remote_projects(&self) -> usize {
+        let out = self.remote.run(&["project", "list"]).await;
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let projects: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        projects.len()
+    }
+
+    fn ssh_log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `1 project` or `3 projects`.
+fn projects(n: usize) -> String {
+    match n {
+        1 => "1 project".to_string(),
+        n => format!("{n} projects"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_records_a_remote_and_lists_it_live() {
+    let r = Remotes::start(&[]).await;
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let n = r.remote_projects().await;
+    assert!(n > 0, "the remote server holds its own project");
+    assert!(
+        text(&added.stderr).contains(&format!("Added devbox: {}", projects(n))),
+        "{}",
+        text(&added.stderr)
+    );
+    let rows = r.domux(&["remote", "list"]).await;
+    assert_eq!(
+        text(&rows.stdout),
+        format!("devbox  live  {}\n", projects(n))
+    );
+    let listed = r.list().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["host"], HOST);
+    assert_eq!(listed[0]["command"], "domux");
+    assert_eq!(listed[0]["state"], "live");
+    assert_eq!(listed[0]["projects"], n);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_prints_what_ssh_prints() {
+    let r = Remotes::start(&[("FAKE_SSH_SAY", "Starting devbox...")]).await;
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert!(
+        text(&added.stderr).contains("Starting devbox...\n"),
+        "{}",
+        text(&added.stderr)
+    );
+}
+
+/// `remote add` is a foreground attempt, so a variable left in the shell that runs it does
+/// not reach ssh, and a ProxyCommand that honours it still wakes the machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_runs_ssh_without_the_background_variable() {
+    let r = Remotes::start(&[("DOMUX_BACKGROUND_RECONNECT", "1")]).await;
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let log = r.ssh_log();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines.len() >= 2, "the check and the server's link: {log}");
+    for line in lines {
+        assert!(
+            line.ends_with("devbox domux link | "),
+            "every ssh ran in the foreground: {log}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_falls_back_to_the_install_directory() {
+    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux")]).await;
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let listed = r.list().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["command"], "~/.local/bin/domux");
+    assert_eq!(listed[0]["state"], "live");
+    assert!(
+        r.ssh_log().contains("devbox ~/.local/bin/domux link"),
+        "{}",
+        r.ssh_log()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_against_a_machine_without_domux_prints_the_pinned_install_line() {
+    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert_eq!(added.status.code(), Some(1), "{}", text(&added.stderr));
+    let ours = domux_core::VERSION;
+    assert_eq!(
+        text(&added.stdout),
+        format!(
+            "devbox has no domux this build can link to. This installs domux {ours} there:\n{}\n",
+            install_line(ours)
+        )
+    );
+    assert!(
+        !r.ssh_log().contains("install.sh"),
+        "nothing was installed without a yes: {}",
+        r.ssh_log()
+    );
+    assert!(r.list().await.is_empty(), "nothing was recorded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_installs_on_yes_and_then_adds_the_remote() {
+    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_domux"));
+    cmd.args(["remote", "add", HOST]);
+    cmd.cwd(r.local.root.join("proj"));
+    cmd.env("DOMUX_SOCKET", &r.local.socket);
+    cmd.env("DOMUX_STATE_DIR", &r.local.state);
+    cmd.env("DOMUX_CONFIG_FILE", &r.local.config);
+    cmd.env("DOMUX_SSH", &r.ssh);
+    cmd.env("FAKE_SSH_MISSING", "domux ~/.local/bin/domux");
+    for name in [
+        "DOMUX_TAB",
+        "DOMUX_PANE",
+        "DOMUX_WORKSPACE",
+        "TMUX",
+        "DOMUX_BACKGROUND_RECONNECT",
+    ] {
+        cmd.env_remove(name);
+    }
+
+    let (output, status) = answer_in_a_pty(cmd, "Install it now? [y/N] ", b"y\r").await;
+
+    assert!(status.success(), "{output}");
+    assert!(output.contains("domux installed"), "{output}");
+    let installs: Vec<String> = r
+        .ssh_log()
+        .lines()
+        .filter(|l| l.contains("install.sh"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        installs,
+        [format!(
+            "-T devbox {} | ",
+            install_line(domux_core::VERSION)
+        )],
+        "the install ran once, in the foreground"
+    );
+    let listed = r.list().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["state"], "live");
+    assert!(output.contains("Added devbox:"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_against_an_unreachable_host_records_nothing() {
+    let r = Remotes::start(&[]).await;
+    std::fs::write(&r.down, "").unwrap();
+
+    let added = r.domux(&["remote", "add", HOST]).await;
+
+    assert_eq!(added.status.code(), Some(1));
+    assert!(
+        text(&added.stderr).contains(SSH_REFUSED),
+        "{}",
+        text(&added.stderr)
+    );
+    assert!(r.list().await.is_empty(), "nothing was recorded");
+}
+
+/// Pre-flight ruling 6: the version sentence tells the user to run `remote add` on a host
+/// already recorded, so that runs the checks again and connects rather than failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_on_a_recorded_host_connects_to_it() {
+    let r = Remotes::start(&[]).await;
+    let first = r.domux(&["remote", "add", HOST]).await;
+    assert!(first.status.success(), "{}", text(&first.stderr));
+
+    let again = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert_eq!(text(&again.stderr), "devbox is live\n");
+    assert_eq!(r.list().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_connect_says_the_remote_is_live() {
+    let r = Remotes::start(&[]).await;
+    let added = r.domux(&["remote", "add", HOST]).await;
+    assert!(added.status.success(), "{}", text(&added.stderr));
+
+    let connected = r.domux(&["remote", "connect", HOST]).await;
+
+    assert!(connected.status.success(), "{}", text(&connected.stderr));
+    assert_eq!(text(&connected.stderr), "devbox is live\n");
+    let unknown = r.domux(&["remote", "connect", "elsewhere"]).await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(
+        text(&unknown.stderr),
+        "not_found: elsewhere is not a remote; add it with domux remote add elsewhere\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_list_shows_the_last_line_under_a_down_remote() {
+    let r = Remotes::start(&[]).await;
+    let added = r.domux(&["remote", "add", HOST]).await;
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let n = r.remote_projects().await;
+
+    // The link ends with the remote server, and every attempt after it fails.
+    std::fs::write(&r.down, "").unwrap();
+    let stopped = r.remote.run(&["server", "stop"]).await;
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+
+    let want = format!("devbox  down  {}\n  {SSH_REFUSED}\n", projects(n));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = r.domux(&["remote", "list"]).await;
+        if text(&rows.stdout) == want {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote list never showed the down remote: {:?}",
+            text(&rows.stdout)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_remove_takes_the_remote_away() {
+    let r = Remotes::start(&[]).await;
+    let added = r.domux(&["remote", "add", HOST]).await;
+    assert!(added.status.success(), "{}", text(&added.stderr));
+
+    let removed = r.domux(&["remote", "remove", HOST]).await;
+
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert_eq!(text(&removed.stderr), "Removed devbox\n");
+    assert!(r.list().await.is_empty());
+    let rows = r.domux(&["remote", "list"]).await;
+    assert!(rows.stdout.is_empty(), "{}", text(&rows.stdout));
+}
+
+/// Runs `cmd` on a real pty, types `answer` once `question` shows, and waits for it to exit.
+/// Hands back everything it wrote and how it ended.
+async fn answer_in_a_pty(
+    cmd: CommandBuilder,
+    question: &str,
+    answer: &[u8],
+) -> (String, portable_pty::ExitStatus) {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    // The pty only reads on a blocking thread, so the test itself never blocks.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut output = Vec::new();
+    let mut answered = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        while let Ok(chunk) = rx.try_recv() {
+            output.extend(chunk);
+        }
+        if !answered && text(&output).contains(question) {
+            writer.write_all(answer).unwrap();
+            writer.flush().unwrap();
+            answered = true;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command did not finish:\n{}",
+            text(&output)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // What it wrote last reaches the pty after it exits.
+    let drain = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < drain {
+        while let Ok(chunk) = rx.try_recv() {
+            output.extend(chunk);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (text(&output), status)
 }

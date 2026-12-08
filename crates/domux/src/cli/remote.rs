@@ -1,0 +1,436 @@
+//! `remote ...`: the machines this domux reaches over ssh (decision 0069). `add` checks the
+//! remote from here before it records anything: it runs the link's own ssh command, so what ssh
+//! prints reaches the terminal as it happens, and reads the remote's hello. When the remote has
+//! no domux this build can link to, it prints the install line and runs it only after a yes.
+//! The rest is one `remote.*` call each.
+
+use super::server::ssh_program;
+use super::{call, call_as, print_line};
+use anyhow::Context;
+use clap::{Args, Subcommand};
+use domux_core::api::RemoteInfo;
+use domux_core::model::remote::Remote;
+use domux_core::names::{BIN_NAME, PRODUCT_NAME};
+use domux_core::remote::wire::{
+    encode, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder,
+};
+use domux_core::remote::wire::{LinkHello, LINK_VERSION};
+use domux_core::remote::{
+    install_line, validate_host, version_mismatch, LinkState, DEFAULT_COMMAND, FALLBACK_COMMAND,
+};
+use domux_server::remote::spawn::SshSpawner;
+use serde_json::json;
+use std::io::{IsTerminal, Write};
+use std::process::Stdio;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+#[derive(Args)]
+pub struct RemoteCmd {
+    #[command(subcommand)]
+    pub action: RemoteAction,
+}
+
+#[derive(Subcommand)]
+pub enum RemoteAction {
+    /// Check a machine over ssh, offer to install domux there when it has none this build can
+    /// link to, and record it
+    Add {
+        /// The ssh host, as you give it to ssh
+        host: String,
+    },
+    /// List the remotes: host, state, projects
+    List {
+        /// Print the API result rather than the rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect to a remote now rather than at the next retry
+    Connect {
+        /// The ssh host the remote was added with
+        host: String,
+    },
+    /// Forget a remote and its projects. Nothing on the remote changes
+    Remove {
+        /// The ssh host the remote was added with
+        host: String,
+    },
+}
+
+pub async fn run(cmd: RemoteCmd) -> anyhow::Result<()> {
+    match cmd.action {
+        RemoteAction::Add { host } => add(&host).await,
+        RemoteAction::List { json } => list(json).await,
+        RemoteAction::Connect { host } => {
+            call("remote.connect", json!({ "host": host })).await?;
+            eprintln!("{host} is live");
+            Ok(())
+        }
+        RemoteAction::Remove { host } => {
+            call("remote.remove", json!({ "host": host })).await?;
+            eprintln!("Removed {host}");
+            Ok(())
+        }
+    }
+}
+
+/// What one check found on the remote.
+#[derive(Debug, PartialEq)]
+pub enum Diagnosis {
+    /// A domux that speaks this build's link version.
+    Linked(LinkHello),
+    /// ssh itself failed, and has said why on stderr.
+    SshFailed,
+    /// The command ran nothing that answers a link: no domux, or one from before the link.
+    NoDomux,
+    /// A domux with a lower link version, which an install of this build replaces.
+    TooOld(LinkHello),
+    /// A domux with a higher link version, which this machine has to catch up with.
+    TooNew(LinkHello),
+}
+
+/// What a check's ssh ended with. A hello decides by its link version. With no hello, 255 is
+/// ssh's own failure, and any other exit is no domux this build can link to: a shell that did
+/// not find the command exits 127, and a domux from before the link exits 2 on `link`.
+pub fn diagnose(exit: Option<i32>, hello: Option<LinkHello>) -> Diagnosis {
+    match hello {
+        Some(h) if h.link == LINK_VERSION => Diagnosis::Linked(h),
+        Some(h) if h.link < LINK_VERSION => Diagnosis::TooOld(h),
+        Some(h) => Diagnosis::TooNew(h),
+        None if exit == Some(255) => Diagnosis::SshFailed,
+        None => Diagnosis::NoDomux,
+    }
+}
+
+/// Runs the link's ssh command once in the foreground, with `command` as the remote's
+/// command, writes this build's hello, reads the remote's, and ends ssh. ssh's stderr is the
+/// terminal's, so its lines and any prompt reach the user as they happen.
+pub async fn check(host: &str, command: &str) -> anyhow::Result<Diagnosis> {
+    let remote = Remote {
+        host: host.to_string(),
+        command: command.to_string(),
+        ids: Default::default(),
+    };
+    let ssh = SshSpawner {
+        program: ssh_program(),
+    };
+    let mut child = ssh
+        .command(&remote, false)
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("{} could not be run", ssh.program.display()))?;
+    let missing = || anyhow::anyhow!("ssh was started without its pipes");
+    let mut stdin = child.stdin.take().ok_or_else(missing)?;
+    let mut stdout = child.stdout.take().ok_or_else(missing)?;
+    // A remote with no domux can end before it reads anything, so a hello it never read is
+    // not a failure here: the exit says what happened.
+    let hello = encode(&FromLocal::Hello(LinkHello::ours()))?;
+    let _ = stdin.write_all(&hello).await;
+    let _ = stdin.flush().await;
+    let read = read_hello(host, &mut stdout).await;
+    // A hello, or something that is no link, ends ssh here. With neither, ssh is ending on its
+    // own, and its exit is the answer, so it is not killed.
+    if !matches!(read, Ok(None)) {
+        let _ = child.start_kill();
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("wait for {}", ssh.program.display()))?;
+    let hello = read?;
+    Ok(diagnose(status.code(), hello))
+}
+
+/// The first frame from the remote, which has to be its hello, or `None` when ssh's stdout
+/// ended before a whole frame came.
+async fn read_hello(
+    host: &str,
+    stdout: &mut (impl AsyncRead + Unpin),
+) -> anyhow::Result<Option<LinkHello>> {
+    let mut decoder = LinkDecoder::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut first = true;
+    loop {
+        let not_a_link = |e: &dyn std::fmt::Display| {
+            anyhow::anyhow!("{host} answered with something that is not a link: {e}")
+        };
+        match decoder.next_frame() {
+            Ok(Some((kind, body))) => {
+                return match FromRemote::from_frame(kind, &body) {
+                    Ok(Some(FromRemote::Hello(hello))) => Ok(Some(hello)),
+                    Ok(_) => Err(not_a_link(&"it did not start with a hello")),
+                    Err(e) => Err(not_a_link(&e)),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => return Err(not_a_link(&e)),
+        }
+        let n = stdout
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("read the link from {host}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        // `domux link` from a build that knows the link, against a server there from before it.
+        if first && json_error_head(buf[0]) {
+            anyhow::bail!(
+                "{host} runs a {PRODUCT_NAME} server from before the link; run {BIN_NAME} server upgrade on {host}"
+            );
+        }
+        first = false;
+        decoder.push(&buf[..n]);
+    }
+}
+
+/// Checks the remote with `domux`, and with the install directory's binary when that finds
+/// none this build can link to, which is what a non-interactive ssh shell without it on its
+/// `PATH` looks like. Answers the command that was checked last and what it found.
+async fn check_both(host: &str) -> anyhow::Result<(&'static str, Diagnosis)> {
+    let first = check(host, DEFAULT_COMMAND).await?;
+    if !matches!(first, Diagnosis::NoDomux | Diagnosis::TooOld(_)) {
+        return Ok((DEFAULT_COMMAND, first));
+    }
+    let fallback = check(host, FALLBACK_COMMAND).await?;
+    Ok(match fallback {
+        // Nothing better there either, so the answer is the one `domux` gave.
+        Diagnosis::NoDomux | Diagnosis::TooOld(_) => (DEFAULT_COMMAND, first),
+        found => (FALLBACK_COMMAND, found),
+    })
+}
+
+/// `remote add <host>`: checks the remote, offers the install when it needs one, and records
+/// it. A host already recorded is connected instead, so the version sentence's advice to run
+/// `remote add` works for a remote that is too old.
+async fn add(host: &str) -> anyhow::Result<()> {
+    validate_host(host).map_err(|e| anyhow::anyhow!(e))?;
+    // Asked first, so a server that is not running is said before ssh runs.
+    let remotes: Vec<RemoteInfo> = call_as("remote.list", json!({})).await?;
+    let recorded = remotes.iter().any(|r| r.host == host);
+
+    let (command, found) = match check_both(host).await? {
+        (_, Diagnosis::NoDomux | Diagnosis::TooOld(_)) => {
+            offer_install(host).await?;
+            check_both(host).await?
+        }
+        checked => checked,
+    };
+    match found {
+        Diagnosis::Linked(_) => {}
+        Diagnosis::SshFailed => {
+            anyhow::bail!("ssh could not reach {host}; its own lines above say why")
+        }
+        Diagnosis::TooNew(theirs) => {
+            anyhow::bail!(version_mismatch(host, &theirs).unwrap_or_default())
+        }
+        Diagnosis::NoDomux | Diagnosis::TooOld(_) => anyhow::bail!(
+            "{host} still has no {PRODUCT_NAME} this build can link to after the install"
+        ),
+    }
+
+    if recorded {
+        call("remote.connect", json!({ "host": host })).await?;
+        eprintln!("{host} is live");
+        return Ok(());
+    }
+    let params = if command == DEFAULT_COMMAND {
+        json!({ "host": host })
+    } else {
+        json!({ "host": host, "command": command })
+    };
+    let added: RemoteInfo = call_as("remote.add", params).await?;
+    eprintln!("Added {host}: {}", projects_phrase(added.projects));
+    Ok(())
+}
+
+/// Prints the install line and, when a person can answer, asks before it runs the line over
+/// ssh. It returns only after an install that ended well.
+async fn offer_install(host: &str) -> anyhow::Result<()> {
+    let ours = domux_core::VERSION;
+    let line = install_line(ours);
+    print_line(&format!(
+        "{host} has no {PRODUCT_NAME} this build can link to. This installs {PRODUCT_NAME} {ours} there:"
+    ))?;
+    print_line(&line)?;
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("Run it on {host}, then run {BIN_NAME} remote add {host} again.");
+    }
+    eprint!("Install it now? [y/N] ");
+    std::io::stderr().flush().context("write to stderr")?;
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).map(|_| answer)
+    })
+    .await?
+    .context("read the answer")?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        anyhow::bail!("Nothing was installed on {host}.");
+    }
+    let ssh = SshSpawner {
+        program: ssh_program(),
+    };
+    let status = ssh
+        .install_command(host, &line)
+        .status()
+        .await
+        .with_context(|| format!("{} could not be run", ssh.program.display()))?;
+    if !status.success() {
+        anyhow::bail!("The install on {host} failed ({status}); its output above says why.");
+    }
+    Ok(())
+}
+
+/// `remote list`: one row per remote, and under a remote that is down the last line ssh
+/// printed, or the reason the link ended.
+async fn list(as_json: bool) -> anyhow::Result<()> {
+    if as_json {
+        let remotes = call("remote.list", json!({})).await?;
+        return print_line(&serde_json::to_string_pretty(&remotes)?);
+    }
+    let remotes: Vec<RemoteInfo> = call_as("remote.list", json!({})).await?;
+    for line in rows(&remotes) {
+        print_line(&line)?;
+    }
+    Ok(())
+}
+
+/// The rows of `remote list`, with the host and state columns as wide as their widest entry.
+fn rows(remotes: &[RemoteInfo]) -> Vec<String> {
+    let host_width = remotes.iter().map(|r| r.host.len()).max().unwrap_or(0);
+    let state_width = remotes
+        .iter()
+        .map(|r| state_word(r.state).len())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for r in remotes {
+        let row = format!(
+            "{:<host_width$}  {:<state_width$}  {}",
+            r.host,
+            state_word(r.state),
+            projects_phrase(r.projects)
+        );
+        lines.push(row);
+        if let (LinkState::Down, Some(last)) = (r.state, &r.last_line) {
+            lines.push(format!("  {last}"));
+        }
+    }
+    lines
+}
+
+fn state_word(state: LinkState) -> &'static str {
+    match state {
+        LinkState::Connecting => "connecting",
+        LinkState::Live => "live",
+        LinkState::Down => "down",
+    }
+}
+
+/// `1 project` or `3 projects`.
+fn projects_phrase(n: usize) -> String {
+    match n {
+        1 => "1 project".to_string(),
+        n => format!("{n} projects"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(link: u32) -> LinkHello {
+        LinkHello {
+            version: "0.1.9".to_string(),
+            link,
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn exit_255_with_no_hello_is_ssh_failing() {
+        assert_eq!(diagnose(Some(255), None), Diagnosis::SshFailed);
+    }
+
+    #[test]
+    fn another_exit_with_no_hello_is_no_domux() {
+        for exit in [Some(127), Some(2), Some(0), Some(1), None] {
+            assert_eq!(diagnose(exit, None), Diagnosis::NoDomux, "{exit:?}");
+        }
+    }
+
+    #[test]
+    fn a_hello_with_a_lower_link_version_is_too_old() {
+        let older = hello(LINK_VERSION - 1);
+        assert_eq!(
+            diagnose(Some(0), Some(older.clone())),
+            Diagnosis::TooOld(older)
+        );
+    }
+
+    #[test]
+    fn a_hello_with_a_higher_link_version_is_too_new() {
+        let newer = hello(LINK_VERSION + 1);
+        assert_eq!(
+            diagnose(None, Some(newer.clone())),
+            Diagnosis::TooNew(newer)
+        );
+    }
+
+    /// A hello decides whatever ssh ended with, because the check ends ssh itself once the
+    /// hello is read.
+    #[test]
+    fn a_hello_with_this_link_version_is_linked_whatever_the_exit() {
+        for exit in [None, Some(255), Some(0)] {
+            assert_eq!(
+                diagnose(exit, Some(hello(LINK_VERSION))),
+                Diagnosis::Linked(hello(LINK_VERSION))
+            );
+        }
+    }
+
+    fn info(host: &str, state: LinkState, last_line: Option<&str>, projects: usize) -> RemoteInfo {
+        RemoteInfo {
+            host: host.to_string(),
+            command: DEFAULT_COMMAND.to_string(),
+            state,
+            last_line: last_line.map(str::to_string),
+            projects,
+        }
+    }
+
+    #[test]
+    fn rows_line_up_and_a_down_remote_says_why_under_its_row() {
+        let remotes = [
+            info("devbox", LinkState::Live, None, 3),
+            info(
+                "gpu",
+                LinkState::Down,
+                Some("ssh: connect to host gpu port 22: timed out"),
+                1,
+            ),
+            info(
+                "build-01",
+                LinkState::Connecting,
+                Some("Starting build-01..."),
+                0,
+            ),
+        ];
+        assert_eq!(
+            rows(&remotes),
+            [
+                "devbox    live        3 projects",
+                "gpu       down        1 project",
+                "  ssh: connect to host gpu port 22: timed out",
+                "build-01  connecting  0 projects",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_down_remote_with_no_line_has_no_line_under_it() {
+        assert_eq!(
+            rows(&[info("devbox", LinkState::Down, None, 2)]),
+            ["devbox  down  2 projects"]
+        );
+    }
+}
