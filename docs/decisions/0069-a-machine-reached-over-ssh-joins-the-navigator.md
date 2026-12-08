@@ -147,17 +147,25 @@ the API on the laptop take the local ids. The copy is written to `state.json`, s
 projects are on screen, dimmed, from the moment the server starts.
 
 A remote project draws as a project, alphabetical among the others, with the mark after its
-name: the globe 🌐 (U+1F310, two cells wide), then the host as a pill, `AUDREY 🌐  devbox  ───`.
-The pill is the host in the `text` role on the `fill` role, not bold, with one blank on each
-side, written as given because an ssh name is case sensitive. The mark is the only difference,
-and it is drawn with existing roles, so it adds none. A header never takes the fill band, so the
-pill is not read as a selected row. The top bar names a remote place the same way, and `peek`
-and `agent list` write it as plain text, `🌐 devbox`.
+name: the Nerd Font globe U+F0AC (`nf-fa-globe`, one cell wide), then the host, `AUDREY <globe>
+devbox ───`. The globe is in the header's `dim_text` and the host in `soft_text`, one step
+brighter, not bold, as plain text with one blank before it and no ground of its own: a pill's
+fill merged with the fill band of a selected row directly under the header. The host is written
+as given because an ssh name is case sensitive. The mark is the only difference, and it is drawn
+with existing roles, so it adds none. The top bar and the tab row on the panes name a remote
+place the same way, and `peek` and `agent list` write it as plain text, `<globe> devbox`.
 
-The terminal draws the globe in its own colours, so it does not dim: `render::dim` mixes each
-cell's colours toward the terminal's ground, and the globe stays at full strength while an
-unfocused or down remote's row greys around it, pill included. Where the terminal's answers did
-not arrive, domux draws faint instead, and whether a terminal fades an emoji under faint varies.
+A header too narrow for all of it drops the host first, because the globe already says the
+project is a remote's. Then the name is shortened as any header's is, down to one grapheme and
+`…`, and the globe is the last thing to go, because it is what tells a remote project from a
+local one of the same name. The top bar's label gives way in the same order, with the workspace
+cut before the name.
+
+The globe is text in a role, so it dims with its row: an unfocused or down remote's header greys
+as a whole, globe included. An emoji globe, U+1F310, was tried first and dropped: the terminal
+draws it in its own colours, too loud beside the dim header and unable to dim with it. Ghostty
+bundles the Nerd Font symbols, so U+F0AC draws without a patched font; a terminal without them
+draws its missing-glyph box in that cell.
 
 ### Remote panes
 

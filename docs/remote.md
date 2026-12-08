@@ -12,16 +12,19 @@ its name:
 ```
 AUDREY ─────────────────────
   main
-AUDREY 🌐  devbox  ─────────
+AUDREY  devbox ────────────
   main
   └ claude ◉
 ```
 
-The host is a pill: its name in the text colour on the fill colour, with a blank on each side.
-It is written as you gave it to `ssh`. The globe is an emoji, so your terminal draws it in its
-own colours. The top bar names a remote place the same way. `domux agent list` and `domux peek`
-name the remote too: a remote's agent ends its second line with `🌐 devbox`, and `--json` gives
-it a `remote` field. The remote's own `domux agent list` does not change.
+The globe is the Nerd Font glyph U+F0AC, drawn in the header's colour, so it dims with the row.
+Ghostty bundles the Nerd Font symbols; another terminal needs a font that has them, or it draws
+a box in that cell. The host follows in plain text, one step brighter than the header, written
+as you gave it to `ssh`. When the Navigator is too narrow for all of it, the host goes first,
+then the name is shortened, and the globe goes last. The top bar names a remote place the same
+way. `domux agent list` and `domux peek` name the remote too: a remote's agent ends its second
+line with ` devbox`, and `--json` gives it a `remote` field. The remote's own
+`domux agent list` does not change.
 
 ## Add a remote
 
@@ -95,21 +98,22 @@ toast, because the screen it aimed at has moved.
 
 A link is `connecting`, `live` or `down`. When it is down, the remote's rows stay where they
 were, with the states they had last, and are drawn dimmed one step more than the rest of the
-Navigator, except the globe, which keeps its own colours. A remote pane on screen keeps the last
-screen it was sent, dimmed the same step. A key you type in it is refused with a toast that says
-the remote is not connected, with the last line `ssh` printed under it. When the link is live again, the remote's rows and panes are drawn
-at full strength, and each pane on screen starts again from a fresh copy of the remote's screen.
+Navigator, globe included. A remote pane on screen keeps the last screen it was sent, dimmed the
+same step. A key you type in it is refused with a toast that says the remote is not connected,
+with the last line `ssh` printed under it. When the link is live again, the remote's rows and
+panes are drawn at full strength, and each pane on screen starts again from a fresh copy of the
+remote's screen.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
 minutes. A link that ends after it has been live for 30 seconds is tried again at once; one that
-ends sooner counts as a failed try.
+ends sooner counts as a failed try. Select a row of a remote that is down, in the Navigator, the
+switcher or the agents overlay, and domux connects to it now, while you watch: what `ssh` prints
+shows in a toast.
 
 When the remote sends its projects in a form this build cannot read, the link stays up and the
 remote's rows stay as they were last. A toast says so, and `domux remote list` says it under
 the remote until the remote sends something this build can read. Run the same domux version on
-both machines. Select a row of a remote that is down,
-in the Navigator, the switcher or the agents overlay, and domux connects to it now, while you
-watch: what `ssh` prints shows in a toast.
+both machines.
 
 ### Do not wake a stopped machine
 

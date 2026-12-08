@@ -758,7 +758,7 @@ async fn the_agents_overlay_heads_a_remote_project_with_its_mark() {
 
     let f = open_overlay(&mut h).await;
 
-    let remote_header = row_holding(&f, "AUDREY-APP \u{1f310}  devbox  ─");
+    let remote_header = row_holding(&f, "AUDREY-APP \u{f0ac} devbox ─");
     assert_eq!(
         row_holding(&f, "claude"),
         remote_header + 1,
@@ -766,7 +766,7 @@ async fn the_agents_overlay_heads_a_remote_project_with_its_mark() {
     );
     let local_header = row_holding(&f, "PROJ ─");
     assert!(
-        !row(&f, local_header).contains('\u{1f310}'),
+        !row(&f, local_header).contains('\u{f0ac}'),
         "a project of this machine takes no mark:\n{f}"
     );
     assert_eq!(

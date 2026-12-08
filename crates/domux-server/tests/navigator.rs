@@ -467,7 +467,7 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
 const DEVBOX: &str = "devbox";
 
 /// The header of the remote project, as the Navigator draws it.
-const REMOTE_HEADER: &str = "AUDREY-APP \u{1f310}  devbox  ─";
+const REMOTE_HEADER: &str = "AUDREY-APP \u{f0ac} devbox ─";
 
 const REMOTE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
 
@@ -541,8 +541,8 @@ async fn wait_for_link(h: &mut Harness, state: &str) {
 }
 
 /// A remote project is drawn as a project: among the others by name, its upper case name in the
-/// header's bold `dim_text`, then the globe and the host as written, as a pill in `text` on
-/// `fill` and not bold.
+/// header's bold `dim_text`, then the globe in `dim_text` and the host as written in
+/// `soft_text`, plain text with no ground of its own and not bold.
 #[tokio::test]
 async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
     let (mut local, _remote, _dir) = linked_to_devbox().await;
@@ -555,7 +555,7 @@ async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
     let here = row_with(&f, "PROJ ─");
     assert!(remote < here, "audrey-app sorts before proj:\n{f}");
     assert!(
-        !row(&f, here).contains('\u{1f310}'),
+        !row(&f, here).contains('\u{f0ac}'),
         "a project of this machine takes no mark:\n{f}"
     );
     let main = row_with(&f, "  main");
@@ -571,29 +571,38 @@ async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
 
     let buf = local.buffer(&local.client);
     let name = col_in(&buf, remote, "AUDREY-APP");
-    let globe = col_in(&buf, remote, "\u{1f310}");
+    let globe = col_in(&buf, remote, "\u{f0ac}");
     let y = remote as u16;
     let theme = Theme::domux();
     let dim_text = color(theme, Role::DimText);
     assert_eq!(buf[(name, y)].fg, dim_text, "{f}");
     assert!(buf[(name, y)].modifier.contains(Modifier::BOLD), "{f}");
     assert_eq!(globe, name + 11, "one blank after the name:\n{f}");
-    // The globe takes two cells and one blank follows it, so the pill starts three cells on.
-    let pill = globe + 3;
-    assert_eq!(col_in(&buf, remote, "devbox"), pill + 1, "{f}");
-    for x in pill..pill + " devbox ".len() as u16 {
-        assert_eq!(buf[(x, y)].fg, color(theme, Role::Text), "column {x}:\n{f}");
-        assert_eq!(buf[(x, y)].bg, color(theme, Role::Fill), "column {x}:\n{f}");
+    assert_eq!(
+        buf[(globe, y)].fg,
+        dim_text,
+        "the globe dims with the row:\n{f}"
+    );
+    // The globe takes one cell and one blank follows it.
+    let host = col_in(&buf, remote, "devbox");
+    assert_eq!(host, globe + 2, "{f}");
+    let ground = buf[(name, y)].bg;
+    for x in host..host + "devbox".len() as u16 {
+        assert_eq!(
+            buf[(x, y)].fg,
+            color(theme, Role::SoftText),
+            "column {x}:\n{f}"
+        );
+        assert_eq!(
+            buf[(x, y)].bg,
+            ground,
+            "column {x} has a ground of its own:\n{f}"
+        );
         assert!(
             !buf[(x, y)].modifier.contains(Modifier::BOLD),
-            "column {x} of the pill is bold:\n{f}"
+            "column {x} of the host is bold:\n{f}"
         );
     }
-    assert_ne!(
-        buf[(pill + 8, y)].bg,
-        color(theme, Role::Fill),
-        "the pill ends one blank after the host:\n{f}"
-    );
 }
 
 /// A remote whose link is down keeps its rows where they were, and draws its header, its
@@ -676,8 +685,8 @@ async fn a_remote_agent_draws_under_its_workspace_in_the_navigator() {
     assert_eq!(model.agents[0].remote.as_deref(), Some(DEVBOX));
 }
 
-/// The bar names a remote's place with the mark its header carries: the globe, and the host as a
-/// pill in `text` on `fill`, not bold.
+/// The bar names a remote's place with the mark its header carries: the globe in `dim_text`, and
+/// the host in `soft_text` on the bar's own ground, not bold.
 #[tokio::test]
 async fn the_bar_names_a_remote_place_with_its_mark() {
     let (mut local, _remote, _dir) = linked_to_devbox().await;
@@ -699,20 +708,27 @@ async fn the_bar_names_a_remote_place_with_its_mark() {
     let f = local
         .wait_for(
             local.client.clone(),
-            |f| row(f, 0).contains("audrey-app \u{1f310}  devbox  › main"),
+            |f| row(f, 0).contains("audrey-app \u{f0ac} devbox › main"),
             WAIT,
         )
         .await;
     assert!(!row(&f, 0).contains("proj ›"), "{f}");
     let buf = local.buffer(&local.client);
     let theme = Theme::domux();
-    let pill = col_in(&buf, 0, "devbox") - 1;
-    for x in pill..pill + " devbox ".len() as u16 {
-        assert_eq!(buf[(x, 0)].fg, color(theme, Role::Text), "column {x}:\n{f}");
-        assert_eq!(buf[(x, 0)].bg, color(theme, Role::Fill), "column {x}:\n{f}");
+    let globe = col_in(&buf, 0, "\u{f0ac}");
+    assert_eq!(buf[(globe, 0)].fg, color(theme, Role::DimText), "{f}");
+    let host = col_in(&buf, 0, "devbox");
+    let ground = buf[(0, 0)].bg;
+    for x in host..host + "devbox".len() as u16 {
+        assert_eq!(
+            buf[(x, 0)].fg,
+            color(theme, Role::SoftText),
+            "column {x}:\n{f}"
+        );
+        assert_eq!(buf[(x, 0)].bg, ground, "column {x}:\n{f}");
         assert!(
             !buf[(x, 0)].modifier.contains(Modifier::BOLD),
-            "column {x} of the pill is bold:\n{f}"
+            "column {x} of the host is bold:\n{f}"
         );
     }
     let name = col_in(&buf, 0, "audrey-app");

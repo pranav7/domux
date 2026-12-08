@@ -139,9 +139,9 @@ explain on its own. `docs/nvim.md` is what a user reads. Read both before changi
 
 ## Remotes
 
-A local server joins another machine's domux server over ssh into its own Navigator.
-`docs/decisions/0069` records the design and `docs/remote.md` is what a user reads. Read both
-before changing any of it.
+A local server reaches another machine's domux server over ssh and shows its projects in its own
+Navigator. `docs/decisions/0069` records the design and `docs/remote.md` is what a user reads.
+Read both before changing any of it.
 
 - The link is one command: `ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o
   ServerAliveCountMax=3 -- <host> domux link`, where `domux` is the remote's recorded command
@@ -160,8 +160,11 @@ before changing any of it.
   never a local copy of it.
 - The remote's emulator answers the program; the local emulator only draws, and its answers are
   dropped.
-- A remote project's mark is the globe 🌐, two cells wide, then the host as a pill in `text` on
-  `fill`, not bold, one blank on each side. `peek` writes `🌐 devbox`. No role was added for it.
+- A remote project's mark is the Nerd Font globe U+F0AC (`domux_core::remote::REMOTE_MARK`),
+  one cell wide, in `dim_text`, then the host as plain text in `soft_text`, not bold, after one
+  blank and on no ground of its own. `peek` writes `<globe> devbox`. No role was added for it.
+  A header too narrow for it drops the host first, then shortens the name, and drops the globe
+  last (`render::projects_box::remote_label`, which the top bar uses too).
 - `remote add` is the only thing that installs on a remote, and only after a yes. Never run it
   against the author's machines without the author saying so, and never run
   `scripts/dev/remote-check.sh` with a host other than `localhost` without the same.

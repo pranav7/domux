@@ -757,10 +757,10 @@ async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
     let lines: Vec<&str> = printed.lines().collect();
     assert!(lines[0].starts_with("• claude  "), "{printed}");
     assert!(lines[1].starts_with("  claude · "), "{printed}");
-    assert!(lines[1].ends_with(")  \u{1f310} devbox"), "{printed}");
+    assert!(lines[1].ends_with(")  \u{f0ac} devbox"), "{printed}");
     let there = r.remote.run(&["peek"]).await;
     assert!(
-        !text(&there.stdout).contains('\u{1f310}'),
+        !text(&there.stdout).contains('\u{f0ac}'),
         "the remote's own record takes no mark: {}",
         text(&there.stdout)
     );

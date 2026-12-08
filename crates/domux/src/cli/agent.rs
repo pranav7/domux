@@ -268,7 +268,7 @@ mod tests {
         a.remote = Some("devbox".into());
         assert_eq!(
             lines_for(&a),
-            "• claude  waiting\n  claude · audrey-app › main › 1  (a_5e21)  \u{1f310} devbox"
+            "• claude  waiting\n  claude · audrey-app › main › 1  (a_5e21)  \u{f0ac} devbox"
         );
     }
 
