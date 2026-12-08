@@ -45,6 +45,12 @@ pub struct EmulatorConfig {
     pub default_bg: Rgb,
 }
 
+/// The longest clipboard write a program can make, in bytes of decoded text. It is libghostty's
+/// cap on one OSC sequence it captures, so an OSC 52 write can never reach it, and it holds a
+/// Kitty clipboard write, which could otherwise grow to 64 MiB, well inside the frame a client
+/// reads (`proto::MAX_FRAME`). A longer write is dropped.
+pub const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// One pane's terminal state. The implementation is owned by the core task and is `Send` so
 /// the task can move between runtime threads; it is not `Sync` and needs no locking.
 ///

@@ -1,4 +1,5 @@
-//! The clipboard: OSC 52 when the outer terminal accepts it, else pbcopy, wl-copy, xclip.
+//! The clipboard: OSC 52 when the outer terminal accepts it, else pbcopy, wl-copy, xclip. A
+//! write from a program in a pane takes the OSC 52 route only (decision 0070).
 
 use base64::Engine;
 use domux_core::proto::Capabilities;
@@ -32,6 +33,24 @@ fn on_path(cmd: &str) -> bool {
 /// it names the state, the object and the next action (principle 9).
 pub fn copy(text: &str, caps: &Capabilities) -> Result<(), String> {
     copy_into(text, caps, &mut std::io::stdout(), command_for(on_path))
+}
+
+/// Puts text a program in a pane wrote on the outer terminal's clipboard, with OSC 52 only.
+/// A terminal that does not take OSC 52 gets nothing, and nothing is said: the terminal decides
+/// whether programs may write its clipboard, and a program that writes in a loop starts no
+/// process per write (decision 0070).
+pub fn copy_from_pane(text: &str, caps: &Capabilities) {
+    copy_from_pane_into(text, caps, &mut std::io::stdout());
+}
+
+/// What `copy_from_pane` does, with the terminal as a parameter. A write that fails is dropped
+/// the same way: the program that wrote is not domux's to report on.
+pub fn copy_from_pane_into(text: &str, caps: &Capabilities, out: &mut impl Write) {
+    if caps.osc52 {
+        let _ = out
+            .write_all(osc52(text).as_bytes())
+            .and_then(|_| out.flush());
+    }
 }
 
 /// The routing `copy` does, with the terminal and the search of `PATH` as parameters - the
@@ -98,6 +117,20 @@ mod tests {
         // The command is present and must still not be used: the capability decides.
         copy_into("hi", &caps(true), &mut out, Some(&["false"])).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "\x1b]52;c;aGk=\x07");
+    }
+
+    #[test]
+    fn copy_from_pane_writes_osc52_when_the_terminal_takes_it() {
+        let mut out: Vec<u8> = Vec::new();
+        copy_from_pane_into("hi", &caps(true), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "\x1b]52;c;aGk=\x07");
+    }
+
+    #[test]
+    fn copy_from_pane_writes_nothing_when_the_terminal_does_not_take_osc52() {
+        let mut out: Vec<u8> = Vec::new();
+        copy_from_pane_into("hi", &caps(false), &mut out);
+        assert!(out.is_empty());
     }
 
     /// No route at all. The sentence names the state, the object and the next action, and it

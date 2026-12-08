@@ -3,6 +3,7 @@
 **Date:** 2026-09-14
 **Status:** Accepted. Replaces the rule about buttons in decision record 0014, and narrows
 decision record 0024 to panes whose program did not ask for the mouse. The rest of both stands.
+**Amended by decision record 0070**, which passes a pane's OSC 52 writes on to the client.
 **Decision:** The buttons go where the wheel goes. A press over a pane whose program asked for
 mouse events is reported to that program, whichever button it is, and so are the drag and the
 release that follow it, wherever the pointer is by then. The press still focuses the pane.
@@ -90,7 +91,8 @@ The wheel is unchanged, in copy mode as everywhere else.
 ## Still open
 
 - domux reads no OSC 52 from a pane. A program that copies only that way, such as Claude Code
-  over SSH, copies nothing through domux.
+  over SSH, copies nothing through domux. Closed by decision record 0070: such a write now
+  reaches a client whose terminal takes OSC 52.
 - Bare motion is still not reported, so a program's hover effects do not show.
 - No modifier takes the buttons back for domux over a program that asked for the mouse. Shift
   is Ghostty's, and no report has asked for another.

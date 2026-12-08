@@ -3035,7 +3035,7 @@ impl Core {
         }
         for id in targets {
             if let Some(conn) = self.clients.get(&id) {
-                let _ = conn.tx.try_send(ServerMsg::Clipboard(text.clone()));
+                let _ = conn.tx.try_send(ServerMsg::ClipboardFromPane(text.clone()));
             }
         }
     }

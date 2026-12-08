@@ -281,6 +281,7 @@ where
                     }
                 }
             }
+            ServerMsg::ClipboardFromPane(text) => clipboard::copy_from_pane(&text, &self.caps),
             ServerMsg::Bell => {
                 let _ = write_bell(&mut std::io::stdout());
             }
@@ -1002,6 +1003,25 @@ mod tests {
             outcome.unwrap(),
             AttachOutcome::Detached("the terminal ended".into())
         );
+    }
+
+    /// A copy that fails with the text it was given, so the failure says which copy it was.
+    fn clipboard_fails_naming_the_text(text: &str, _: &Capabilities) -> Result<(), String> {
+        Err(text.to_string())
+    }
+
+    /// A pane's clipboard write never takes the copy route and never says it failed: the
+    /// session's terminal takes no OSC 52, and the first failure the server hears is the copy
+    /// mode message sent after it.
+    #[tokio::test]
+    async fn a_clipboard_write_from_a_pane_without_osc52_is_dropped_without_a_word() {
+        let (_events, mut server, task) = running(4, 2, clipboard_fails_naming_the_text);
+        let mut bytes = encode(&ServerMsg::ClipboardFromPane("from the pane".into())).unwrap();
+        bytes.extend(encode(&ServerMsg::Clipboard("copy mode".into())).unwrap());
+        server.write_all(&bytes).await.unwrap();
+        expect_frame(&mut server, &ClientMsg::ClipboardFailed("copy mode".into())).await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
     }
 
     #[tokio::test]
