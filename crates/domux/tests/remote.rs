@@ -499,7 +499,7 @@ async fn remote_add_installs_on_yes_and_then_adds_the_remote() {
     assert_eq!(
         installs,
         [format!(
-            "-T devbox {} | ",
+            "-T -- devbox {} | ",
             install_line(domux_core::VERSION)
         )],
         "the install ran once, in the foreground"
@@ -562,6 +562,25 @@ async fn remote_add_on_a_recorded_host_that_answers_to_another_command_says_to_a
     );
     let listed = r.list().await;
     assert_eq!(listed[0]["command"], "domux", "the record is unchanged");
+}
+
+/// A remote recorded with the install directory's binary still answers to it once `domux` is
+/// on its `PATH` too: the recorded command is checked first, so `remote add` connects rather
+/// than telling the user to add the remote again.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_on_a_host_recorded_with_the_fallback_connects_once_domux_is_on_path() {
+    let r = Remotes::start(&[]).await;
+    let first = r
+        .domux_with(&["remote", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
+        .await;
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert_eq!(r.list().await[0]["command"], "~/.local/bin/domux");
+
+    let again = r.domux(&["remote", "add", HOST]).await;
+
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert_eq!(text(&again.stderr), "devbox is live\n");
+    assert_eq!(r.list().await[0]["command"], "~/.local/bin/domux");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -394,6 +394,12 @@ impl LinkDecoder {
     }
 }
 
+/// Whether `first` can open a frame: the top byte of a length no larger than `MAX_LINK_FRAME`.
+/// Text that a shell startup file printed on the remote before `domux link` ran cannot.
+pub fn frame_head(first: u8) -> bool {
+    u32::from(first) <= MAX_LINK_FRAME >> 24
+}
+
 /// True for `{`, the first byte of the control API's error line. An older server answers
 /// `link.open` with one, where a link starts with the top byte of a frame length, at most
 /// 0x04 (the same relation `proto::is_control_api_first_byte` relies on).
@@ -575,6 +581,20 @@ mod tests {
         let want: Vec<Decoded<M>> = msgs.iter().cloned().map(Decoded::Message).collect();
         assert_eq!(got, want);
         assert_eq!(decoder.next::<M>().unwrap(), None);
+    }
+
+    #[test]
+    fn text_cannot_open_a_frame_and_a_length_can() {
+        for frame in [
+            encode(&FromLocal::Keepalive).unwrap(),
+            encode(&FromRemote::Hello(LinkHello::ours())).unwrap(),
+        ] {
+            assert!(frame_head(frame[0]));
+        }
+        assert!(frame_head(0x04));
+        for text in [b'W', b'\n', b' ', b'{', 0x05] {
+            assert!(!frame_head(text), "{text:#x}");
+        }
     }
 
     #[test]

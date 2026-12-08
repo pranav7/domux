@@ -97,6 +97,29 @@ async fn api_server_info_prints_json_and_unknown_methods_fail_on_stderr() {
         .contains("not_found: method pane.explode does not exist"));
 }
 
+/// `link.open` turns the connection into a link that answers in frames, so `api` would wait
+/// for a line that never comes. It is refused before anything is sent.
+#[tokio::test]
+async fn api_link_open_is_refused_rather_than_waiting() {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_domux"))
+            .env("DOMUX_SOCKET", "/nonexistent/sock")
+            .args(["api", "link.open"])
+            .output(),
+    )
+    .await
+    .expect("api link.open returned")
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("link.open turns the connection into a link"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The schema describes this build, so it answers with nothing listening.
 #[tokio::test]
 async fn api_schema_needs_no_server() {

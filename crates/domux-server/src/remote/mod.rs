@@ -19,10 +19,10 @@ use domux_core::names::{BIN_NAME, PRODUCT_NAME};
 use domux_core::proto::ClientMsg;
 use domux_core::remote::tree::Tree;
 use domux_core::remote::wire::{
-    encode, json_error_head, Frame, FromLocal, FromRemote, LinkCall, LinkDecoder, LinkHello, Seen,
-    KEEPALIVE_INTERVAL,
+    encode, frame_head, json_error_head, Frame, FromLocal, FromRemote, LinkCall, LinkDecoder,
+    LinkHello, Seen, KEEPALIVE_INTERVAL,
 };
-use domux_core::remote::{version_mismatch, LinkState};
+use domux_core::remote::{printed_before_link, version_mismatch, LinkState};
 use domux_term::Size;
 use serde_json::Value;
 use spawn::LinkTransport;
@@ -696,6 +696,9 @@ async fn read_frames(
         if first && json_error_head(buf[0]) {
             return Some(knows_no_link(host));
         }
+        if first && !frame_head(buf[0]) {
+            return Some(printed_before_link(host, &buf[..n]));
+        }
         first = false;
         decoder.push(&buf[..n]);
     }
@@ -889,6 +892,19 @@ mod tests {
         );
         assert_eq!(msgs.len(), 5);
         assert_eq!(ended(&msgs), None);
+    }
+
+    #[tokio::test]
+    async fn text_where_the_link_belongs_names_a_shell_startup_file() {
+        let mut stdout = b"Welcome to devbox\n".to_vec();
+        stdout.extend(frame(&FromRemote::Hello(LinkHello::ours())));
+        let (transport, _far) = transport(stdout, "");
+        let msgs = messages(transport).await;
+        assert_eq!(
+            ended(&msgs).unwrap(),
+            printed_before_link("devbox", b"Welcome to devbox")
+        );
+        assert_eq!(msgs.len(), 1, "nothing but the end reached the core");
     }
 
     #[tokio::test]

@@ -116,6 +116,25 @@ pub fn install_line(version: &str) -> String {
     format!("curl -fsSL https://domux.dev/install.sh | DOMUX_VERSION=v{version} sh")
 }
 
+/// The sentence that ends a link whose first bytes are text rather than a frame. The likely
+/// cause is a shell startup file on the remote that prints even for a non-interactive shell,
+/// so the sentence names it, with the start of what was printed.
+pub fn printed_before_link(host: &str, bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let first: String = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    format!(
+        "{host} printed {first:?} where the link should start; a shell startup file there that prints for a non-interactive shell, such as ~/.bashrc, is the likely cause"
+    )
+}
+
 /// The sentence that ends a link whose other end speaks another link version, or `None` when
 /// the two agree.
 pub fn version_mismatch(host: &str, theirs: &LinkHello) -> Option<String> {
@@ -232,6 +251,14 @@ mod tests {
         assert!(validate_command(DEFAULT_COMMAND).is_ok());
         assert!(validate_command(FALLBACK_COMMAND).is_ok());
         assert!(validate_command("/opt/domux/bin/domux").is_ok());
+    }
+
+    #[test]
+    fn text_where_the_link_belongs_names_a_shell_startup_file() {
+        assert_eq!(
+            printed_before_link("devbox", b"\n  Welcome to devbox\x1b[0m\nmore\n\x00\x00"),
+            "devbox printed \"Welcome to devbox[0m\" where the link should start; a shell startup file there that prints for a non-interactive shell, such as ~/.bashrc, is the likely cause"
+        );
     }
 
     #[test]

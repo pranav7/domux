@@ -12,11 +12,12 @@ use domux_core::api::RemoteInfo;
 use domux_core::model::remote::Remote;
 use domux_core::names::{BIN_NAME, PRODUCT_NAME};
 use domux_core::remote::wire::{
-    encode, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder,
+    encode, frame_head, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder,
 };
 use domux_core::remote::wire::{LinkHello, LINK_VERSION};
 use domux_core::remote::{
-    install_line, validate_host, version_mismatch, LinkState, DEFAULT_COMMAND, FALLBACK_COMMAND,
+    install_line, printed_before_link, validate_host, version_mismatch, LinkState, DEFAULT_COMMAND,
+    FALLBACK_COMMAND,
 };
 use domux_core::text::projects_phrase;
 use domux_server::remote::spawn::SshSpawner;
@@ -179,25 +180,60 @@ async fn read_hello(
                 "{host} runs a {PRODUCT_NAME} server from before the link; run {BIN_NAME} server upgrade on {host}"
             );
         }
+        if first && !frame_head(buf[0]) {
+            anyhow::bail!(printed_before_link(host, &buf[..n]));
+        }
         first = false;
         decoder.push(&buf[..n]);
     }
 }
 
-/// Checks the remote with `domux`, and with the install directory's binary when that finds
-/// none this build can link to, which is what a non-interactive ssh shell without it on its
-/// `PATH` looks like. Answers the command that was checked last and what it found.
-async fn check_both(host: &str) -> anyhow::Result<(&'static str, Diagnosis)> {
-    let first = check(host, DEFAULT_COMMAND).await?;
-    if !matches!(first, Diagnosis::NoDomux | Diagnosis::TooOld(_)) {
-        return Ok((DEFAULT_COMMAND, first));
+/// The commands a check tries, in order: the one the remote is recorded with, when it is, then
+/// `domux`, then the install directory's binary, which is what a non-interactive ssh shell
+/// without it on its `PATH` needs. Each is tried once.
+fn commands_to_check(recorded: Option<&str>) -> Vec<String> {
+    let mut commands: Vec<String> = Vec::new();
+    for command in recorded
+        .into_iter()
+        .chain([DEFAULT_COMMAND, FALLBACK_COMMAND])
+    {
+        if !commands.iter().any(|c| c == command) {
+            commands.push(command.to_string());
+        }
     }
-    let fallback = check(host, FALLBACK_COMMAND).await?;
-    Ok(match fallback {
-        // Nothing better there either, so the answer is the one `domux` gave.
-        Diagnosis::NoDomux | Diagnosis::TooOld(_) => (DEFAULT_COMMAND, first),
-        found => (FALLBACK_COMMAND, found),
-    })
+    commands
+}
+
+/// Checks the remote with each of `commands_to_check` until one finds a domux this build can
+/// link to, or one this build has to catch up with, or ssh fails. The recorded command goes
+/// first, so a remote recorded with the install directory's binary is not told to add itself
+/// again once `domux` is on its `PATH` too. Answers the command that decided and what it
+/// found, or the first command's answer when none found anything better.
+async fn check_both(host: &str, recorded: Option<&str>) -> anyhow::Result<(String, Diagnosis)> {
+    let mut first = None;
+    for command in commands_to_check(recorded) {
+        let found = check(host, &command).await?;
+        if !matches!(found, Diagnosis::NoDomux | Diagnosis::TooOld(_)) {
+            return Ok((command, found));
+        }
+        first.get_or_insert((command, found));
+    }
+    first.ok_or_else(|| anyhow::anyhow!("no command to check {host} with"))
+}
+
+/// A remote whose hello names this build's version and an older link version: the binary there
+/// is this build already, and the server running there predates it. An install changes nothing
+/// for it; an upgrade of that server does.
+fn stale_server(theirs: &LinkHello) -> bool {
+    theirs.version == domux_core::VERSION && theirs.link < LINK_VERSION
+}
+
+/// The sentence for `stale_server`.
+fn upgrade_the_server(host: &str) -> String {
+    format!(
+        "{host} has {PRODUCT_NAME} {} installed, but the server running there is older; run {BIN_NAME} server upgrade on {host}",
+        domux_core::VERSION
+    )
 }
 
 /// `remote add <host>`: checks the remote, offers the install when it needs one, and records
@@ -212,10 +248,13 @@ async fn add(host: &str) -> anyhow::Result<()> {
         .find(|r| r.host == host)
         .map(|r| r.command.clone());
 
-    let (command, found) = match check_both(host).await? {
+    let (command, found) = match check_both(host, recorded.as_deref()).await? {
+        (_, Diagnosis::TooOld(theirs)) if stale_server(&theirs) => {
+            anyhow::bail!(upgrade_the_server(host))
+        }
         (_, Diagnosis::NoDomux | Diagnosis::TooOld(_)) => {
             offer_install(host).await?;
-            check_both(host).await?
+            check_both(host, recorded.as_deref()).await?
         }
         checked => checked,
     };
@@ -228,6 +267,9 @@ async fn add(host: &str) -> anyhow::Result<()> {
             .unwrap_or_else(|| format!(
                 "{host} runs a newer {PRODUCT_NAME} than this one; upgrade {PRODUCT_NAME} on this machine"
             ))),
+        Diagnosis::TooOld(theirs) if stale_server(&theirs) => {
+            anyhow::bail!(upgrade_the_server(host))
+        }
         Diagnosis::NoDomux | Diagnosis::TooOld(_) => anyhow::bail!(
             "{host} still has no {PRODUCT_NAME} this build can link to after the install"
         ),
@@ -363,6 +405,55 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "devbox runs a domux server from before the link; run domux server upgrade on devbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_where_the_hello_belongs_names_a_shell_startup_file() {
+        let mut stdout = std::io::Cursor::new(b"Welcome to devbox\n".to_vec());
+        let err = read_hello("devbox", &mut stdout).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            printed_before_link("devbox", b"Welcome to devbox\n")
+        );
+    }
+
+    #[test]
+    fn the_recorded_command_is_checked_first_and_each_command_once() {
+        assert_eq!(commands_to_check(None), [DEFAULT_COMMAND, FALLBACK_COMMAND]);
+        assert_eq!(
+            commands_to_check(Some(FALLBACK_COMMAND)),
+            [FALLBACK_COMMAND, DEFAULT_COMMAND]
+        );
+        assert_eq!(
+            commands_to_check(Some("/opt/domux/bin/domux")),
+            ["/opt/domux/bin/domux", DEFAULT_COMMAND, FALLBACK_COMMAND]
+        );
+    }
+
+    /// The binary on the remote is this build, so the install would change nothing: the
+    /// server running there is older, and an upgrade is the advice.
+    #[test]
+    fn a_too_old_link_from_this_build_s_version_is_a_stale_server() {
+        let stale = LinkHello {
+            version: domux_core::VERSION.to_string(),
+            ..hello(LINK_VERSION - 1)
+        };
+        assert!(stale_server(&stale));
+        assert!(!stale_server(&hello(LINK_VERSION - 1)), "another version");
+        assert!(
+            !stale_server(&LinkHello {
+                version: domux_core::VERSION.to_string(),
+                ..hello(LINK_VERSION)
+            }),
+            "this link version"
+        );
+        assert_eq!(
+            upgrade_the_server("devbox"),
+            format!(
+                "devbox has domux {} installed, but the server running there is older; run domux server upgrade on devbox",
+                domux_core::VERSION
+            )
         );
     }
 
