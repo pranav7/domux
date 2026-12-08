@@ -8,7 +8,9 @@ use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
 use crate::remote::serve::{self, Served, ServedId};
-use crate::remote::{not_connected, unreadable_tree, Connect, FirstTree, Links, PendingCall};
+use crate::remote::{
+    not_connected, unreadable_tree, Connect, FirstTree, HeldInput, Links, PendingCall,
+};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -1793,12 +1795,14 @@ impl Core {
         }
         // Input bound for a remote's pane waits while a call that moves where input lands is in
         // flight there, so a key typed straight after a split or a focus move reaches the pane
-        // the call leaves behind (decision 0069). It runs in order when the reply arrives.
+        // the call leaves behind (decision 0069). It keeps the tab it was typed in, and goes to
+        // that tab's focused pane when the reply arrives.
         if let Some(host) = self.waits_for(&client, &msg) {
             let now = self.deps.clock.now();
-            if let Some(runtime) = self.links.runtimes.get_mut(&host) {
+            let tab = self.model.client(&client).map(|view| view.tab.clone());
+            if let (Some(tab), Some(runtime)) = (tab, self.links.runtimes.get_mut(&host)) {
                 runtime.held_since.get_or_insert(now);
-                runtime.held.push_back((client, msg));
+                runtime.held.push_back(HeldInput { client, tab, msg });
                 return;
             }
         }
@@ -1949,6 +1953,11 @@ impl Core {
             return;
         };
         rt.write(bytes);
+        self.note_input();
+    }
+
+    /// Records that input from a person reached a pane now, for `server.info`.
+    fn note_input(&mut self) {
         self.last_input_at = Some(
             self.deps
                 .clock
@@ -3068,8 +3077,98 @@ impl Core {
             self.view_dirty = true;
         }
         self.sync_remote_watches();
-        for (client, msg) in held {
-            self.client_input(client, msg);
+        let mut dropped = None;
+        for input in held {
+            if let Err(why) = self.let_go(host, input) {
+                dropped = Some(why);
+            }
+        }
+        if let Some(why) = dropped {
+            self.toast = Some(crate::toast::Toast::new(why, self.deps.clock.now()));
+            self.view_dirty = true;
+        }
+    }
+
+    /// Sends one held key or paste to the focused pane of the tab it was typed in, as that tab
+    /// stands now. It is not routed again: the leader, a box or a tab switch that came after it
+    /// does not change where it goes. A click is dropped, because the screen it was aimed at has
+    /// moved, and so is input for a tab that is gone. Answers why it was dropped.
+    fn let_go(&mut self, host: &str, input: HeldInput) -> Result<(), String> {
+        let HeldInput { client, tab, msg } = input;
+        let gone = || {
+            format!("The tab typed in while waiting for {host} is gone, so that input was dropped")
+        };
+        let pane = match self.model.remote_of_tab(&tab) == Some(host) {
+            true => self.model.tab(&tab).map(|t| t.focused.clone()),
+            false => None,
+        };
+        let bytes = match (&msg, &pane) {
+            (ClientMsg::Mouse { .. } | ClientMsg::Scroll { .. }, _) => {
+                return Err(format!(
+                    "A click made while waiting for {host} was dropped; click again"
+                ));
+            }
+            (ClientMsg::Key(key), Some(pane)) => {
+                self.encode_for(pane, |e, out| e.encode_key(key, out))
+            }
+            (ClientMsg::Paste(text), Some(pane)) => {
+                self.encode_for(pane, |e, out| e.encode_paste(text, out))
+            }
+            (ClientMsg::Key(_) | ClientMsg::Paste(_), None) => return Err(gone()),
+            _ => return Ok(()),
+        };
+        let (Some(pane), Some(bytes)) = (pane, bytes) else {
+            return Err(gone());
+        };
+        self.model.touch_client(&client);
+        self.write_held(host, &pane, &bytes);
+        self.seen_by_input(&pane);
+        self.view_dirty = true;
+        Ok(())
+    }
+
+    /// Encodes input for `pane` with its emulator. A pane no client shows now has none, so a
+    /// fresh one encodes it, with the modes a program starts in.
+    fn encode_for(
+        &mut self,
+        pane: &PaneId,
+        encode: impl FnOnce(&mut dyn Emulator, &mut Vec<u8>),
+    ) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        match self.panes.get_mut(pane) {
+            Some(rt) => encode(&mut rt.emulator, &mut out),
+            None => {
+                let (fg, bg) = self.default_colors();
+                let mut emulator =
+                    new_pane_emulator(Size { cols: 80, rows: 24 }, 0, fg, bg).ok()?;
+                encode(&mut emulator, &mut out);
+            }
+        }
+        Some(out)
+    }
+
+    /// Writes held input to a remote pane: through its runtime when a client shows it, and
+    /// straight over the link when none does.
+    fn write_held(&mut self, host: &str, pane: &PaneId, bytes: &[u8]) {
+        if self.panes.contains_key(pane) {
+            self.type_into(pane, bytes);
+            return;
+        }
+        let (Some(theirs), Some(runtime)) = (
+            self.model.remote_id(host, pane.as_str()),
+            self.links.runtimes.get(host),
+        ) else {
+            return;
+        };
+        let sent = runtime.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(FromLocal::Input {
+                pane: theirs,
+                bytes: bytes.to_vec(),
+            })
+            .is_ok()
+        });
+        if sent && !bytes.is_empty() {
+            self.note_input();
         }
     }
 
@@ -8485,5 +8584,203 @@ mod tests {
             "devbox was removed"
         );
         assert!(core.links.runtimes.is_empty());
+    }
+
+    /// The remote's project with a second tab, `t_0002`, holding `p_0003`; `tabs` says which
+    /// tabs the tree keeps.
+    fn remote_project_with_tabs(tabs: &[&str]) -> serde_json::Value {
+        let mut project = remote_project_with_a_split();
+        let second = serde_json::json!({
+            "id": "t_0002",
+            "layout": {"node": "leaf", "kind": "terminal", "id": "p_0003", "cwd": "/api"},
+            "focused": "p_0003",
+        });
+        let workspace = &mut project["workspaces"][0];
+        workspace["tabs"].as_array_mut().unwrap().push(second);
+        workspace["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| tabs.contains(&t["id"].as_str().unwrap()));
+        workspace["last_tab"] = serde_json::json!(tabs[0]);
+        project
+    }
+
+    fn tree_message(through: u64, project: serde_json::Value) -> CoreMsg {
+        CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: FromRemote::Tree(
+                serde_json::from_value(
+                    serde_json::json!({"through": through, "projects": [project]}),
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// Splits the client's pane over the link and answers the seq of the call.
+    fn split_in_flight(
+        core: &mut Core,
+        rx: &mut mpsc::Receiver<FromLocal>,
+        client: &ClientId,
+    ) -> u64 {
+        sent(rx);
+        split(core, client);
+        match &sent(rx)[..] {
+            [FromLocal::Call(call)] if call.method == "pane.split" => call.seq,
+            other => panic!("no split was sent: {other:?}"),
+        }
+    }
+
+    fn reply(seq: u64) -> CoreMsg {
+        CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: FromRemote::Reply(LinkReply {
+                seq,
+                response: Response::ok(serde_json::json!(seq), serde_json::json!({"ok": true})),
+            }),
+        }
+    }
+
+    /// What was typed into each remote pane, by the remote's id.
+    fn typed_into(sent: &[FromLocal]) -> Vec<(String, Vec<u8>)> {
+        sent.iter()
+            .filter_map(|msg| match msg {
+                FromLocal::Input { pane, bytes } => Some((pane.clone(), bytes.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The leader passes a held key, but the held key is not read after it: `x` reaches the
+    /// pane rather than becoming `leader x`, which closes the tab.
+    #[test]
+    fn a_held_key_before_the_leader_reaches_the_pane_and_closes_no_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let seq = split_in_flight(&mut core, &mut rx, &client);
+        press(&mut core, &client, "x");
+        press(&mut core, &client, "C-s");
+        assert!(core.model.client(&client).unwrap().chord.is_some());
+
+        core.handle(reply(seq));
+
+        let sent = sent(&mut rx);
+        assert_eq!(typed_into(&sent), [("p_0002".to_string(), b"x".to_vec())]);
+        assert!(
+            !sent
+                .iter()
+                .any(|m| matches!(m, FromLocal::Call(call) if call.method == "tab.close")),
+            "a tab was closed: {sent:?}"
+        );
+        assert_eq!(core.model.client(&client).unwrap().overlay, None);
+    }
+
+    /// A key held in one tab reaches that tab's focused pane, though the client moved to another
+    /// tab before the reply came.
+    #[test]
+    fn a_held_key_reaches_the_tab_it_was_typed_in_after_a_tab_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        core.handle(tree_message(
+            0,
+            remote_project_with_tabs(&["t_0001", "t_0002"]),
+        ));
+        let seq = split_in_flight(&mut core, &mut rx, &client);
+        press(&mut core, &client, "x");
+        let second = core.model.local_id("devbox", "t_0002").unwrap();
+        core.dispatch(
+            Method::TabSelect(domux_core::api::TabSelectParams {
+                tab: second,
+                client: Some(client.clone()),
+            }),
+            Some(client.clone()),
+        )
+        .unwrap();
+        core.sync_remote_watches();
+
+        core.handle(reply(seq));
+
+        assert_eq!(
+            typed_into(&sent(&mut rx)),
+            [("p_0002".to_string(), b"x".to_vec())],
+            "the key went to the tab the client is on now"
+        );
+    }
+
+    /// The timeout lets a held key go the same way: to the tab it was typed in, or nowhere when
+    /// that tab is gone, with a toast.
+    #[test]
+    fn a_held_key_the_timeout_lets_go_is_dropped_when_its_tab_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        core.handle(tree_message(
+            0,
+            remote_project_with_tabs(&["t_0001", "t_0002"]),
+        ));
+        split_in_flight(&mut core, &mut rx, &client);
+        press(&mut core, &client, "x");
+        // The remote closes the tab the key was typed in.
+        core.handle(tree_message(0, remote_project_with_tabs(&["t_0002"])));
+
+        let waited = core.deps.clock.now() - chrono::Duration::seconds(6);
+        core.links.runtime("devbox").held_since = Some(waited);
+        core.handle(CoreMsg::Tick);
+
+        assert!(
+            typed_into(&sent(&mut rx)).is_empty(),
+            "the key went somewhere"
+        );
+        assert!(core.links.runtime("devbox").held.is_empty());
+        assert_eq!(
+            core.toast.as_ref().unwrap().lines[0],
+            "The tab typed in while waiting for devbox is gone, so that input was dropped"
+        );
+    }
+
+    /// A click held behind a split is aimed at a screen that has moved since, so it is dropped.
+    #[test]
+    fn a_held_click_is_dropped_with_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let seq = split_in_flight(&mut core, &mut rx, &client);
+        let (col, row) = (0..80u16)
+            .flat_map(|col| (0..24u16).map(move |row| (col, row)))
+            .find(|(col, row)| {
+                matches!(
+                    core.hit_at(&client, *col, *row),
+                    Some(render::Hit::Pane { .. })
+                )
+            })
+            .expect("a cell over a pane");
+        let focused = core.model.client_tab(&client).unwrap().focused.clone();
+        core.client_input(
+            client.clone(),
+            ClientMsg::Mouse {
+                event: domux_term::MouseEvent {
+                    button: domux_term::MouseButton::Left,
+                    action: domux_term::MouseAction::Press,
+                    mods: domux_term::Mods::empty(),
+                    row,
+                    col,
+                },
+                count: 1,
+            },
+        );
+        assert_eq!(
+            core.links.runtime("devbox").held.len(),
+            1,
+            "the click was not held"
+        );
+
+        core.handle(reply(seq));
+
+        assert!(core.links.runtime("devbox").held.is_empty());
+        assert_eq!(core.model.client_tab(&client).unwrap().focused, focused);
+        assert_eq!(
+            core.toast.as_ref().unwrap().lines[0],
+            "A click made while waiting for devbox was dropped; click again"
+        );
     }
 }

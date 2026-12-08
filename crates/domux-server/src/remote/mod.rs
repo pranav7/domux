@@ -71,6 +71,14 @@ pub struct PendingCall {
     pub ahead: bool,
 }
 
+/// Input that waits for a remote's answer, with the tab it was typed in. It goes to that tab's
+/// focused pane when it is let go, whatever the client has done since.
+pub struct HeldInput {
+    pub client: ClientId,
+    pub tab: TabId,
+    pub msg: ClientMsg,
+}
+
 /// How long input waits behind a call before it is sent anyway.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
@@ -119,8 +127,8 @@ pub struct LinkRuntime {
     pub calls: HashMap<u64, PendingCall>,
     /// Keys, pastes and pointer events bound for a pane of this remote, which wait while a call
     /// that moves where input lands is in flight, so they reach the pane the call leaves behind.
-    /// They run in order once the last such reply arrives, or after `HOLD_LIMIT`.
-    pub held: VecDeque<(ClientId, ClientMsg)>,
+    /// They go in order once the last such reply arrives, or after `HOLD_LIMIT`.
+    pub held: VecDeque<HeldInput>,
     /// When the oldest held input started waiting.
     pub held_since: Option<DateTime<Local>>,
     /// The focused and zoomed pane of each tab of this remote, by local id, as the remote last
@@ -250,7 +258,7 @@ impl LinkRuntime {
 
     /// The held input, in order, to be run now. With `give_up`, the calls in flight hold no
     /// more input either: the remote is too slow to wait for.
-    pub fn release(&mut self, give_up: bool) -> VecDeque<(ClientId, ClientMsg)> {
+    pub fn release(&mut self, give_up: bool) -> VecDeque<HeldInput> {
         if give_up {
             for call in self.calls.values_mut() {
                 call.moves_input = false;
