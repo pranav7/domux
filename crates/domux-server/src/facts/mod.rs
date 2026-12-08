@@ -64,12 +64,12 @@ pub fn scope_lives(key: &FactKey, model: &Model) -> bool {
     }
 }
 
-/// True when the key is about an object of a remote's copy.
-fn scope_is_remote(key: &FactKey, model: &Model) -> bool {
+/// True when the key is about an object of a machine's copy.
+fn scope_is_machine(key: &FactKey, model: &Model) -> bool {
     match &key.scope {
-        FactScope::Workspace(id) => model.remote_of_workspace(id).is_some(),
-        FactScope::Project(id) => model.remote_of_project(id).is_some(),
-        FactScope::Agent(id) => model.remote_of_agent(id).is_some(),
+        FactScope::Workspace(id) => model.machine_of_workspace(id).is_some(),
+        FactScope::Project(id) => model.machine_of_project(id).is_some(),
+        FactScope::Agent(id) => model.machine_of_agent(id).is_some(),
         FactScope::Server => false,
     }
 }
@@ -246,13 +246,13 @@ impl FactRegistry {
     /// 4). The provider whose answer stopped arriving is the case this covers: one that
     /// answers, even with an error, clears or replaces its fact by itself.
     ///
-    /// A fact about a remote's copy is kept whatever its age: this machine did not observe it,
-    /// and the remote's next tree replaces or removes it (decision 0069).
+    /// A fact about a machine's copy is kept whatever its age: this machine did not observe it,
+    /// and the machine's next tree replaces or removes it (decision 0069).
     pub fn expire(&mut self, model: &Model, now: DateTime<Local>) -> Vec<FactKey> {
         let stale: Vec<FactKey> = self
             .facts
             .iter()
-            .filter(|(k, f)| !is_fresh_at(f, now) && !scope_is_remote(k, model))
+            .filter(|(k, f)| !is_fresh_at(f, now) && !scope_is_machine(k, model))
             .map(|(k, _)| k.clone())
             .collect();
         for key in &stale {
@@ -387,8 +387,8 @@ fn targets(
         }];
     }
     let mut out = Vec::new();
-    // A remote project's facts come in the remote's tree, and its paths are the remote's.
-    for project in model.projects.iter().filter(|p| p.remote.is_none()) {
+    // A machine's project's facts come in the machine's tree, and its paths are the machine's.
+    for project in model.projects.iter().filter(|p| p.machine.is_none()) {
         let default_branch = match &project.kind {
             domux_core::model::ProjectKind::Git { default_branch } => Some(default_branch.clone()),
             // A plain folder has no branch and no pull request.
@@ -445,7 +445,7 @@ fn agent_targets(
     model
         .agents
         .iter()
-        .filter(|a| a.remote.is_none())
+        .filter(|a| a.machine.is_none())
         .filter_map(|a| {
             let project = model.project_of_workspace(&a.workspace)?;
             let w = model.workspace(&a.workspace)?;
@@ -1021,18 +1021,18 @@ mod tests {
         );
     }
 
-    /// A remote's copy has its facts from the remote's tree, so the age this machine reads on
+    /// A machine's copy has its facts from the machine's tree, so the age this machine reads on
     /// them says nothing: the next tree replaces or removes them.
     #[test]
-    fn a_fact_about_a_remote_s_copy_outlives_its_time_to_live() {
+    fn a_fact_about_a_machine_s_copy_outlives_its_time_to_live() {
         let mut m = model_with_two_workspaces();
-        m.add_remote("devbox", "domux").unwrap();
+        m.add_machine("devbox", "domux").unwrap();
         let tree = serde_json::from_value(serde_json::json!({
             "projects": [{"id": "pr_0001", "workspaces": [{"id": "w_0001", "handle": "main"}]}],
         }))
         .unwrap();
         m.apply_tree("devbox", &tree).unwrap();
-        let copy = WorkspaceId(m.remote("devbox").unwrap().ids["w_0001"].clone());
+        let copy = WorkspaceId(m.machine("devbox").unwrap().ids["w_0001"].clone());
         let here = m.projects[0].workspaces[0].id.clone();
         let mut r = FactRegistry::new();
         r.set(FactKey::workspace(&copy, FACT_PR), Some(a_pull_request()));

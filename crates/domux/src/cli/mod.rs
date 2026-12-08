@@ -13,10 +13,10 @@ pub mod events;
 pub mod import;
 pub mod install;
 pub mod link;
+pub mod machine;
 pub mod open;
 pub mod pane;
 pub mod project;
-pub mod remote;
 pub mod server;
 pub mod stay_awake;
 pub mod tab;
@@ -45,6 +45,38 @@ pub fn socket() -> PathBuf {
 pub fn full_path(typed: &str) -> anyhow::Result<String> {
     let full = std::path::absolute(typed).with_context(|| format!("make {typed:?} a full path"))?;
     as_text(full)
+}
+
+/// A folder typed as `host:path`, read with scp's rule: a colon before any `/`, after a host
+/// that is not empty, names a machine (decision 0072). So `./a:b` and `/x/a:b` are local
+/// folders, and `a:b` is `b` on the machine `a`.
+///
+/// The machine reads the path against its own home, which this side does not know, so it goes
+/// as written, except that a relative path is relative to that home, as scp reads it: `rel`
+/// goes as `~/rel`, and an empty one as `~`. `None` for a local folder.
+pub fn on_machine(typed: &str) -> Option<(&str, String)> {
+    let colon = typed.find(':')?;
+    let (host, path) = (&typed[..colon], &typed[colon + 1..]);
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    let path = if path.is_empty() {
+        "~".to_string()
+    } else if path.starts_with('/') || path.starts_with('~') {
+        path.to_string()
+    } else {
+        format!("~/{path}")
+    };
+    Some((host, path))
+}
+
+/// The `project.add` params for a folder typed on the command line: on a machine for
+/// `host:path`, and otherwise the local folder, made full against this command's directory.
+pub fn project_add_params(typed: &str) -> anyhow::Result<Value> {
+    Ok(match on_machine(typed) {
+        Some((host, path)) => serde_json::json!({ "path": path, "machine": host }),
+        None => serde_json::json!({ "path": full_path(typed)? }),
+    })
 }
 
 /// A full path as the text the server takes. A path reaches it as a JSON string, so a path that
@@ -246,6 +278,52 @@ pub mod location {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_machine_sends_a_tilde_path_as_written() {
+        assert_eq!(
+            on_machine("devbox:~/a"),
+            Some(("devbox", "~/a".to_string()))
+        );
+    }
+
+    #[test]
+    fn on_machine_sends_a_full_path_as_written() {
+        assert_eq!(
+            on_machine("devbox:/abs"),
+            Some(("devbox", "/abs".to_string()))
+        );
+    }
+
+    #[test]
+    fn on_machine_reads_a_relative_path_against_the_machines_home() {
+        assert_eq!(
+            on_machine("devbox:rel/x"),
+            Some(("devbox", "~/rel/x".to_string()))
+        );
+    }
+
+    #[test]
+    fn on_machine_reads_a_host_alone_as_its_home() {
+        assert_eq!(on_machine("devbox:"), Some(("devbox", "~".to_string())));
+    }
+
+    #[test]
+    fn on_machine_leaves_a_colon_after_a_slash_local() {
+        assert_eq!(on_machine("./a:b"), None);
+        assert_eq!(on_machine("/x/a:b"), None);
+    }
+
+    #[test]
+    fn on_machine_reads_a_colon_before_any_slash_as_a_host() {
+        assert_eq!(on_machine("a:b"), Some(("a", "~/b".to_string())));
+    }
+
+    #[test]
+    fn on_machine_leaves_a_path_without_a_host_local() {
+        assert_eq!(on_machine(":b"), None);
+        assert_eq!(on_machine("code/app"), None);
+    }
 
     /// A writer that fails every write with the kind it was made with.
     struct Failing(std::io::ErrorKind);

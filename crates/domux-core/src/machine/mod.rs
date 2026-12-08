@@ -1,6 +1,6 @@
 //! A machine reached over ssh joins the Navigator (decision 0069). This module holds the pure
 //! half of the link: the ssh arguments, the retry schedule, the version check and the wire
-//! format. The server owns the process, the socket and the copy of the remote's tree.
+//! format. The server owns the process, the socket and the copy of the machine's tree.
 
 pub mod tree;
 pub mod wire;
@@ -20,22 +20,22 @@ pub enum LinkState {
     Down,
 }
 
-/// What follows a remote project's name, before the host, wherever the project is named: the
+/// What follows a machine's project's name, before the host, wherever the project is named: the
 /// Nerd Font globe, U+F0AC (`nf-fa-globe`), one cell wide. It is text, so it takes the colour
 /// it is drawn in and dims with its row. Ghostty bundles the Nerd Font symbols, so it draws
 /// without a patched font (decision 0069).
-pub const REMOTE_MARK: &str = "\u{f0ac}";
+pub const MACHINE_MARK: &str = "\u{f0ac}";
 
 /// `<globe> devbox`: the mark and the host as plain text, for `peek` and `agent list`. The
 /// host is written as given, because an ssh name is case sensitive.
-pub fn remote_mark(host: &str) -> String {
-    format!("{REMOTE_MARK} {host}")
+pub fn machine_mark(host: &str) -> String {
+    format!("{MACHINE_MARK} {host}")
 }
 
-/// The command ssh runs on the remote when the remote has not recorded another one.
+/// The command ssh runs on the machine when the machine has not recorded another one.
 pub const DEFAULT_COMMAND: &str = "domux";
 
-/// What `remote add` falls back to when a non-interactive ssh shell does not find `domux` on
+/// What `machine add` falls back to when a non-interactive ssh shell does not find `domux` on
 /// its `PATH`: where `install.sh` puts the binary.
 pub const FALLBACK_COMMAND: &str = "~/.local/bin/domux";
 
@@ -61,8 +61,8 @@ pub fn validate_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A remote's recorded command as ssh passes it to the remote's shell. ssh reads no option
-/// after the host, but the remote's shell would read a leading `-` as an option of its own,
+/// A machine's recorded command as ssh passes it to the machine's shell. ssh reads no option
+/// after the host, but the machine's shell would read a leading `-` as an option of its own,
 /// and a control character in the command would reach a terminal in every sentence that names
 /// it.
 pub fn validate_command(command: &str) -> Result<(), String> {
@@ -71,14 +71,14 @@ pub fn validate_command(command: &str) -> Result<(), String> {
         || command.chars().any(char::is_control)
     {
         return Err(format!(
-            "{command:?} is not a command to run on a remote; write a path such as {FALLBACK_COMMAND}"
+            "{command:?} is not a command to run on a machine; write a path such as {FALLBACK_COMMAND}"
         ));
     }
     Ok(())
 }
 
 /// The arguments of the one ssh command that runs a link. `--` ends ssh's options, so nothing
-/// after it is read as one. `command` is the remote's recorded command, and `link` is the
+/// after it is read as one. `command` is the machine's recorded command, and `link` is the
 /// subcommand it runs there.
 pub fn ssh_args(host: &str, command: &str) -> Vec<String> {
     [
@@ -113,7 +113,7 @@ pub fn install_line(version: &str) -> String {
 }
 
 /// The sentence that ends a link whose first bytes are text rather than a frame. The likely
-/// cause is a shell startup file on the remote that prints even for a non-interactive shell,
+/// cause is a shell startup file on the machine that prints even for a non-interactive shell,
 /// so the sentence names it, with the start of what was printed.
 pub fn printed_before_link(host: &str, bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -139,7 +139,7 @@ pub fn version_mismatch(host: &str, theirs: &LinkHello) -> Option<String> {
     }
     let ours = crate::VERSION;
     let advice = if theirs.link < LINK_VERSION {
-        format!("run domux remote add {host} to install domux {ours} there")
+        format!("run domux machine add {host} to install domux {ours} there")
     } else {
         "upgrade domux on this machine".to_string()
     };
@@ -154,15 +154,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_remote_mark_keeps_the_host_s_own_spelling() {
-        assert_eq!(remote_mark("DevBox-2"), "\u{f0ac} DevBox-2");
+    fn the_machine_mark_keeps_the_host_s_own_spelling() {
+        assert_eq!(machine_mark("DevBox-2"), "\u{f0ac} DevBox-2");
     }
 
     /// The globe takes one cell, so every width the header and the bar measure counts one.
     #[test]
-    fn the_remote_mark_is_one_cell_wide() {
-        assert_eq!(crate::text::display_width(REMOTE_MARK), 1);
-        assert_eq!(crate::text::display_width(&remote_mark("devbox")), 8);
+    fn the_machine_mark_is_one_cell_wide() {
+        assert_eq!(crate::text::display_width(MACHINE_MARK), 1);
+        assert_eq!(crate::text::display_width(&machine_mark("devbox")), 8);
     }
 
     fn hello(link: u32) -> LinkHello {
@@ -274,11 +274,11 @@ mod tests {
                 "devbox runs domux 0.1.9 with link version {theirs}, and this domux {ours} reads link version {LINK_VERSION}; upgrade domux on this machine"
             )
         );
-        // Link version 0 is lower than ours, so the remote is the side to install onto.
+        // Link version 0 is lower than ours, so the machine is the side to install onto.
         assert_eq!(
             version_mismatch("devbox", &hello(0)).unwrap(),
             format!(
-                "devbox runs domux 0.1.9 with link version 0, and this domux {ours} reads link version {LINK_VERSION}; run domux remote add devbox to install domux {ours} there"
+                "devbox runs domux 0.1.9 with link version 0, and this domux {ours} reads link version {LINK_VERSION}; run domux machine add devbox to install domux {ours} there"
             )
         );
     }

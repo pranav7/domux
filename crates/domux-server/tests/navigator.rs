@@ -466,22 +466,25 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
 
 const DEVBOX: &str = "devbox";
 
-/// The header of the remote project, as the Navigator draws it.
-const REMOTE_HEADER: &str = "AUDREY-APP \u{f0ac} devbox ─";
+/// The header of the machine's project, as the Navigator draws it under its divider.
+const MACHINE_HEADER: &str = "AUDREY-APP ─";
 
-const REMOTE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
+/// The divider over the machine's projects (decision 0072).
+const DIVIDER: &str = "── \u{f0ac} devbox ─";
 
-/// A remote harness whose one project is `audrey-app`, and a local harness at 120 columns linked
+const MACHINE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
+
+/// A harness as the machine, whose one project is `audrey-app`, and a local harness at 120 columns linked
 /// to it as `devbox`, with the copy in the local model (decision 0069). The directory holds the
-/// remote's project, so it lives as long as the test.
+/// machine's project, so it lives as long as the test.
 async fn linked_to_devbox() -> (Harness, Harness, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = HarnessOptions::new(Config::default(), 80, 24);
     opts.project_root = Some(dir.path().join("audrey-app"));
-    let remote = Harness::start_with(opts).await;
+    let machine = Harness::start_with(opts).await;
     let mut local = Harness::start(Config::default(), 120, 24).await;
-    local.link_to(&remote, DEVBOX).await;
-    (local, remote, dir)
+    local.link_to(&machine, DEVBOX).await;
+    (local, machine, dir)
 }
 
 /// A client on a terminal that answered its colours, so dimming mixes them rather than drawing
@@ -524,11 +527,11 @@ fn fg_of(buf: &Buffer, y: usize, needle: &str) -> Rgb {
     }
 }
 
-/// The remote's state as `remote.list` gives it, once it is `state`.
+/// The machine's state as `machine.list` gives it, once it is `state`.
 async fn wait_for_link(h: &mut Harness, state: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let list = h.api("remote.list", json!({})).await.unwrap();
+        let list = h.api("machine.list", json!({})).await.unwrap();
         if list[0]["state"] == state {
             return;
         }
@@ -540,101 +543,225 @@ async fn wait_for_link(h: &mut Harness, state: &str) {
     }
 }
 
-/// A remote project is drawn as a project: among the others by name, its upper case name in the
-/// header's bold `dim_text`, then the globe in `dim_text` and the host as written in
-/// `soft_text`, plain text with no ground of its own and not bold.
+/// A machine's projects come after this machine's, under a divider that names the machine: a rule
+/// in `Rule`, the globe in `dim_text` and the host in `soft_text`, not bold and on no ground of
+/// its own. The header under it drops the globe and the host, which the divider says once
+/// (decision 0072).
 #[tokio::test]
-async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
-    let (mut local, _remote, _dir) = linked_to_devbox().await;
+async fn a_machine_project_draws_under_its_divider_after_this_machine_s_projects() {
+    let (mut local, _machine, _dir) = linked_to_devbox().await;
     local.api("sidebar.show", json!({})).await.unwrap();
     let f = local
-        .wait_for(local.client.clone(), |f| f.contains(REMOTE_HEADER), WAIT)
+        .wait_for(local.client.clone(), |f| f.contains(MACHINE_HEADER), WAIT)
         .await;
 
-    let remote = row_with(&f, REMOTE_HEADER);
     let here = row_with(&f, "PROJ ─");
-    assert!(remote < here, "audrey-app sorts before proj:\n{f}");
+    let divider = row_with(&f, DIVIDER);
+    let header = row_with(&f, MACHINE_HEADER);
+    assert!(here < divider, "this machine's projects come first:\n{f}");
+    assert_eq!(
+        header,
+        divider + 1,
+        "the header sits under its divider:\n{f}"
+    );
+    assert!(
+        !row(&f, header).contains('\u{f0ac}') && !row(&f, header).contains(DEVBOX),
+        "the header under a divider takes no mark:\n{f}"
+    );
     assert!(
         !row(&f, here).contains('\u{f0ac}'),
         "a project of this machine takes no mark:\n{f}"
     );
-    let main = row_with(&f, "  main");
     assert_eq!(
-        main,
-        remote + 1,
-        "the remote's workspace sits under it:\n{f}"
+        row_with(&f, "  main"),
+        here + 1,
+        "this machine's workspace sits under its own header:\n{f}"
     );
     assert!(
-        !row(&f, main).contains(DEVBOX),
-        "the mark is on the project row only:\n{f}"
+        row(&f, header + 1).contains("  main"),
+        "the machine's workspace sits under it:\n{f}"
+    );
+    assert!(
+        row(&f, divider - 1)
+            .trim_matches(|c| c == '|' || c == '│' || c == ' ')
+            .is_empty(),
+        "one blank before the divider:\n{f}"
     );
 
     let buf = local.buffer(&local.client);
-    let name = col_in(&buf, remote, "AUDREY-APP");
-    let globe = col_in(&buf, remote, "\u{f0ac}");
-    let y = remote as u16;
+    let y = divider as u16;
     let theme = Theme::domux();
-    let dim_text = color(theme, Role::DimText);
-    assert_eq!(buf[(name, y)].fg, dim_text, "{f}");
-    assert!(buf[(name, y)].modifier.contains(Modifier::BOLD), "{f}");
-    assert_eq!(globe, name + 11, "one blank after the name:\n{f}");
-    assert_eq!(
-        buf[(globe, y)].fg,
-        dim_text,
-        "the globe dims with the row:\n{f}"
-    );
-    // The globe takes one cell and one blank follows it.
-    let host = col_in(&buf, remote, "devbox");
+    let rule = col_in(&buf, divider, "──");
+    let globe = col_in(&buf, divider, "\u{f0ac}");
+    let host = col_in(&buf, divider, "devbox");
+    assert_eq!(globe, rule + 3, "{f}");
     assert_eq!(host, globe + 2, "{f}");
-    let ground = buf[(name, y)].bg;
+    assert_eq!(buf[(rule, y)].fg, color(theme, Role::Rule), "{f}");
+    assert_eq!(buf[(globe, y)].fg, color(theme, Role::DimText), "{f}");
+    assert_eq!(
+        buf[(host + 6 + 1, y)].fg,
+        color(theme, Role::Rule),
+        "a rule runs on after the host:\n{f}"
+    );
+    let ground = buf[(rule, y)].bg;
+    for x in rule..host + "devbox".len() as u16 {
+        assert!(
+            !buf[(x, y)].modifier.contains(Modifier::BOLD),
+            "column {x} of the divider is bold:\n{f}"
+        );
+        assert_eq!(buf[(x, y)].bg, ground, "column {x}:\n{f}");
+    }
     for x in host..host + "devbox".len() as u16 {
         assert_eq!(
             buf[(x, y)].fg,
             color(theme, Role::SoftText),
             "column {x}:\n{f}"
         );
-        assert_eq!(
-            buf[(x, y)].bg,
-            ground,
-            "column {x} has a ground of its own:\n{f}"
-        );
-        assert!(
-            !buf[(x, y)].modifier.contains(Modifier::BOLD),
-            "column {x} of the host is bold:\n{f}"
-        );
     }
 }
 
-/// A remote whose link is down keeps its rows where they were, and draws its header, its
+/// A machine that holds no project still has its divider, and the line under it says how to add
+/// one. The line takes no cursor, and a click on it or on the divider changes nothing.
+#[tokio::test]
+async fn a_machine_with_no_projects_draws_its_divider_and_how_to_add_one() {
+    let mut opts = HarnessOptions::new(Config::default(), 80, 24);
+    opts.seed = false;
+    let machine = Harness::start_with(opts).await;
+    let mut local = Harness::start(Config::default(), 120, 24).await;
+    local.link_to(&machine, DEVBOX).await;
+    local.api("sidebar.show", json!({})).await.unwrap();
+    let f = local
+        .wait_for(local.client.clone(), |f| f.contains(DIVIDER), WAIT)
+        .await;
+
+    let divider = row_with(&f, DIVIDER);
+    let add = row_with(&f, "domux project add devbox:");
+    assert_eq!(add, divider + 1, "{f}");
+    assert!(
+        row(&f, add).contains("domux project add devbox:<path>"),
+        "{f}"
+    );
+    let buf = local.buffer(&local.client);
+    let x = col_in(&buf, add, "domux");
+    assert_eq!(
+        buf[(x, add as u16)].fg,
+        color(Theme::domux(), Role::FaintText),
+        "the line is in the colour of the box's own empty state:\n{f}"
+    );
+
+    let before = local.model().client(&local.client).unwrap().clone();
+    for y in [divider, add] {
+        local
+            .mouse(local.client.clone(), MouseAction::Press, 5, y as u16, 1)
+            .await;
+        local
+            .mouse(local.client.clone(), MouseAction::Release, 5, y as u16, 1)
+            .await;
+    }
+    local.frame(local.client.clone()).await;
+    let after = local.model().client(&local.client).unwrap().clone();
+    assert_eq!(after.workspace, before.workspace, "{f}");
+    assert_eq!(after.focus, before.focus, "{f}");
+}
+
+/// Two machines each take a section, in order of host whatever order they were added in.
+#[tokio::test]
+async fn two_machines_draw_their_sections_in_order_of_host() {
+    let zbox = Harness::start(Config::default(), 80, 24).await;
+    let abox = Harness::start(Config::default(), 80, 24).await;
+    let mut local = Harness::start(Config::default(), 120, 24).await;
+    local.link_to(&zbox, "zbox").await;
+    local.link_to(&abox, "abox").await;
+    local.api("sidebar.show", json!({})).await.unwrap();
+    let f = local
+        .wait_for(
+            local.client.clone(),
+            |f| f.contains("\u{f0ac} abox ─") && f.contains("\u{f0ac} zbox ─"),
+            WAIT,
+        )
+        .await;
+
+    let a = row_with(&f, "\u{f0ac} abox ─");
+    let z = row_with(&f, "\u{f0ac} zbox ─");
+    let here = row_with(&f, "PROJ ─");
+    assert!(here < a && a < z, "{f}");
+    assert!(row(&f, a + 1).contains("PROJ ─"), "{f}");
+    assert!(row(&f, z + 1).contains("PROJ ─"), "{f}");
+}
+
+/// The switcher draws the same rows, so it draws the divider too, and its filter keeps the
+/// divider while a row under it is kept and drops it when none is.
+#[tokio::test]
+async fn the_switcher_draws_the_divider_and_its_filter_keeps_it_with_its_rows() {
+    let (mut local, _machine, _dir) = linked_to_devbox().await;
+    local.api("switcher.open", json!({})).await.unwrap();
+    let f = local
+        .wait_for(local.client.clone(), |f| f.contains(MACHINE_HEADER), WAIT)
+        .await;
+    assert_eq!(
+        row_with(&f, MACHINE_HEADER),
+        row_with(&f, DIVIDER) + 1,
+        "{f}"
+    );
+
+    local.type_text(local.client.clone(), "audrey").await;
+    let f = local
+        .wait_for(local.client.clone(), |f| !f.contains("PROJ ─"), WAIT)
+        .await;
+    assert_eq!(
+        row_with(&f, MACHINE_HEADER),
+        row_with(&f, DIVIDER) + 1,
+        "the divider stays over the row it kept:\n{f}"
+    );
+
+    for _ in 0.."audrey".len() {
+        local.key(local.client.clone(), "Backspace").await;
+    }
+    local.type_text(local.client.clone(), "proj").await;
+    let f = local
+        .wait_for(local.client.clone(), |f| !f.contains(MACHINE_HEADER), WAIT)
+        .await;
+    assert!(f.contains("PROJ ─"), "{f}");
+    assert!(
+        !f.contains(DIVIDER),
+        "a divider with nothing kept under it goes:\n{f}"
+    );
+}
+
+/// A machine whose link is down keeps its rows where they were, and draws its header, its
 /// workspaces and its agents one dimming step past the rest of the Navigator.
 #[tokio::test]
-async fn a_remote_that_is_down_draws_its_rows_dimmed_where_they_were() {
-    let (mut local, mut remote, _dir) = linked_to_devbox().await;
-    let pane = remote.focused_pane(remote.client.clone());
-    remote.report(pane, AgentKind::Claude, REMOTE_STARTS).await;
+async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
+    let (mut local, mut machine, _dir) = linked_to_devbox().await;
+    let pane = machine.focused_pane(machine.client.clone());
+    machine
+        .report(pane, AgentKind::Claude, MACHINE_STARTS)
+        .await;
     let client = client_with_colours(&mut local).await;
     let before = local
         .wait_for(client.clone(), |f| f.contains("└ claude"), WAIT)
         .await;
-    let header = row_with(&before, REMOTE_HEADER);
+    let header = row_with(&before, MACHINE_HEADER);
+    let divider = row_with(&before, DIVIDER);
     let agent = row_with(&before, "└ claude");
     let here = row_with(&before, "PROJ ─");
     let live = local.buffer(&client);
     assert_eq!(
         fg_of(&live, header, "AUDREY-APP"),
         fg_of(&live, here, "PROJ"),
-        "a live remote is drawn as a local project is:\n{before}"
+        "a live machine is drawn as a local project is:\n{before}"
     );
 
     local.links.refuse(
         DEVBOX,
         &["ssh: connect to host devbox port 22: Connection refused"],
     );
-    remote.stop().await;
+    machine.stop().await;
     wait_for_link(&mut local, "down").await;
     let after = local.frame(client.clone()).await;
 
-    assert_eq!(row_with(&after, REMOTE_HEADER), header, "{after}");
+    assert_eq!(row_with(&after, MACHINE_HEADER), header, "{after}");
+    assert_eq!(row_with(&after, DIVIDER), divider, "{after}");
     assert_eq!(row_with(&after, "└ claude"), agent, "{after}");
     assert_eq!(row_with(&after, "PROJ ─"), here, "{after}");
     let down = local.buffer(&client);
@@ -644,6 +771,16 @@ async fn a_remote_that_is_down_draws_its_rows_dimmed_where_they_were() {
         fg_of(&down, header, "AUDREY-APP"),
         one_more(fg_of(&down, here, "PROJ")),
         "the header:\n{after}"
+    );
+    assert_eq!(
+        fg_of(&down, divider, "devbox"),
+        one_more(fg_of(&live, divider, "devbox")),
+        "the divider's host:\n{after}"
+    );
+    assert_eq!(
+        fg_of(&down, divider, "\u{f0ac}"),
+        one_more(fg_of(&live, divider, "\u{f0ac}")),
+        "the divider's globe:\n{after}"
     );
     assert_eq!(
         fg_of(&down, header + 1, "main"),
@@ -662,46 +799,51 @@ async fn a_remote_that_is_down_draws_its_rows_dimmed_where_they_were() {
     );
 }
 
-/// A remote's agents are its own records, copied over the link, and each sits under the remote
+/// A machine's agents are its own records, copied over the link, and each sits under the machine
 /// workspace it runs in.
 #[tokio::test]
-async fn a_remote_agent_draws_under_its_workspace_in_the_navigator() {
-    let (mut local, mut remote, _dir) = linked_to_devbox().await;
-    let pane = remote.focused_pane(remote.client.clone());
+async fn a_machine_agent_draws_under_its_workspace_in_the_navigator() {
+    let (mut local, mut machine, _dir) = linked_to_devbox().await;
+    let pane = machine.focused_pane(machine.client.clone());
 
-    remote.report(pane, AgentKind::Claude, REMOTE_STARTS).await;
+    machine
+        .report(pane, AgentKind::Claude, MACHINE_STARTS)
+        .await;
 
     local.api("sidebar.show", json!({})).await.unwrap();
     let f = local
         .wait_for(local.client.clone(), |f| f.contains("└ claude"), WAIT)
         .await;
-    let header = row_with(&f, REMOTE_HEADER);
+    let header = row_with(&f, MACHINE_HEADER);
     let agent = row_with(&f, "└ claude");
-    assert_eq!(agent, header + 2, "under the remote's main:\n{f}");
+    assert_eq!(agent, header + 2, "under the machine's main:\n{f}");
     assert!(row(&f, agent - 1).contains("  main"), "{f}");
-    assert!(agent < row_with(&f, "PROJ ─"), "{f}");
+    assert!(
+        row_with(&f, "PROJ ─") < row_with(&f, DIVIDER),
+        "the machine's section comes after this machine's projects:\n{f}"
+    );
     let model = local.model();
     assert_eq!(model.agents.len(), 1);
-    assert_eq!(model.agents[0].remote.as_deref(), Some(DEVBOX));
+    assert_eq!(model.agents[0].machine.as_deref(), Some(DEVBOX));
 }
 
-/// The bar names a remote's place with the mark its header carries: the globe in `dim_text`, and
+/// The bar names a machine's place with the mark its header carries: the globe in `dim_text`, and
 /// the host in `soft_text` on the bar's own ground, not bold.
 #[tokio::test]
-async fn the_bar_names_a_remote_place_with_its_mark() {
-    let (mut local, _remote, _dir) = linked_to_devbox().await;
+async fn the_bar_names_a_machine_place_with_its_mark() {
+    let (mut local, _machine, _dir) = linked_to_devbox().await;
     let model = local.model();
-    let remote_ws = model
+    let machine_ws = model
         .projects
         .iter()
-        .find(|p| p.remote.as_deref() == Some(DEVBOX))
+        .find(|p| p.machine.as_deref() == Some(DEVBOX))
         .unwrap()
         .workspaces[0]
         .id
         .clone();
 
     local
-        .api("workspace.focus", json!({"workspace": remote_ws}))
+        .api("workspace.focus", json!({"workspace": machine_ws}))
         .await
         .unwrap();
 

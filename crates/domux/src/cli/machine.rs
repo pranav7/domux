@@ -1,81 +1,81 @@
-//! `remote ...`: the machines this domux reaches over ssh (decision 0069). `add` checks the
-//! remote from here before it records anything: it runs the link's own ssh command, so what ssh
-//! prints reaches the terminal as it happens, and reads the remote's hello. When the remote has
+//! `machine ...`: the machines this domux reaches over ssh (decision 0069). `add` checks the
+//! machine from here before it records anything: it runs the link's own ssh command, so what ssh
+//! prints reaches the terminal as it happens, and reads the machine's hello. When the machine has
 //! no domux this build can link to, it prints the install line and runs it only after a yes.
-//! The rest is one `remote.*` call each.
+//! The rest is one `machine.*` call each.
 
 use super::server::ssh_program;
 use super::{call, call_as, print_line};
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use domux_core::api::RemoteInfo;
-use domux_core::model::remote::Remote;
-use domux_core::names::{BIN_NAME, PRODUCT_NAME};
-use domux_core::remote::wire::{
-    encode, frame_head, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder,
+use domux_core::api::MachineInfo;
+use domux_core::machine::wire::{
+    encode, frame_head, json_error_head, Frame, FromLocal, FromMachine, LinkDecoder,
 };
-use domux_core::remote::wire::{LinkHello, LINK_VERSION};
-use domux_core::remote::{
+use domux_core::machine::wire::{LinkHello, LINK_VERSION};
+use domux_core::machine::{
     install_line, printed_before_link, validate_host, version_mismatch, LinkState, DEFAULT_COMMAND,
     FALLBACK_COMMAND,
 };
+use domux_core::model::machine::Machine;
+use domux_core::names::{BIN_NAME, PRODUCT_NAME};
 use domux_core::text::projects_phrase;
-use domux_server::remote::spawn::SshSpawner;
+use domux_server::machine::spawn::SshSpawner;
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Args)]
-pub struct RemoteCmd {
+pub struct MachineCmd {
     #[command(subcommand)]
-    pub action: RemoteAction,
+    pub action: MachineAction,
 }
 
 #[derive(Subcommand)]
-pub enum RemoteAction {
+pub enum MachineAction {
     /// Check a machine over ssh, offer to install domux there when it has none this build can
     /// link to, and record it
     Add {
         /// The ssh host, as you give it to ssh
         host: String,
     },
-    /// List the remotes: host, state, projects
+    /// List the machines: host, state, projects
     List {
         /// Print the API result rather than the rows
         #[arg(long)]
         json: bool,
     },
-    /// Connect to a remote now rather than at the next retry
+    /// Connect to a machine now rather than at the next retry
     Connect {
-        /// The ssh host the remote was added with
+        /// The ssh host the machine was added with
         host: String,
     },
-    /// Forget a remote and its projects. Nothing on the remote changes
+    /// Forget a machine and its projects. Nothing on the machine changes
     Remove {
-        /// The ssh host the remote was added with
+        /// The ssh host the machine was added with
         host: String,
     },
 }
 
-pub async fn run(cmd: RemoteCmd) -> anyhow::Result<()> {
+pub async fn run(cmd: MachineCmd) -> anyhow::Result<()> {
     match cmd.action {
-        RemoteAction::Add { host } => add(&host).await,
-        RemoteAction::List { json } => list(json).await,
-        RemoteAction::Connect { host } => {
-            call("remote.connect", json!({ "host": host })).await?;
+        MachineAction::Add { host } => add(&host).await,
+        MachineAction::List { json } => list(json).await,
+        MachineAction::Connect { host } => {
+            call("machine.connect", json!({ "host": host })).await?;
             eprintln!("{host} is live");
             Ok(())
         }
-        RemoteAction::Remove { host } => {
-            call("remote.remove", json!({ "host": host })).await?;
+        MachineAction::Remove { host } => {
+            call("machine.remove", json!({ "host": host })).await?;
             eprintln!("Removed {host}");
             Ok(())
         }
     }
 }
 
-/// What one check found on the remote.
+/// What one check found on the machine.
 #[derive(Debug, PartialEq)]
 pub enum Diagnosis {
     /// A domux that speaks this build's link version.
@@ -103,11 +103,11 @@ pub fn diagnose(exit: Option<i32>, hello: Option<LinkHello>) -> Diagnosis {
     }
 }
 
-/// Runs the link's ssh command once in the foreground, with `command` as the remote's
-/// command, writes this build's hello, reads the remote's, and ends ssh. ssh's stderr is the
+/// Runs the link's ssh command once in the foreground, with `command` as the machine's
+/// command, writes this build's hello, reads the machine's, and ends ssh. ssh's stderr is the
 /// terminal's, so its lines and any prompt reach the user as they happen.
 pub async fn check(host: &str, command: &str) -> anyhow::Result<Diagnosis> {
-    let remote = Remote {
+    let machine = Machine {
         host: host.to_string(),
         command: command.to_string(),
         ids: Default::default(),
@@ -116,14 +116,14 @@ pub async fn check(host: &str, command: &str) -> anyhow::Result<Diagnosis> {
         program: ssh_program(),
     };
     let mut child = ssh
-        .command(&remote, false)
+        .command(&machine, false)
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("{} could not be run", ssh.program.display()))?;
     let missing = || anyhow::anyhow!("ssh was started without its pipes");
     let mut stdin = child.stdin.take().ok_or_else(missing)?;
     let mut stdout = child.stdout.take().ok_or_else(missing)?;
-    // A remote with no domux can end before it reads anything, so a hello it never read is
+    // A machine with no domux can end before it reads anything, so a hello it never read is
     // not a failure here: the exit says what happened.
     let hello = encode(&FromLocal::Hello(LinkHello::ours()))?;
     let _ = stdin.write_all(&hello).await;
@@ -143,7 +143,7 @@ pub async fn check(host: &str, command: &str) -> anyhow::Result<Diagnosis> {
     Ok(diagnose(status.code(), hello))
 }
 
-/// The first frame from the remote, which has to be its hello, or `None` when ssh's stdout
+/// The first frame from the machine, which has to be its hello, or `None` when ssh's stdout
 /// ended before a whole frame came.
 async fn read_hello(
     host: &str,
@@ -158,8 +158,8 @@ async fn read_hello(
         };
         match decoder.next_frame() {
             Ok(Some((kind, body))) => {
-                return match FromRemote::from_frame(kind, &body) {
-                    Ok(Some(FromRemote::Hello(hello))) => Ok(Some(hello)),
+                return match FromMachine::from_frame(kind, &body) {
+                    Ok(Some(FromMachine::Hello(hello))) => Ok(Some(hello)),
                     Ok(_) => Err(not_a_link(&"it did not start with a hello")),
                     Err(e) => Err(not_a_link(&e)),
                 };
@@ -188,7 +188,7 @@ async fn read_hello(
     }
 }
 
-/// The commands a check tries, in order: the one the remote is recorded with, when it is, then
+/// The commands a check tries, in order: the one the machine is recorded with, when it is, then
 /// `domux`, then the install directory's binary, which is what a non-interactive ssh shell
 /// without it on its `PATH` needs. Each is tried once.
 fn commands_to_check(recorded: Option<&str>) -> Vec<String> {
@@ -204,9 +204,9 @@ fn commands_to_check(recorded: Option<&str>) -> Vec<String> {
     commands
 }
 
-/// Checks the remote with each of `commands_to_check` until one finds a domux this build can
+/// Checks the machine with each of `commands_to_check` until one finds a domux this build can
 /// link to, or one this build has to catch up with, or ssh fails. The recorded command goes
-/// first, so a remote recorded with the install directory's binary is not told to add itself
+/// first, so a machine's recorded with the install directory's binary is not told to add itself
 /// again once `domux` is on its `PATH` too. Answers the command that decided and what it
 /// found, or the first command's answer when none found anything better.
 async fn check_both(host: &str, recorded: Option<&str>) -> anyhow::Result<(String, Diagnosis)> {
@@ -221,7 +221,7 @@ async fn check_both(host: &str, recorded: Option<&str>) -> anyhow::Result<(Strin
     first.ok_or_else(|| anyhow::anyhow!("no command to check {host} with"))
 }
 
-/// A remote whose hello names this build's version and an older link version: the binary there
+/// A machine whose hello names this build's version and an older link version: the binary there
 /// is this build already, and the server running there predates it. An install changes nothing
 /// for it; an upgrade of that server does.
 fn stale_server(theirs: &LinkHello) -> bool {
@@ -236,14 +236,14 @@ fn upgrade_the_server(host: &str) -> String {
     )
 }
 
-/// `remote add <host>`: checks the remote, offers the install when it needs one, and records
+/// `machine add <host>`: checks the machine, offers the install when it needs one, and records
 /// it. A host already recorded is connected instead, so the version sentence's advice to run
-/// `remote add` works for a remote that is too old.
+/// `machine add` works for a machine that is too old.
 async fn add(host: &str) -> anyhow::Result<()> {
     validate_host(host).map_err(|e| anyhow::anyhow!(e))?;
     // Asked first, so a server that is not running is said before ssh runs.
-    let remotes: Vec<RemoteInfo> = call_as("remote.list", json!({})).await?;
-    let recorded = remotes
+    let machines: Vec<MachineInfo> = call_as("machine.list", json!({})).await?;
+    let recorded = machines
         .iter()
         .find(|r| r.host == host)
         .map(|r| r.command.clone());
@@ -276,14 +276,14 @@ async fn add(host: &str) -> anyhow::Result<()> {
     }
 
     if let Some(recorded) = recorded {
-        // The link runs the recorded command, and nothing changes it but adding the remote
+        // The link runs the recorded command, and nothing changes it but adding the machine
         // again.
         if recorded != command {
             anyhow::bail!(
-                "{host} is recorded with {recorded}, and {command} is the one that answers there now; run {BIN_NAME} remote remove {host} and then {BIN_NAME} remote add {host}"
+                "{host} is recorded with {recorded}, and {command} is the one that answers there now; run {BIN_NAME} machine remove {host} and then {BIN_NAME} machine add {host}"
             );
         }
-        call("remote.connect", json!({ "host": host })).await?;
+        call("machine.connect", json!({ "host": host })).await?;
         eprintln!("{host} is live");
         return Ok(());
     }
@@ -292,7 +292,7 @@ async fn add(host: &str) -> anyhow::Result<()> {
     } else {
         json!({ "host": host, "command": command })
     };
-    let added: RemoteInfo = call_as("remote.add", params).await?;
+    let added: MachineInfo = call_as("machine.add", params).await?;
     eprintln!("Added {host}: {}", projects_phrase(added.projects));
     Ok(())
 }
@@ -307,7 +307,7 @@ async fn offer_install(host: &str) -> anyhow::Result<()> {
     ))?;
     print_line(&line)?;
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!("Run it on {host}, then run {BIN_NAME} remote add {host} again.");
+        anyhow::bail!("Run it on {host}, then run {BIN_NAME} machine add {host} again.");
     }
     eprint!("Install it now? [y/N] ");
     std::io::stderr().flush().context("write to stderr")?;
@@ -334,31 +334,31 @@ async fn offer_install(host: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `remote list`: one row per remote, and under a remote that is down the last line ssh
-/// printed, or the reason the link ended. Under a live remote, the reason its copy stopped
+/// `machine list`: one row per machine, and under a machine that is down the last line ssh
+/// printed, or the reason the link ended. Under a live machine, the reason its copy stopped
 /// following it, when a tree could not be read.
 async fn list(as_json: bool) -> anyhow::Result<()> {
     if as_json {
-        let remotes = call("remote.list", json!({})).await?;
-        return print_line(&serde_json::to_string_pretty(&remotes)?);
+        let machines = call("machine.list", json!({})).await?;
+        return print_line(&serde_json::to_string_pretty(&machines)?);
     }
-    let remotes: Vec<RemoteInfo> = call_as("remote.list", json!({})).await?;
-    for line in rows(&remotes) {
+    let machines: Vec<MachineInfo> = call_as("machine.list", json!({})).await?;
+    for line in rows(&machines) {
         print_line(&line)?;
     }
     Ok(())
 }
 
-/// The rows of `remote list`, with the host and state columns as wide as their widest entry.
-fn rows(remotes: &[RemoteInfo]) -> Vec<String> {
-    let host_width = remotes.iter().map(|r| r.host.len()).max().unwrap_or(0);
-    let state_width = remotes
+/// The rows of `machine list`, with the host and state columns as wide as their widest entry.
+fn rows(machines: &[MachineInfo]) -> Vec<String> {
+    let host_width = machines.iter().map(|r| r.host.len()).max().unwrap_or(0);
+    let state_width = machines
         .iter()
         .map(|r| state_word(r.state).len())
         .max()
         .unwrap_or(0);
     let mut lines = Vec::new();
-    for r in remotes {
+    for r in machines {
         let row = format!(
             "{:<host_width$}  {:<state_width$}  {}",
             r.host,
@@ -366,7 +366,7 @@ fn rows(remotes: &[RemoteInfo]) -> Vec<String> {
             projects_phrase(r.projects)
         );
         lines.push(row);
-        // A connecting remote's line is ssh's progress, which the next state replaces.
+        // A connecting machine's line is ssh's progress, which the next state replaces.
         if let (LinkState::Down | LinkState::Live, Some(last)) = (r.state, &r.last_line) {
             lines.push(format!("  {last}"));
         }
@@ -431,7 +431,7 @@ mod tests {
         );
     }
 
-    /// The binary on the remote is this build, so the install would change nothing: the
+    /// The binary on the machine is this build, so the install would change nothing: the
     /// server running there is older, and an upgrade is the advice.
     #[test]
     fn a_too_old_link_from_this_build_s_version_is_a_stale_server() {
@@ -505,8 +505,8 @@ mod tests {
         }
     }
 
-    fn info(host: &str, state: LinkState, last_line: Option<&str>, projects: usize) -> RemoteInfo {
-        RemoteInfo {
+    fn info(host: &str, state: LinkState, last_line: Option<&str>, projects: usize) -> MachineInfo {
+        MachineInfo {
             host: host.to_string(),
             command: DEFAULT_COMMAND.to_string(),
             state,
@@ -516,8 +516,8 @@ mod tests {
     }
 
     #[test]
-    fn rows_line_up_and_a_down_remote_says_why_under_its_row() {
-        let remotes = [
+    fn rows_line_up_and_a_down_machine_says_why_under_its_row() {
+        let machines = [
             info("devbox", LinkState::Live, None, 3),
             info(
                 "gpu",
@@ -533,7 +533,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            rows(&remotes),
+            rows(&machines),
             [
                 "devbox    live        3 projects",
                 "gpu       down        1 project",
@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_remote_whose_tree_could_not_be_read_says_so_under_its_row() {
+    fn a_live_machine_whose_tree_could_not_be_read_says_so_under_its_row() {
         let sentence = "devbox sent its projects in a form this domux cannot read; run the same domux version on both machines";
         assert_eq!(
             rows(&[info("devbox", LinkState::Live, Some(sentence), 2)]),
@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn a_down_remote_with_no_line_has_no_line_under_it() {
+    fn a_down_machine_with_no_line_has_no_line_under_it() {
         assert_eq!(
             rows(&[info("devbox", LinkState::Down, None, 2)]),
             ["devbox  down  2 projects"]

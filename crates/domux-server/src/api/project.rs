@@ -4,6 +4,7 @@ use super::{ok, Ctx};
 use crate::core::CoreJob;
 use domux_core::api::{
     Ack, ApiError, ProjectAddParams, ProjectAdded, ProjectInfo, ProjectRemoveParams,
+    ProjectRenameParams,
 };
 use domux_core::ids::{AgentId, ProjectId, WorkspaceId};
 use domux_core::model::{ConfirmKind, Focus, Overlay, Project, ProjectKind, RegionKind};
@@ -40,7 +41,7 @@ pub fn list(ctx: &mut Ctx, _p: domux_core::api::NoParams) -> Result<Value, ApiEr
             kind: kind_word(&p.kind).to_string(),
             default_branch: default_branch_of(&p.kind),
             workspaces: p.workspaces.len(),
-            remote: p.remote.clone(),
+            machine: p.machine.clone(),
         })
         .collect();
     ok(projects)
@@ -55,17 +56,14 @@ pub fn list(ctx: &mut Ctx, _p: domux_core::api::NoParams) -> Result<Value, ApiEr
 /// core task, which is also where a path that is already registered is recognised, because
 /// only the job knows the canonical path.
 ///
-/// A relative path is refused before anything is queued. The server's directory is wherever
-/// the command that started it was typed, so reading `.` against it answered for a folder the
-/// caller never named, with no error to say so (decision record 0041). The CLI makes what a
-/// person types full before it sends it; this is the guard for every other caller.
+/// A path is made full before anything is queued (`full_path`), so the job reads the folder the
+/// caller meant and the registered root is a full path.
+///
+/// `machine` never reaches this handler: `forward::route` sends a call that names a machine to
+/// that machine's handler, without the field.
 pub fn add(ctx: &mut Ctx, p: ProjectAddParams) -> Result<Value, ApiError> {
-    if let Some(refusal) = not_a_full_path(&p.path) {
-        return Err(ApiError::invalid_params(refusal));
-    }
-    ctx.jobs.push(CoreJob::ReadProject {
-        path: p.path.clone(),
-    });
+    let path = full_path(&p.path, &ctx.deps.home).map_err(ApiError::invalid_params)?;
+    ctx.jobs.push(CoreJob::ReadProject { path });
     ctx.defer_reply = true;
     // Discarded: `defer_reply` means the job's answer is the caller's answer. A key press
     // has no caller waiting, and reads this as "the key did what it says", which is true -
@@ -73,30 +71,42 @@ pub fn add(ctx: &mut Ctx, p: ProjectAddParams) -> Result<Value, ApiError> {
     ok(Ack { ok: true })
 }
 
-/// Why `path` is not a full path, as the sentence the caller is told, or `None` when it is one.
+/// `path` as the full path `project.add` reads, or the sentence the caller is told when it
+/// cannot be made one.
 ///
-/// Three sentences, because a path can fail to be full in three ways that each need their own
+/// `~` alone and `~/...` are read against `home`, the home of the user the server runs as,
+/// which is what every shell means by them (decision 0072). A laptop that registers a folder on
+/// a machine does not know the machine's home, and this is how the machine reads it.
+///
+/// Three refusals, because a path can fail to be full in three ways that each need their own
 /// advice. A blank path is no path at all, and calling it relative printed a sentence that
-/// started with a space. A path that starts with `~` was written for a shell, which expands it
-/// before any command sees it; a key binding and `domux api` send it as written, and the server
-/// expands nothing, so the problem is the `~` and not which directory it was typed in.
-fn not_a_full_path(path: &str) -> Option<String> {
+/// started with a space. `~name` is another user's home in a shell, which the server does not
+/// guess at. A relative path is refused rather than read against the server's own directory,
+/// which is wherever the command that started it was typed (decision 0041). The CLI makes what
+/// a person types full before it sends it; this is the guard for every other caller.
+fn full_path(path: &str, home: &Path) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
-        return Some(
+        return Err(
             "project.add needs a path; give the full path of the folder to register".to_string(),
         );
     }
+    if path == "~" {
+        return Ok(home.to_path_buf());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return Ok(home.join(rest));
+    }
     if path.starts_with('~') {
-        return Some(format!(
-            "{path} starts with ~, which only a shell expands; give the full path, with the home directory written out"
+        return Err(format!(
+            "{path} starts with ~ and a name, which the server does not expand; write ~/ for its home, or give the full path"
         ));
     }
     if !Path::new(path).is_absolute() {
-        return Some(format!(
+        return Err(format!(
             "{path} is a relative path, and the server cannot tell which directory it was typed in; give the full path"
         ));
     }
-    None
+    Ok(PathBuf::from(path))
 }
 
 /// `1 workspace` or `2 workspaces`, so the question a reader is asked reads as a sentence.
@@ -119,6 +129,34 @@ fn record_phrase(name: &str, workspaces: usize) -> String {
         "the record of {name} and its {}",
         workspaces_phrase(workspaces)
     )
+}
+
+/// The refusal for a `project.remove` that names no project from outside a Projects box.
+pub const REMOVE_NAMES_NONE: &str = "name a project to remove, or pass --all to remove every one";
+
+/// The refusal for a `project.rename` that names no project from outside a Projects box.
+pub const RENAME_NAMES_NONE: &str = "name a project to rename";
+
+/// Gives a project a name of its own, which the Navigator, `project.list` and the resolver use
+/// from then on (decision 0072). A blank name gives the project back its folder's name.
+///
+/// No name at all opens the name box, the way `workspace.rename` does, on the project named
+/// or, with none named, on the project of the row under the cursor. That is `N` in the
+/// Navigator. A shell has no cursor, so one that names no project is refused.
+pub fn rename(ctx: &mut Ctx, p: ProjectRenameParams) -> Result<Value, ApiError> {
+    let project = ctx.project_param_or_cursor(p.project.as_deref(), RENAME_NAMES_NONE)?;
+    let Some(name) = p.name else {
+        let current = ctx
+            .model
+            .project(&project)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        return super::workspace::open_name_box(ctx, Overlay::NameProject(project), current);
+    };
+    let events = ctx.model.rename_project(&project, &name)?;
+    ctx.events.extend(events);
+    ctx.view_dirty = true;
+    ok(Ack { ok: true })
 }
 
 /// The words `project.remove` asks its question in, on either surface.
@@ -149,14 +187,11 @@ pub fn remove(ctx: &mut Ctx, p: ProjectRemoveParams) -> Result<Value, ApiError> 
     if p.all {
         return remove_all(ctx, p.yes);
     }
-    let project = match p.project.as_deref() {
-        Some(target) => ctx.resolve_project_param(target)?,
-        // `X` in the Projects box (interface spec 7.3). The cursor is the only target a key
-        // carries, and it is a target the reader can see, because the fill is on the row it
-        // names. Anywhere else a removal that names nothing stays a mistake rather than
-        // becoming a removal of whichever project the caller happened to be in.
-        None => ctx.project_of_cursor()?,
-    };
+    // With none named, `X` in the Projects box (interface spec 7.3). The cursor is the only
+    // target a key carries, and it is a target the reader can see, because the fill is on the
+    // row it names. Anywhere else a removal that names nothing stays a mistake rather than
+    // becoming a removal of whichever project the caller happened to be in.
+    let project = ctx.project_param_or_cursor(p.project.as_deref(), REMOVE_NAMES_NONE)?;
     // Unreachable: both arms above answer with the id of a project the model holds, and
     // nothing runs between the two. Kept because the alternative is an `expect` in a
     // destructive handler, and written out rather than left silent so the next reader can
@@ -251,8 +286,8 @@ fn removes_everything(names: &[String]) -> String {
 }
 
 /// Lets every project on this machine go at once: the way back to an empty domux without
-/// deleting the state file by hand. A remote's projects stay until you remove the remote: they
-/// are the remote's, and the next tree would put them back (decision 0069).
+/// deleting the state file by hand. A machine's projects stay until you remove the machine: they
+/// are the machine's, and the next tree would put them back (decision 0069).
 ///
 /// It removes records and never files, exactly as removing one project does. What is left is
 /// a server with no workspace, which is a state the screen already has words for: the
@@ -312,9 +347,9 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
     ok(Ack { ok: true })
 }
 
-/// The projects this machine holds, without the copies of its remotes.
+/// The projects this machine holds, without the copies of its machines.
 fn own_projects<'a>(ctx: &'a Ctx) -> impl Iterator<Item = &'a domux_core::model::Project> {
-    ctx.model.projects.iter().filter(|p| p.remote.is_none())
+    ctx.model.projects.iter().filter(|p| p.machine.is_none())
 }
 
 /// Leaves no client pointing at a workspace that is gone: the one it is in, and the one its
@@ -332,7 +367,7 @@ fn own_projects<'a>(ctx: &'a Ctx) -> impl Iterator<Item = &'a domux_core::model:
 /// on the workspace the client is in, which is what the box shows when nobody has moved the
 /// cursor (domain model, section 3.3).
 ///
-/// A tree from a remote can also take a tab from a workspace that stands (decision 0069). A
+/// A tree from a machine can also take a tab from a workspace that stands (decision 0069). A
 /// client on such a tab moves to that workspace's remembered tab, or its first, and to the
 /// first tab anywhere when the workspace has none.
 ///
@@ -419,5 +454,68 @@ impl Ctx<'_> {
     /// the handler's way in, beside `resolve_tab_param` and `resolve_pane_param`.
     pub fn resolve_project_param(&self, target: &str) -> Result<ProjectId, ApiError> {
         self.model.resolve_project(target)
+    }
+
+    /// The project `target` names, or with none named the project of the row under the cursor
+    /// (`project_of_cursor`), whose `refusal` a caller with no cursor is told.
+    pub fn project_param_or_cursor(
+        &self,
+        target: Option<&str>,
+        refusal: &str,
+    ) -> Result<ProjectId, ApiError> {
+        match target {
+            Some(target) => self.resolve_project_param(target),
+            None => self.project_of_cursor(refusal),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::full_path;
+    use std::path::{Path, PathBuf};
+
+    const HOME: &str = "/home/me";
+
+    #[test]
+    fn full_path_reads_a_lone_tilde_as_the_home() {
+        assert_eq!(full_path("~", Path::new(HOME)), Ok(PathBuf::from(HOME)));
+    }
+
+    #[test]
+    fn full_path_reads_tilde_slash_against_the_home() {
+        assert_eq!(
+            full_path("~/code/app", Path::new(HOME)),
+            Ok(PathBuf::from("/home/me/code/app"))
+        );
+    }
+
+    #[test]
+    fn full_path_keeps_a_full_path_as_it_is() {
+        assert_eq!(
+            full_path("/srv/app", Path::new(HOME)),
+            Ok(PathBuf::from("/srv/app"))
+        );
+    }
+
+    #[test]
+    fn full_path_refuses_tilde_and_a_name() {
+        assert!(full_path("~me/app", Path::new(HOME))
+            .unwrap_err()
+            .starts_with("~me/app starts with ~ and a name"));
+    }
+
+    #[test]
+    fn full_path_refuses_a_relative_path() {
+        assert!(full_path("code/app", Path::new(HOME))
+            .unwrap_err()
+            .starts_with("code/app is a relative path"));
+    }
+
+    #[test]
+    fn full_path_refuses_a_blank_path() {
+        assert!(full_path(" ", Path::new(HOME))
+            .unwrap_err()
+            .starts_with("project.add needs a path"));
     }
 }

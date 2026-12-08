@@ -1,18 +1,18 @@
-//! The local side of a link (decision 0069): connecting to each remote, what its frames do to
-//! the copy, the calls this server sends over it, the input held behind them, and the remote
+//! The local side of a link (decision 0069): connecting to each machine, what its frames do to
+//! the copy, the calls this server sends over it, the input held behind them, and the machine
 //! panes it watches. The state is the core's; this is the part of `impl Core` that keeps it.
 
 use super::*;
 
 impl Core {
-    /// Every remote whose link is down and due, and every remote not tried since this server
+    /// Every machine whose link is down and due, and every machine not tried since this server
     /// started, connects in the background. The copy from the state file is on screen from
     /// the start, before any link is live (decision 0069).
     pub(super) fn connect_due_links(&mut self) {
         let now = self.deps.clock.now();
         let due: Vec<String> = self
             .model
-            .remotes
+            .machines
             .iter()
             .map(|r| r.host.clone())
             .filter(|host| match self.links.runtimes.get(host) {
@@ -48,8 +48,8 @@ impl Core {
                 let _ = waiter.tx.send(Response::err(waiter.id, error));
             }
         };
-        let Some(remote) = self.model.remote(host).cloned() else {
-            refuse(waiter, domux_core::model::remote::not_a_remote(host));
+        let Some(machine) = self.model.machine(host).cloned() else {
+            refuse(waiter, domux_core::model::machine::not_a_machine(host));
             return;
         };
         if self.upgrade.is_some() {
@@ -68,7 +68,7 @@ impl Core {
                     FirstTree::Waiting => runtime.waiters.extend(waiter),
                     FirstTree::Read => {
                         if let Some(waiter) = waiter {
-                            self.answer_with_remote(waiter, host);
+                            self.answer_with_machine(waiter, host);
                         }
                     }
                     FirstTree::Unreadable => {
@@ -93,15 +93,15 @@ impl Core {
         runtime.foreground = foreground;
         runtime.next_at = None;
         runtime.waiters.extend(waiter);
-        self.pending_events.push(Event::RemoteState {
-            remote: host.to_string(),
+        self.pending_events.push(Event::MachineState {
+            machine: host.to_string(),
             state: LinkState::Connecting,
         });
         self.view_dirty = true;
-        match self.deps.links.spawn(&remote, !foreground) {
+        match self.deps.links.spawn(&machine, !foreground) {
             Ok(transport) => {
-                let (tx, rx) = mpsc::channel(crate::remote::LINK_QUEUE);
-                let task = tokio::spawn(crate::remote::run(
+                let (tx, rx) = mpsc::channel(crate::machine::LINK_QUEUE);
+                let task = tokio::spawn(crate::machine::run(
                     host.to_string(),
                     attempt,
                     transport,
@@ -116,21 +116,21 @@ impl Core {
         }
     }
 
-    /// Answers a call with the remote as `remote.list` reports it.
-    pub(super) fn answer_with_remote(&self, waiter: JobReply, host: &str) {
-        let response = match api::remote::info(&self.model, &self.links, host) {
+    /// Answers a call with the machine as `machine.list` reports it.
+    pub(super) fn answer_with_machine(&self, waiter: JobReply, host: &str) {
+        let response = match api::machine::info(&self.model, &self.links, host) {
             Some(info) => match serde_json::to_value(info) {
                 Ok(value) => Response::ok(waiter.id, value),
                 Err(e) => Response::err(waiter.id, ApiError::internal(e.to_string())),
             },
-            None => Response::err(waiter.id, domux_core::model::remote::not_a_remote(host)),
+            None => Response::err(waiter.id, domux_core::model::machine::not_a_machine(host)),
         };
         let _ = waiter.tx.send(response);
     }
 
     /// A line ssh printed. It is kept as the reason a failure gives, and a foreground attempt
-    /// shows it as a toast while it connects. A background attempt shows nothing, so a machine
-    /// that is asleep does not toast on every retry.
+    /// shows it as a toast while it connects, after the host. A background attempt shows
+    /// nothing, so a machine that is asleep does not toast on every retry.
     pub(super) fn link_line(&mut self, host: &str, attempt: u64, line: String) {
         let now = self.deps.clock.now();
         let Some(runtime) = self.links.current(host, attempt) else {
@@ -139,14 +139,14 @@ impl Core {
         let toast = runtime.foreground && runtime.state == LinkState::Connecting;
         runtime.last_line = Some(line.clone());
         if toast {
-            self.toast = Some(crate::toast::Toast::new(format!("{host}: {line}"), now));
+            self.toast = Some(crate::toast::Toast::new(with_host(host, &line), now));
             self.view_dirty = true;
         }
     }
 
-    /// The remote said a hello this build reads: the link is live and the remote is told the
+    /// The machine said a hello this build reads: the link is live and the machine is told the
     /// colours of the terminal used last. The callers waiting on the connect are answered with
-    /// the first tree, which the remote sends next, so the answer counts its projects.
+    /// the first tree, which the machine sends next, so the answer counts its projects.
     pub(super) fn link_opened(&mut self, host: &str, attempt: u64, hello: &LinkHello) {
         let now = self.deps.clock.now();
         let colours = self
@@ -163,7 +163,8 @@ impl Core {
             hello.version
         );
         runtime.state = LinkState::Live;
-        // `failures` stays until the link has stayed live (`link_ended`): a remote that says
+        runtime.hello = Some(hello.clone());
+        // `failures` stays until the link has stayed live (`link_ended`): a machine that says
         // hello and fails at once must not be tried again on every tick.
         runtime.live_since = None;
         runtime.tree_unreadable = false;
@@ -176,8 +177,8 @@ impl Core {
             let _ = tx.try_send(FromLocal::Colours(colours));
         }
         let foreground = runtime.foreground;
-        self.pending_events.push(Event::RemoteState {
-            remote: host.to_string(),
+        self.pending_events.push(Event::MachineState {
+            machine: host.to_string(),
             state: LinkState::Live,
         });
         if foreground {
@@ -190,7 +191,7 @@ impl Core {
     }
 
     /// Tells every live link the colours a client's terminal answered with, so a program on a
-    /// remote that asks for them gets this machine's (decision 0069). A client whose terminal
+    /// machine that asks for them gets this machine's (decision 0069). A client whose terminal
     /// has not answered yet has nothing to say.
     pub(super) fn colours_to_links(&self, colours: &domux_core::theme::TerminalColors) {
         if *colours == domux_core::theme::TerminalColors::default() {
@@ -207,7 +208,7 @@ impl Core {
     }
 
     /// A message from a live link.
-    pub(super) fn link_in(&mut self, host: &str, attempt: u64, msg: FromRemote) {
+    pub(super) fn link_in(&mut self, host: &str, attempt: u64, msg: FromMachine) {
         let live = self
             .links
             .current(host, attempt)
@@ -216,7 +217,7 @@ impl Core {
             return;
         }
         match msg {
-            FromRemote::Tree(tree) => {
+            FromMachine::Tree(tree) => {
                 let taken = self
                     .links
                     .current(host, attempt)
@@ -226,18 +227,18 @@ impl Core {
                 }
                 self.answer_waiters(host, attempt);
             }
-            FromRemote::Screen { pane, bytes } => self.remote_screen(host, &pane, &bytes),
-            FromRemote::Output { pane, bytes } => self.remote_output(host, &pane, &bytes),
-            FromRemote::FocusRequest(request) => self.remote_focus_request(host, &request),
-            FromRemote::Reply(reply) => self.remote_reply(host, reply),
+            FromMachine::Screen { pane, bytes } => self.machine_screen(host, &pane, &bytes),
+            FromMachine::Output { pane, bytes } => self.machine_output(host, &pane, &bytes),
+            FromMachine::FocusRequest(request) => self.machine_focus_request(host, &request),
+            FromMachine::Reply(reply) => self.machine_reply(host, reply),
             // A second hello says nothing new.
-            FromRemote::Hello(_) => {}
+            FromMachine::Hello(_) => {}
         }
     }
 
     /// The local id of the pane `host` calls `theirs`, while this server's link to `host`
     /// watches it. A message about any other pane is late, and is dropped.
-    pub(super) fn watched_remote_pane(&self, host: &str, theirs: &str) -> Option<PaneId> {
+    pub(super) fn watched_machine_pane(&self, host: &str, theirs: &str) -> Option<PaneId> {
         let pane = PaneId(self.model.local_id(host, theirs)?);
         let runtime = self.links.runtimes.get(host)?;
         runtime.watched.contains_key(&pane).then_some(pane)
@@ -245,8 +246,8 @@ impl Core {
 
     /// A watched pane's screen: it replaces whatever this server drew for the pane, in a fresh
     /// emulator at the pane's size, and the output that follows is fed on top of it.
-    pub(super) fn remote_screen(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
-        let Some(pane) = self.watched_remote_pane(host, theirs) else {
+    pub(super) fn machine_screen(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
+        let Some(pane) = self.watched_machine_pane(host, theirs) else {
             return;
         };
         let (fg, bg) = self.default_colors();
@@ -271,8 +272,8 @@ impl Core {
 
     /// A watched pane's output, fed to this server's emulator as a local pane's is. Output that
     /// arrives before the pane's screen is dropped, because the screen holds it.
-    pub(super) fn remote_output(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
-        let Some(pane) = self.watched_remote_pane(host, theirs) else {
+    pub(super) fn machine_output(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
+        let Some(pane) = self.watched_machine_pane(host, theirs) else {
             return;
         };
         let (bell, clipboard) = match self.panes.get_mut(&pane) {
@@ -285,7 +286,7 @@ impl Core {
         if bell {
             self.bell(&pane);
         }
-        // A program on the remote that writes the clipboard writes the clipboard here, through
+        // A program on the machine that writes the clipboard writes the clipboard here, through
         // the same path as a local pane's write (decision 0070).
         for text in clipboard {
             self.clipboard_from_pane(&pane, text);
@@ -296,8 +297,8 @@ impl Core {
     /// the move is made here: the client used last among those whose focused pane it is runs
     /// `focus.<dir>` with the pane named, through the one handler, so decision 0054's rule
     /// holds for it as for a program in a local pane.
-    pub(super) fn remote_focus_request(&mut self, host: &str, request: &FocusRequest) {
-        let Some(pane) = self.watched_remote_pane(host, &request.pane) else {
+    pub(super) fn machine_focus_request(&mut self, host: &str, request: &FocusRequest) {
+        let Some(pane) = self.watched_machine_pane(host, &request.pane) else {
             return;
         };
         let Some(client) = self
@@ -326,7 +327,7 @@ impl Core {
         }
     }
 
-    /// A tree arrived on a live link: from here the copy holds the remote's projects, and every
+    /// A tree arrived on a live link: from here the copy holds the machine's projects, and every
     /// caller waiting on the connect is answered. A tree the model refused still answers them,
     /// with the copy it kept, rather than leaving them waiting on a tree that may not come.
     pub(super) fn answer_waiters(&mut self, host: &str, attempt: u64) {
@@ -337,14 +338,14 @@ impl Core {
         runtime.live_since.get_or_insert(now);
         runtime.first_tree = FirstTree::Read;
         for waiter in std::mem::take(&mut runtime.waiters) {
-            self.answer_with_remote(waiter, host);
+            self.answer_with_machine(waiter, host);
         }
     }
 
     /// A tree of a live link could not be read. The link stays up and the copy stays as the
     /// last tree left it, and `tree_not_read` says so. When it was the first tree, every caller
     /// waiting on the connect is refused, rather than left waiting for a tree that comes only
-    /// after the next change on the remote.
+    /// after the next change on the machine.
     pub(super) fn link_tree_unreadable(&mut self, host: &str, attempt: u64) {
         let Some(runtime) = self.links.current(host, attempt) else {
             return;
@@ -359,8 +360,8 @@ impl Core {
         self.tree_not_read(host);
     }
 
-    /// The copy of `host` no longer follows the remote, because a tree could not be read or
-    /// applied: `remote list` says why under the remote, and a toast says it once per attempt.
+    /// The copy of `host` no longer follows the machine, because a tree could not be read or
+    /// applied: `machine list` says why under the machine, and a toast says it once per attempt.
     /// The next tree that applies takes the sentence away.
     pub(super) fn tree_not_read(&mut self, host: &str) {
         let now = self.deps.clock.now();
@@ -378,7 +379,11 @@ impl Core {
 
     /// Swaps the copy of `host` for `tree`. A tree the model refuses leaves the copy as it was
     /// and the link up, and the next tree replaces it.
-    pub(super) fn apply_remote_tree(&mut self, host: &str, tree: &domux_core::remote::tree::Tree) {
+    pub(super) fn apply_machine_tree(
+        &mut self,
+        host: &str,
+        tree: &domux_core::machine::tree::Tree,
+    ) {
         let applied = match self.model.apply_tree(host, tree) {
             Ok(applied) => applied,
             Err(e) => {
@@ -434,13 +439,13 @@ impl Core {
             && runtime.live_since.is_some_and(|since| {
                 now.signed_duration_since(since)
                     .to_std()
-                    .is_ok_and(|live| live >= crate::remote::STAYED_LIVE)
+                    .is_ok_and(|live| live >= crate::machine::STAYED_LIVE)
             });
         runtime.live_since = None;
         runtime.state = LinkState::Down;
         runtime.tx = None;
         runtime.child_task = None;
-        // The remote forgets what this link watched. A pane on screen keeps the last screen it
+        // The machine forgets what this link watched. A pane on screen keeps the last screen it
         // was sent, and the next live link watches it again from a fresh one.
         runtime.watched.clear();
         runtime.areas.clear();
@@ -455,7 +460,7 @@ impl Core {
             runtime.next_at = Some(now);
         } else {
             runtime.failures = runtime.failures.saturating_add(1);
-            let wait = domux_core::remote::retry_delay(runtime.failures);
+            let wait = domux_core::machine::retry_delay(runtime.failures);
             runtime.next_at = Some(now + chrono::Duration::from_std(wait).unwrap_or_default());
         }
         let said = match &runtime.last_line {
@@ -463,7 +468,7 @@ impl Core {
             None => format!("{host} could not be reached"),
         };
         runtime.refuse_waiters(&ApiError::unavailable(said.clone()));
-        // The remote forgets this link's calls with it, so none of them will be answered.
+        // The machine forgets this link's calls with it, so none of them will be answered.
         let unanswered = not_connected(host, runtime.last_line.as_deref());
         let (calls, dropped) = runtime.abandon_calls();
         let toast = runtime.foreground && !was_live;
@@ -471,12 +476,12 @@ impl Core {
             (true, true) => tracing::info!("the link to {host} ended, so it is tried again"),
             (true, false) => tracing::info!(
                 "the link to {host} ended before it had been live for {} seconds, so it is tried again after a wait",
-                crate::remote::STAYED_LIVE.as_secs()
+                crate::machine::STAYED_LIVE.as_secs()
             ),
             (false, _) => tracing::info!("{said}"),
         }
-        self.pending_events.push(Event::RemoteState {
-            remote: host.to_string(),
+        self.pending_events.push(Event::MachineState {
+            machine: host.to_string(),
             state: LinkState::Down,
         });
         if toast {
@@ -522,22 +527,22 @@ impl Core {
     }
 
     /// Swaps the copy of `host` for a tree the link no longer holds back, and records each of
-    /// its tabs' focus and zoom as the remote's, so `sync_remote_focus` sends none of them
+    /// its tabs' focus and zoom as the machine's, so `sync_machine_focus` sends none of them
     /// back.
-    pub(super) fn apply_link_tree(&mut self, host: &str, tree: &domux_core::remote::tree::Tree) {
-        self.apply_remote_tree(host, tree);
-        let focus = self.remote_tab_focus(host);
+    pub(super) fn apply_link_tree(&mut self, host: &str, tree: &domux_core::machine::tree::Tree) {
+        self.apply_machine_tree(host, tree);
+        let focus = self.machine_tab_focus(host);
         if let Some(runtime) = self.links.runtimes.get_mut(host) {
             runtime.focus = focus;
         }
     }
 
     /// The focused and zoomed pane of every tab of `host` in the copy.
-    pub(super) fn remote_tab_focus(&self, host: &str) -> HashMap<TabId, (PaneId, Option<PaneId>)> {
+    pub(super) fn machine_tab_focus(&self, host: &str) -> HashMap<TabId, (PaneId, Option<PaneId>)> {
         self.model
             .projects
             .iter()
-            .filter(|p| p.remote.as_deref() == Some(host))
+            .filter(|p| p.machine.as_deref() == Some(host))
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| w.tabs.iter())
             .map(|t| (t.id.clone(), (t.focused.clone(), t.zoomed.clone())))
@@ -545,9 +550,9 @@ impl Core {
     }
 
     /// Applies each tree a link kept back while no focus or zoom is in flight on it: a seen has
-    /// no reply, and one the remote had nothing to change for sends no tree after it.
+    /// no reply, and one the machine had nothing to change for sends no tree after it.
     pub(super) fn apply_settled_trees(&mut self) {
-        let settled: Vec<(String, domux_core::remote::tree::Tree)> = self
+        let settled: Vec<(String, domux_core::machine::tree::Tree)> = self
             .links
             .runtimes
             .iter_mut()
@@ -559,8 +564,8 @@ impl Core {
         }
     }
 
-    /// Runs the input that has waited longer than `HOLD_LIMIT` for a remote's answer: a slow
-    /// remote must not keep the keys from a pane for good.
+    /// Runs the input that has waited longer than `HOLD_LIMIT` for a machine's answer: a slow
+    /// machine must not keep the keys from a pane for good.
     pub(super) fn release_stale_holds(&mut self) {
         let now = self.deps.clock.now();
         let stale: Vec<String> = self
@@ -575,7 +580,7 @@ impl Core {
         }
     }
 
-    /// Sends a call to its remote's handler, with the caller's answer to come with the reply.
+    /// Sends a call to its machine's handler, with the caller's answer to come with the reply.
     pub(super) fn send_forwarded(&mut self, call: Forwarded, reply: Option<JobReply>) {
         let pending = PendingCall {
             reply,
@@ -611,10 +616,10 @@ impl Core {
         }
     }
 
-    /// A remote answered a call: the result in local ids, what the handler would have done here
+    /// A machine answered a call: the result in local ids, what the handler would have done here
     /// for the calling client, and the answer. When it was the last call in flight, the tree
     /// kept back is applied and the input held behind the calls runs.
-    pub(super) fn remote_reply(&mut self, host: &str, reply: LinkReply) {
+    pub(super) fn machine_reply(&mut self, host: &str, reply: LinkReply) {
         let Some(runtime) = self.links.runtimes.get_mut(host) else {
             return;
         };
@@ -642,7 +647,7 @@ impl Core {
         }
     }
 
-    /// What a handler does here for the calling client once its remote has answered.
+    /// What a handler does here for the calling client once its machine has answered.
     pub(super) fn follow_up(
         &mut self,
         follow_up: FollowUp,
@@ -685,7 +690,7 @@ impl Core {
         }
     }
 
-    /// Answers a call to a remote: its caller, or, for a key and for a focus or zoom the core
+    /// Answers a call to a machine: its caller, or, for a key and for a focus or zoom the core
     /// sent, a failure in the client's hint row and as a red pill, as a key's job does.
     pub(super) fn answer_call(
         &mut self,
@@ -712,13 +717,13 @@ impl Core {
             self.toast = Some(crate::toast::Toast::new(
                 format!(
                     "{host} has not answered for {} seconds, so the input waiting for it was sent",
-                    crate::remote::HOLD_LIMIT.as_secs()
+                    crate::machine::HOLD_LIMIT.as_secs()
                 ),
                 self.deps.clock.now(),
             ));
             self.view_dirty = true;
         }
-        self.sync_remote_watches();
+        self.sync_machine_watches();
         let mut dropped = None;
         for input in held {
             if let Err(why) = self.let_go(host, input) {
@@ -740,7 +745,7 @@ impl Core {
         let gone = || {
             format!("The tab typed in while waiting for {host} is gone, so that input was dropped")
         };
-        let pane = match self.model.remote_of_tab(&tab) == Some(host) {
+        let pane = match self.model.machine_of_tab(&tab) == Some(host) {
             true => self.model.tab(&tab).map(|t| t.focused.clone()),
             false => None,
         };
@@ -804,7 +809,7 @@ impl Core {
         Ok(out)
     }
 
-    /// Writes held input to a remote pane: through its runtime when a client shows it, and
+    /// Writes held input to a machine's pane: through its runtime when a client shows it, and
     /// straight over the link when none does.
     pub(super) fn write_held(&mut self, host: &str, pane: &PaneId, bytes: &[u8]) {
         if self.panes.contains_key(pane) {
@@ -812,7 +817,7 @@ impl Core {
             return;
         }
         let (Some(theirs), Some(runtime)) = (
-            self.model.remote_id(host, pane.as_str()),
+            self.model.machine_id(host, pane.as_str()),
             self.links.runtimes.get(host),
         ) else {
             return;
@@ -829,8 +834,8 @@ impl Core {
         }
     }
 
-    /// Sends `Seen` for every dot this batch cleared on a remote's agent, naming the agent's
-    /// pane in the remote's ids, so the dot clears there for every viewer (decision 0069).
+    /// Sends `Seen` for every dot this batch cleared on a machine's agent, naming the agent's
+    /// pane in the machine's ids, so the dot clears there for every viewer (decision 0069).
     pub(super) fn send_seen(&mut self) {
         let seen: Vec<(String, String)> = self
             .pending_events
@@ -840,9 +845,12 @@ impl Core {
                     agent,
                     unseen: false,
                 } => {
-                    let host = self.model.remote_of_agent(agent)?;
+                    let host = self.model.machine_of_agent(agent)?;
                     let pane = self.model.agent(agent)?.pane.as_ref()?;
-                    Some((host.to_string(), self.model.remote_id(host, pane.as_str())?))
+                    Some((
+                        host.to_string(),
+                        self.model.machine_id(host, pane.as_str())?,
+                    ))
                 }
                 _ => None,
             })
@@ -854,17 +862,17 @@ impl Core {
         }
     }
 
-    /// Sends `pane.focus` or `pane.zoom` for each tab of a live remote whose focused or zoomed
-    /// pane moved here since the remote last said, which catches every key, click and handler
+    /// Sends `pane.focus` or `pane.zoom` for each tab of a live machine whose focused or zoomed
+    /// pane moved here since the machine last said, which catches every key, click and handler
     /// that moves them. Nobody waits on the reply; a failure reaches the hint row of the client
     /// on that tab.
-    pub(super) fn sync_remote_focus(&mut self) {
-        let hosts: Vec<String> = self.model.remotes.iter().map(|r| r.host.clone()).collect();
+    pub(super) fn sync_machine_focus(&mut self) {
+        let hosts: Vec<String> = self.model.machines.iter().map(|r| r.host.clone()).collect();
         for host in hosts {
             if self.links.state(&host) != LinkState::Live {
                 continue;
             }
-            let now = self.remote_tab_focus(&host);
+            let now = self.machine_tab_focus(&host);
             let Some(runtime) = self.links.runtimes.get_mut(&host) else {
                 continue;
             };
@@ -892,7 +900,7 @@ impl Core {
 
     /// One `pane.focus`, or `pane.zoom` when `zoom`, for a pane of `host`'s tab `tab`.
     pub(super) fn send_view_call(&mut self, host: &str, tab: &TabId, pane: PaneId, zoom: bool) {
-        let Some(theirs) = self.model.remote_id(host, pane.as_str()) else {
+        let Some(theirs) = self.model.machine_id(host, pane.as_str()) else {
             return;
         };
         let method = match zoom {
@@ -906,7 +914,7 @@ impl Core {
             .filter(|view| view.tab == *tab)
             .max_by_key(|view| view.last_active_seq)
             .map(|view| view.id.clone());
-        // The copy moved first, so it is ahead of the remote until the reply, and input typed
+        // The copy moved first, so it is ahead of the machine until the reply, and input typed
         // now belongs in the pane it moved to.
         let pending = PendingCall {
             reply: None,
@@ -919,23 +927,23 @@ impl Core {
         self.send_call(host, method.name(), params, pending);
     }
 
-    /// Watches every remote pane a client here shows, over its remote's live link, and stops
+    /// Watches every machine's pane a client here shows, over its machine's live link, and stops
     /// watching the rest (decision 0069). The panes are those `sync_pane_sizes` sizes, at the
-    /// sizes it gives them, so the remote's program gets the screen it is drawn in.
+    /// sizes it gives them, so the machine's program gets the screen it is drawn in.
     ///
     /// A pane that is shown and not yet watched gets a runtime whose PTY is the link, and the
     /// link is told to watch it; output waits for its screen. A pane that is no longer shown
-    /// loses its runtime, and the link stops watching it. A pane of a remote whose link is not
+    /// loses its runtime, and the link stops watching it. A pane of a machine whose link is not
     /// live keeps the runtime it has while it is shown, so its last screen stays on screen,
     /// dimmed, until a live link watches it again.
-    pub(super) fn sync_remote_watches(&mut self) {
-        if self.model.remotes.is_empty() {
+    pub(super) fn sync_machine_watches(&mut self) {
+        if self.model.machines.is_empty() {
             return;
         }
         let mut shown: HashMap<PaneId, (String, Size)> = HashMap::new();
         let mut areas: HashMap<String, HashMap<TabId, Size>> = HashMap::new();
         for (tab_id, fallback) in self.viewed_tabs() {
-            let Some(host) = self.model.remote_of_tab(&tab_id).map(str::to_string) else {
+            let Some(host) = self.model.machine_of_tab(&tab_id).map(str::to_string) else {
                 continue;
             };
             let Some(tab) = self.model.tab(&tab_id) else {
@@ -958,7 +966,7 @@ impl Core {
         let unshown: Vec<PaneId> = self
             .panes
             .keys()
-            .filter(|pane| !shown.contains_key(*pane) && self.model.remote_of_pane(pane).is_some())
+            .filter(|pane| !shown.contains_key(*pane) && self.model.machine_of_pane(pane).is_some())
             .cloned()
             .collect();
         for pane in unshown {
@@ -969,7 +977,7 @@ impl Core {
         }
         let (fg, bg) = self.default_colors();
         let scrollback = self.config.config.terminal.scrollback;
-        let hosts: Vec<String> = self.model.remotes.iter().map(|r| r.host.clone()).collect();
+        let hosts: Vec<String> = self.model.machines.iter().map(|r| r.host.clone()).collect();
         for host in hosts {
             let Some(link) = self.links.runtimes.get_mut(&host) else {
                 continue;
@@ -984,7 +992,7 @@ impl Core {
                     false
                 }
             };
-            let theirs = |local: &str| self.model.remote_id(&host, local);
+            let theirs = |local: &str| self.model.machine_id(&host, local);
             let gone: Vec<PaneId> = link
                 .watched
                 .keys()
@@ -993,7 +1001,7 @@ impl Core {
                 .collect();
             for pane in gone {
                 link.watched.remove(&pane);
-                // A pane the remote has since closed has no id there any more, and nothing to
+                // A pane the machine has since closed has no id there any more, and nothing to
                 // stop watching.
                 if let Some(pane) = theirs(pane.as_str()) {
                     send(FromLocal::Unwatch { pane });
@@ -1024,7 +1032,7 @@ impl Core {
                 let Some(id) = theirs(pane.as_str()) else {
                     continue;
                 };
-                let pty = Box::new(crate::remote::pty::RemotePty::new(
+                let pty = Box::new(crate::machine::pty::MachinePty::new(
                     host.clone(),
                     id.clone(),
                     tx.downgrade(),
@@ -1063,29 +1071,43 @@ impl Core {
     }
 }
 
+/// A line ssh printed, as a toast says it: after the host, unless the line already starts with
+/// it. A ProxyCommand can say the host in front of its own lines, and a toast that said
+/// `devbox: devbox: starting` would say it twice (decision 0072).
+fn with_host(host: &str, line: &str) -> String {
+    if line
+        .strip_prefix(host)
+        .is_some_and(|rest| rest.starts_with(':'))
+    {
+        line.to_string()
+    } else {
+        format!("{host}: {line}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::tests::*;
 
-    /// A core with the remote `devbox` recorded and its link live on attempt 1, as
+    /// A core with the machine `devbox` recorded and its link live on attempt 1, as
     /// `link_opened` leaves it.
     fn core_with_a_live_link(dir: &Path) -> Core {
         let mut core = core(dir);
-        core.model.add_remote("devbox", "domux").unwrap();
+        core.model.add_machine("devbox", "domux").unwrap();
         let runtime = core.links.runtime("devbox");
         runtime.attempt = 1;
         runtime.state = LinkState::Live;
         core
     }
 
-    fn remote_tree(projects: serde_json::Value) -> FromRemote {
-        FromRemote::Tree(
+    fn machine_tree(projects: serde_json::Value) -> FromMachine {
+        FromMachine::Tree(
             serde_json::from_value(serde_json::json!({ "projects": projects })).unwrap(),
         )
     }
 
-    fn remote_project(id: &str, name: &str) -> serde_json::Value {
+    fn machine_project(id: &str, name: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id,
             "name": name,
@@ -1105,21 +1127,21 @@ mod tests {
         core.model
             .projects
             .iter()
-            .filter(|p| p.remote.is_some())
+            .filter(|p| p.machine.is_some())
             .map(|p| p.name.clone())
             .collect()
     }
 
-    /// A remote pane's directory is a path on the remote, so a start does not swap it for the
+    /// A machine's pane's directory is a path on the machine, so a start does not swap it for the
     /// workspace path because this machine has nothing there.
     #[test]
-    fn a_start_keeps_the_directory_of_a_remote_pane_this_machine_does_not_have() {
+    fn a_start_keeps_the_directory_of_a_machine_pane_this_machine_does_not_have() {
         let dir = tempfile::tempdir().unwrap();
         let mut model = Model::new(7);
-        model.add_remote("devbox", "domux").unwrap();
-        let mut project = remote_project("pr_0001", "api");
+        model.add_machine("devbox", "domux").unwrap();
+        let mut project = machine_project("pr_0001", "api");
         project["workspaces"][0]["path"] = serde_json::json!("/home/me/api");
-        let FromRemote::Tree(tree) = remote_tree(serde_json::json!([project])) else {
+        let FromMachine::Tree(tree) = machine_tree(serde_json::json!([project])) else {
             unreachable!()
         };
         model.apply_tree("devbox", &tree).unwrap();
@@ -1137,7 +1159,7 @@ mod tests {
         assert_eq!(
             core.model.pane(&pane).unwrap().cwd,
             PathBuf::from("/api"),
-            "the remote's directory is kept"
+            "the machine's directory is kept"
         );
     }
 
@@ -1148,7 +1170,7 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: remote_tree(serde_json::json!([remote_project("pr_0001", "api")])),
+            msg: machine_tree(serde_json::json!([machine_project("pr_0001", "api")])),
         });
         assert_eq!(copied_names(&core), ["api"]);
 
@@ -1156,9 +1178,9 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: remote_tree(serde_json::json!([
-                remote_project("pr_0001", "web"),
-                remote_project("pr_0001", "web"),
+            msg: machine_tree(serde_json::json!([
+                machine_project("pr_0001", "web"),
+                machine_project("pr_0001", "web"),
             ])),
         });
 
@@ -1181,15 +1203,15 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: remote_tree(serde_json::json!([
-                remote_project("pr_0001", "web"),
-                remote_project("pr_0001", "web"),
+            msg: machine_tree(serde_json::json!([
+                machine_project("pr_0001", "web"),
+                machine_project("pr_0001", "web"),
             ])),
         });
 
         let answer = rx.try_recv().expect("the waiter was answered");
         assert_eq!(answer.error, None);
-        let info: domux_core::api::RemoteInfo =
+        let info: domux_core::api::MachineInfo =
             serde_json::from_value(answer.result.unwrap()).unwrap();
         assert_eq!(info.projects, 0);
         assert!(copied_names(&core).is_empty());
@@ -1200,7 +1222,7 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt,
-            msg: remote_tree(projects),
+            msg: machine_tree(projects),
         });
     }
 
@@ -1212,7 +1234,7 @@ mod tests {
         });
     }
 
-    /// A remote that says hello and then fails would be tried on every tick if its hello
+    /// A machine that says hello and then fails would be tried on every tick if its hello
     /// counted as success, so a link counts as having worked only once it has stayed live for
     /// `STAYED_LIVE` after its first tree.
     #[test]
@@ -1236,7 +1258,7 @@ mod tests {
         tree_in(
             &mut core,
             1,
-            serde_json::json!([remote_project("pr_0001", "api")]),
+            serde_json::json!([machine_project("pr_0001", "api")]),
         );
         ended(&mut core, 1);
 
@@ -1254,9 +1276,9 @@ mod tests {
         tree_in(
             &mut core,
             2,
-            serde_json::json!([remote_project("pr_0001", "api")]),
+            serde_json::json!([machine_project("pr_0001", "api")]),
         );
-        let stayed = chrono::Duration::from_std(crate::remote::STAYED_LIVE).unwrap();
+        let stayed = chrono::Duration::from_std(crate::machine::STAYED_LIVE).unwrap();
         core.links.runtime("devbox").live_since = Some(now - stayed);
         ended(&mut core, 2);
 
@@ -1266,7 +1288,7 @@ mod tests {
     }
 
     /// A tree this build cannot read leaves the copy as it was, so the user is told: the
-    /// sentence is the remote's last line, which `remote list` shows, and a toast says it once
+    /// sentence is the machine's last line, which `machine list` shows, and a toast says it once
     /// per attempt. The next tree that applies takes the sentence away.
     #[test]
     fn every_unreadable_tree_is_said_and_a_toast_says_it_once() {
@@ -1275,7 +1297,7 @@ mod tests {
         tree_in(
             &mut core,
             1,
-            serde_json::json!([remote_project("pr_0001", "api")]),
+            serde_json::json!([machine_project("pr_0001", "api")]),
         );
         let sentence = unreadable_tree("devbox");
         let unreadable = || CoreMsg::LinkTreeUnreadable {
@@ -1302,8 +1324,8 @@ mod tests {
             &mut core,
             1,
             serde_json::json!([
-                remote_project("pr_0001", "web"),
-                remote_project("pr_0001", "web"),
+                machine_project("pr_0001", "web"),
+                machine_project("pr_0001", "web"),
             ]),
         );
         assert_eq!(core.links.last_line("devbox"), Some(sentence.as_str()));
@@ -1312,7 +1334,7 @@ mod tests {
         tree_in(
             &mut core,
             1,
-            serde_json::json!([remote_project("pr_0001", "web")]),
+            serde_json::json!([machine_project("pr_0001", "web")]),
         );
         assert_eq!(core.links.last_line("devbox"), None);
         assert_eq!(copied_names(&core), ["web"]);
@@ -1326,7 +1348,7 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 0,
-            msg: remote_tree(serde_json::json!([remote_project("pr_0001", "api")])),
+            msg: machine_tree(serde_json::json!([machine_project("pr_0001", "api")])),
         });
         core.handle(CoreMsg::LinkEnded {
             host: "devbox".into(),
@@ -1339,9 +1361,9 @@ mod tests {
         assert_eq!(core.links.last_line("devbox"), None);
     }
 
-    /// A remote project whose one tab holds `p_0001` and `p_0002` side by side, `p_0002`
+    /// A machine's project whose one tab holds `p_0001` and `p_0002` side by side, `p_0002`
     /// focused.
-    fn remote_project_with_a_split() -> serde_json::Value {
+    fn machine_project_with_a_split() -> serde_json::Value {
         let leaf = |id: &str| serde_json::json!({"node": "leaf", "kind": "terminal", "id": id, "cwd": "/api"});
         serde_json::json!({
             "id": "pr_0001",
@@ -1364,14 +1386,14 @@ mod tests {
 
     /// A core whose live link to `devbox` writes to the receiver answered, with `devbox`'s
     /// project copied in and a client on its tab, whose panes are watched.
-    fn core_on_a_remote_tab(dir: &Path) -> (Core, mpsc::Receiver<FromLocal>, ClientId) {
+    fn core_on_a_machine_tab(dir: &Path) -> (Core, mpsc::Receiver<FromLocal>, ClientId) {
         let mut core = core_with_a_live_link(dir);
         let (tx, rx) = mpsc::channel(64);
         core.links.runtime("devbox").tx = Some(tx);
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: remote_tree(serde_json::json!([remote_project_with_a_split()])),
+            msg: machine_tree(serde_json::json!([machine_project_with_a_split()])),
         });
         let client = attached(&mut core);
         let workspace = core.model.local_id("devbox", "w_0001").unwrap();
@@ -1383,7 +1405,7 @@ mod tests {
             Some(client.clone()),
         )
         .unwrap();
-        core.sync_remote_watches();
+        core.sync_machine_watches();
         (core, rx, client)
     }
 
@@ -1427,7 +1449,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A program on a remote that asks for the terminal's colours gets the colours of the
+    /// A program on a machine that asks for the terminal's colours gets the colours of the
     /// terminal here, so every live link is told them again when a client attaches with them and
     /// when a client's terminal answers with new ones. A client with no answers says nothing.
     #[test]
@@ -1476,12 +1498,12 @@ mod tests {
         assert_eq!(colours_sent(&mut rx), [colours(9)]);
     }
 
-    /// A field the caller left out is not sent as `null`: an older remote whose params deny a
+    /// A field the caller left out is not sent as `null`: an older machine whose params deny a
     /// field this build added would refuse the call over it.
     #[test]
     fn a_forwarded_call_leaves_out_the_fields_it_was_not_given() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         sent(&mut rx);
 
         split(&mut core, &client);
@@ -1492,20 +1514,20 @@ mod tests {
                 FromLocal::Call(call) if call.method == "pane.split" => Some(call),
                 _ => None,
             })
-            .expect("the split went to the remote");
+            .expect("the split went to the machine");
         let params = call.params.as_object().unwrap();
         assert!(params.values().all(|v| !v.is_null()), "{params:?}");
         assert!(!params.contains_key("cwd"), "{params:?}");
         assert_eq!(params["dir"], "right");
     }
 
-    /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
-    /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
+    /// A `workspace.create` on a machine runs git there for seconds. It moves no input, so
+    /// nothing waits behind it: not the leader, not a key to the machine's pane, not a key to a
     /// pane of this machine.
     #[test]
-    fn a_slow_workspace_create_on_a_remote_holds_no_key() {
+    fn a_slow_workspace_create_on_a_machine_holds_no_key() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         sent(&mut rx);
         let project = core.model.local_id("devbox", "pr_0001").unwrap();
         core.dispatch(
@@ -1525,7 +1547,7 @@ mod tests {
         assert_eq!(
             typed(&sent(&mut rx)),
             b"x",
-            "the key reached the remote pane"
+            "the key reached the machine's pane"
         );
         press(&mut core, &client, "C-s");
         assert!(
@@ -1537,7 +1559,7 @@ mod tests {
             .model
             .projects
             .iter()
-            .find(|p| p.remote.is_none())
+            .find(|p| p.machine.is_none())
             .unwrap()
             .workspaces[0]
             .id
@@ -1557,12 +1579,12 @@ mod tests {
         );
     }
 
-    /// Agent rows from a remote keep moving while a slow call runs there: a tree from before the
+    /// Agent rows from a machine keep moving while a slow call runs there: a tree from before the
     /// call is applied, because the copy did not change ahead of it.
     #[test]
-    fn a_tree_from_a_remote_with_a_slow_call_in_flight_is_applied() {
+    fn a_tree_from_a_machine_with_a_slow_call_in_flight_is_applied() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         let project = core.model.local_id("devbox", "pr_0001").unwrap();
         core.dispatch(
             Method::WorkspaceCreate(domux_core::api::WorkspaceCreateParams {
@@ -1577,7 +1599,7 @@ mod tests {
 
         let tree = serde_json::json!({
             "through": 0,
-            "projects": [remote_project_with_a_split()],
+            "projects": [machine_project_with_a_split()],
             "agents": [{
                 "id": "a_0001", "kind": "claude", "state": "working",
                 "workspace": "w_0001", "pane": "p_0001",
@@ -1586,19 +1608,19 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: FromRemote::Tree(serde_json::from_value(tree).unwrap()),
+            msg: FromMachine::Tree(serde_json::from_value(tree).unwrap()),
         });
 
         assert_eq!(core.model.agents.len(), 1, "the agent row arrived");
         assert_eq!(core.model.agents[0].state, AgentState::Working);
     }
 
-    /// Input waits behind a split, and a remote that has not answered after `HOLD_LIMIT` gets
+    /// Input waits behind a split, and a machine that has not answered after `HOLD_LIMIT` gets
     /// it anyway, with a toast; the split holds nothing after that.
     #[test]
     fn a_hold_older_than_five_seconds_sends_the_input_with_a_toast() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         split(&mut core, &client);
         sent(&mut rx);
         press(&mut core, &client, "x");
@@ -1624,12 +1646,12 @@ mod tests {
         assert_eq!(typed(&sent(&mut rx)), b"y", "the split still held input");
     }
 
-    /// A focus the remote refuses is answered to nobody, so its failure goes to the hint row of
+    /// A focus the machine refuses is answered to nobody, so its failure goes to the hint row of
     /// the client on that tab, and to its pill.
     #[test]
-    fn a_focus_the_remote_refuses_reaches_the_hint_row() {
+    fn a_focus_the_machine_refuses_reaches_the_hint_row() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         sent(&mut rx);
         core.dispatch(
             Method::FocusLeft(domux_core::api::FocusStepParams {
@@ -1639,7 +1661,7 @@ mod tests {
             Some(client.clone()),
         )
         .unwrap();
-        core.sync_remote_focus();
+        core.sync_machine_focus();
         let seq = match &sent(&mut rx)[..] {
             [FromLocal::Call(call)] if call.method == "pane.focus" => {
                 assert_eq!(call.params, serde_json::json!({"pane": "p_0001"}));
@@ -1652,7 +1674,7 @@ mod tests {
         core.handle(CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: FromRemote::Reply(LinkReply {
+            msg: FromMachine::Reply(LinkReply {
                 seq,
                 response: Response::err(serde_json::json!(seq), ApiError::not_found(refusal)),
             }),
@@ -1663,18 +1685,18 @@ mod tests {
         assert_eq!((pill.text.as_str(), pill.ok), (refusal, false));
     }
 
-    /// Removing a remote ends its link as a link that drops does: a key's call is told in the
+    /// Removing a machine ends its link as a link that drops does: a key's call is told in the
     /// hint row, and the input held behind it is dropped with a toast.
     #[test]
-    fn removing_a_remote_answers_its_calls_and_drops_the_held_input_with_a_toast() {
+    fn removing_a_machine_answers_its_calls_and_drops_the_held_input_with_a_toast() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         split(&mut core, &client);
         press(&mut core, &client, "x");
         sent(&mut rx);
 
         core.dispatch(
-            Method::RemoteRemove(domux_core::api::RemoteTargetParams {
+            Method::MachineRemove(domux_core::api::MachineTargetParams {
                 host: "devbox".into(),
             }),
             Some(client.clone()),
@@ -1693,10 +1715,10 @@ mod tests {
         assert!(core.links.runtimes.is_empty());
     }
 
-    /// The remote's project with a second tab, `t_0002`, holding `p_0003`; `tabs` says which
+    /// The machine's project with a second tab, `t_0002`, holding `p_0003`; `tabs` says which
     /// tabs the tree keeps.
-    fn remote_project_with_tabs(tabs: &[&str]) -> serde_json::Value {
-        let mut project = remote_project_with_a_split();
+    fn machine_project_with_tabs(tabs: &[&str]) -> serde_json::Value {
+        let mut project = machine_project_with_a_split();
         let second = serde_json::json!({
             "id": "t_0002",
             "layout": {"node": "leaf", "kind": "terminal", "id": "p_0003", "cwd": "/api"},
@@ -1716,7 +1738,7 @@ mod tests {
         CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: FromRemote::Tree(
+            msg: FromMachine::Tree(
                 serde_json::from_value(
                     serde_json::json!({"through": through, "projects": [project]}),
                 )
@@ -1743,14 +1765,14 @@ mod tests {
         CoreMsg::LinkIn {
             host: "devbox".into(),
             attempt: 1,
-            msg: FromRemote::Reply(LinkReply {
+            msg: FromMachine::Reply(LinkReply {
                 seq,
                 response: Response::ok(serde_json::json!(seq), serde_json::json!({"ok": true})),
             }),
         }
     }
 
-    /// What was typed into each remote pane, by the remote's id.
+    /// What was typed into each machine's pane, by the machine's id.
     fn typed_into(sent: &[FromLocal]) -> Vec<(String, Vec<u8>)> {
         sent.iter()
             .filter_map(|msg| match msg {
@@ -1765,7 +1787,7 @@ mod tests {
     #[test]
     fn a_held_key_before_the_leader_reaches_the_pane_and_closes_no_tab() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         let seq = split_in_flight(&mut core, &mut rx, &client);
         press(&mut core, &client, "x");
         press(&mut core, &client, "C-s");
@@ -1789,10 +1811,10 @@ mod tests {
     #[test]
     fn a_held_key_reaches_the_tab_it_was_typed_in_after_a_tab_switch() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         core.handle(tree_message(
             0,
-            remote_project_with_tabs(&["t_0001", "t_0002"]),
+            machine_project_with_tabs(&["t_0001", "t_0002"]),
         ));
         let seq = split_in_flight(&mut core, &mut rx, &client);
         press(&mut core, &client, "x");
@@ -1805,7 +1827,7 @@ mod tests {
             Some(client.clone()),
         )
         .unwrap();
-        core.sync_remote_watches();
+        core.sync_machine_watches();
 
         core.handle(reply(seq));
 
@@ -1821,15 +1843,15 @@ mod tests {
     #[test]
     fn a_held_key_the_timeout_lets_go_is_dropped_when_its_tab_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         core.handle(tree_message(
             0,
-            remote_project_with_tabs(&["t_0001", "t_0002"]),
+            machine_project_with_tabs(&["t_0001", "t_0002"]),
         ));
         split_in_flight(&mut core, &mut rx, &client);
         press(&mut core, &client, "x");
-        // The remote closes the tab the key was typed in.
-        core.handle(tree_message(0, remote_project_with_tabs(&["t_0002"])));
+        // The machine closes the tab the key was typed in.
+        core.handle(tree_message(0, machine_project_with_tabs(&["t_0002"])));
 
         let waited = core.deps.clock.now() - chrono::Duration::seconds(6);
         core.links.runtime("devbox").held_since = Some(waited);
@@ -1850,7 +1872,7 @@ mod tests {
     #[test]
     fn a_held_click_is_dropped_with_a_toast() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         let seq = split_in_flight(&mut core, &mut rx, &client);
         let (col, row) = (0..80u16)
             .flat_map(|col| (0..24u16).map(move |row| (col, row)))
@@ -1902,7 +1924,7 @@ mod tests {
     #[test]
     fn held_scrolling_is_dropped_with_a_toast_that_says_scrolling() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx, client) = core_on_a_remote_tab(dir.path());
+        let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         let seq = split_in_flight(&mut core, &mut rx, &client);
         let (col, row) = (0..80u16)
             .flat_map(|col| (0..24u16).map(move |row| (col, row)))

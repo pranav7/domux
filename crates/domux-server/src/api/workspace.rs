@@ -75,13 +75,13 @@ pub fn create(ctx: &mut Ctx, p: WorkspaceCreateParams) -> Result<Value, ApiError
     ok(Ack { ok: true })
 }
 
-/// What the hint row says once a slot is made, by this machine or by a remote whose slot it is.
-/// One wording, so a key in a remote project answers in the words a local one does.
+/// What the hint row says once a slot is made, by this machine or by a machine whose slot it is.
+/// One wording, so a key in a machine's project answers in the words a local one does.
 pub fn created_pill(handle: &str) -> String {
     format!("Created {handle}")
 }
 
-/// What the hint row says once a slot is put back at its base, here or on a remote.
+/// What the hint row says once a slot is put back at its base, here or on a machine.
 pub fn cleared_pill(name: &str) -> String {
     format!("Cleared {name}")
 }
@@ -213,8 +213,8 @@ pub fn focus(ctx: &mut Ctx, p: WorkspaceFocusParams) -> Result<Value, ApiError> 
         ))
     })?;
     ctx.model.last_workspace = Some(target.clone());
-    let remote = ctx.model.remote_of_workspace(&target).map(str::to_string);
-    super::remote::connect_if_down(ctx, remote.as_deref());
+    let machine = ctx.model.machine_of_workspace(&target).map(str::to_string);
+    super::machine::connect_if_down(ctx, machine.as_deref());
     // Everything above this line is the whole operation when nobody is attached: the
     // workspace is recorded and the client that attaches next seats there. No event, because
     // `workspace.switched` names the client it switched and there is none, and no dirty view
@@ -269,7 +269,12 @@ pub fn focus(ctx: &mut Ctx, p: WorkspaceFocusParams) -> Result<Value, ApiError> 
 pub fn rename(ctx: &mut Ctx, p: WorkspaceRenameParams) -> Result<Value, ApiError> {
     let target = ctx.resolve_workspace_param(p.workspace.as_deref())?;
     let Some(name) = p.name else {
-        return open_name_box(ctx, target);
+        let current = ctx
+            .model
+            .workspace(&target)
+            .and_then(|w| w.name.clone())
+            .unwrap_or_default();
+        return open_name_box(ctx, Overlay::NameWorkspace(target), current);
     };
     // A name that reads as a handle can never find the workspace it was given to. The handle
     // pass of `Model::resolve_workspace_with` runs before the name pass and returns as soon as
@@ -295,20 +300,20 @@ pub fn rename(ctx: &mut Ctx, p: WorkspaceRenameParams) -> Result<Value, ApiError
     ok(Ack { ok: true })
 }
 
-/// Opens the name box on `target` in the calling view (interface spec 7.1), with the name the
-/// workspace has already in it so that fixing a typo does not mean retyping the whole name.
+/// Opens the name box `overlay` in the calling view (interface spec 7.1), with `current`, the
+/// name the workspace or project has already, in it so that fixing a typo does not mean
+/// retyping the whole name. `project.rename` with no name opens it on a project (decision 0072).
 ///
 /// `leader N`, `n` on a row and `workspace name` with no argument all arrive here, because all
 /// three are `workspace.rename` with no name. Which workspace they name is
 /// `Ctx::workspace_of_view`'s answer, which is the row under the cursor while the keys are in
 /// a Projects box and the client's own workspace otherwise.
-fn open_name_box(ctx: &mut Ctx, target: WorkspaceId) -> Result<Value, ApiError> {
+pub(super) fn open_name_box(
+    ctx: &mut Ctx,
+    overlay: Overlay,
+    current: String,
+) -> Result<Value, ApiError> {
     let client = ctx.view()?;
-    let current = ctx
-        .model
-        .workspace(&target)
-        .and_then(|w| w.name.clone())
-        .unwrap_or_default();
     // Before anything is written: a call on behalf of a client that is not attached must
     // leave the model as it found it, and there is no screen to put a box on anyway.
     let view = ctx
@@ -326,10 +331,13 @@ fn open_name_box(ctx: &mut Ctx, target: WorkspaceId) -> Result<Value, ApiError> 
     // first was opened over - the switcher, when `n` opened it - with nothing drawing it and
     // nothing closing it. Only a caller can reach this: a key cannot, because the open box
     // takes every key.
-    if matches!(view.overlay, Some(Overlay::NameWorkspace(_))) {
-        view.overlay = Some(Overlay::NameWorkspace(target));
+    if matches!(
+        view.overlay,
+        Some(Overlay::NameWorkspace(_) | Overlay::NameProject(_))
+    ) {
+        view.overlay = Some(overlay);
     } else {
-        view.push_overlay(Overlay::NameWorkspace(target));
+        view.push_overlay(overlay);
     }
     view.focus = Focus::Region(RegionKind::Overlay);
     ctx.view_dirty = true;
@@ -762,12 +770,12 @@ impl Ctx<'_> {
     /// nothing after it would then take away the project it happens to be in. So this refuses
     /// unless the keys are in a Projects box, where the row is on the screen with the fill on
     /// it, and names the two ways to ask in the refusal.
-    pub fn project_of_cursor(&self) -> Result<ProjectId, ApiError> {
+    ///
+    /// `refusal` is the sentence for a caller with no cursor, which names the way to ask.
+    pub fn project_of_cursor(&self, refusal: &str) -> Result<ProjectId, ApiError> {
         let client = self.view()?;
         if !super::list::in_a_projects_box(self, &client) {
-            return Err(ApiError::invalid_params(
-                "name a project to remove, or pass --all to remove every one",
-            ));
+            return Err(ApiError::invalid_params(refusal));
         }
         self.project_of_view()
     }

@@ -1,4 +1,4 @@
-//! The remote half of a link (decision 0069): `link.open` turns a control API connection into a
+//! The machine's half of a link (decision 0069): `link.open` turns a control API connection into a
 //! link, the server answers with its hello and then its tree, and a call over the link runs the
 //! server's own handler and is answered after a tree that holds its change.
 
@@ -7,14 +7,14 @@ mod support;
 use domux_core::api::{ErrorCode, FocusResult, Response};
 use domux_core::config::Config;
 use domux_core::ids::PaneId;
+use domux_core::machine::tree::Tree;
+use domux_core::machine::wire::{
+    encode, Decoded, FocusDir, FocusRequest, FromLocal, FromMachine, LinkCall, LinkDecoder,
+    LinkHello, PaneSize, Seen, TabArea, Watch, LINK_VERSION,
+};
 use domux_core::model::agent::AgentKind;
 use domux_core::model::layout::{solve, Rect};
 use domux_core::model::Focus;
-use domux_core::remote::tree::Tree;
-use domux_core::remote::wire::{
-    encode, Decoded, FocusDir, FocusRequest, FromLocal, FromRemote, LinkCall, LinkDecoder,
-    LinkHello, PaneSize, Seen, TabArea, Watch, LINK_VERSION,
-};
 use domux_core::theme::TerminalColors;
 use domux_server::testing::Harness;
 use domux_server::Clock;
@@ -25,14 +25,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 
-use support::remote::eventually;
+use support::machine::eventually;
 
 /// Every wait in this file is bounded, so a frame that never arrives fails with its name
 /// rather than hanging the suite.
 const DEADLINE: Duration = Duration::from_secs(5);
 
 /// A link as the local side holds it: the connection after `link.open`, and a decoder for
-/// what the remote sends.
+/// what the machine sends.
 struct Link {
     r: OwnedReadHalf,
     w: OwnedWriteHalf,
@@ -63,10 +63,10 @@ impl Link {
     /// Opens a link and reads past its hello and its first tree, which it answers.
     async fn live(h: &Harness) -> (Link, Tree) {
         let mut l = Link::open(h, LINK_VERSION).await;
-        let FromRemote::Hello(_) = l.next().await else {
+        let FromMachine::Hello(_) = l.next().await else {
             panic!("the first frame was not a hello");
         };
-        let FromRemote::Tree(tree) = l.next().await else {
+        let FromMachine::Tree(tree) = l.next().await else {
             panic!("the second frame was not a tree");
         };
         (l, tree)
@@ -86,13 +86,13 @@ impl Link {
     }
 
     /// The next frame within `wait`, or `None` when the connection ended or nothing came.
-    async fn within(&mut self, wait: Duration) -> Option<FromRemote> {
+    async fn within(&mut self, wait: Duration) -> Option<FromMachine> {
         let deadline = tokio::time::Instant::now() + wait;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match self
                 .decoder
-                .next::<FromRemote>()
+                .next::<FromMachine>()
                 .expect("a frame that decodes")
             {
                 Some(Decoded::Message(msg)) => return Some(msg),
@@ -107,13 +107,13 @@ impl Link {
         }
     }
 
-    async fn next(&mut self) -> FromRemote {
+    async fn next(&mut self) -> FromMachine {
         self.within(DEADLINE)
             .await
             .expect("a frame arrived within the deadline")
     }
 
-    /// Whether the remote closed the connection, reading past whatever it sent first.
+    /// Whether the machine closed the connection, reading past whatever it sent first.
     async fn closed(&mut self) -> bool {
         let deadline = tokio::time::Instant::now() + DEADLINE;
         let mut buf = vec![0u8; 64 * 1024];
@@ -140,12 +140,12 @@ async fn a_link_answers_with_its_hello_and_then_the_tree() {
     let h = Harness::start(Config::default(), 80, 24).await;
     let mut link = Link::open(&h, LINK_VERSION).await;
 
-    let FromRemote::Hello(hello) = link.next().await else {
+    let FromMachine::Hello(hello) = link.next().await else {
         panic!("the first frame was not a hello");
     };
     assert_eq!(hello.link, LINK_VERSION);
     assert_eq!(hello.version, domux_core::VERSION);
-    let FromRemote::Tree(tree) = link.next().await else {
+    let FromMachine::Tree(tree) = link.next().await else {
         panic!("the second frame was not a tree");
     };
     let model = h.model();
@@ -166,12 +166,12 @@ async fn a_call_over_a_link_arrives_after_a_tree_that_holds_its_change() {
     link.call(1, "tab.create", json!({"workspace": workspace}))
         .await;
 
-    let FromRemote::Tree(tree) = link.next().await else {
+    let FromMachine::Tree(tree) = link.next().await else {
         panic!("the call was answered before a tree");
     };
     assert_eq!(tree.through, 1);
     assert_eq!(tab_count(&tree), 2);
-    let FromRemote::Reply(reply) = link.next().await else {
+    let FromMachine::Reply(reply) = link.next().await else {
         panic!("the tree was not followed by the reply");
     };
     assert_eq!(reply.seq, 1);
@@ -189,11 +189,11 @@ async fn a_deferred_reply_over_a_link_still_arrives_after_its_tree() {
     link.call(1, "project.add", json!({"path": folder.path()}))
         .await;
 
-    let FromRemote::Tree(tree) = link.next().await else {
+    let FromMachine::Tree(tree) = link.next().await else {
         panic!("the call was answered before a tree");
     };
     assert_eq!(tree.projects.len(), 2);
-    let FromRemote::Reply(reply) = link.next().await else {
+    let FromMachine::Reply(reply) = link.next().await else {
         panic!("the tree was not followed by the reply");
     };
     assert_eq!(reply.seq, 1);
@@ -207,7 +207,7 @@ async fn a_call_over_a_link_never_answers_for_an_attached_client() {
 
     link.call(1, "tab.create", json!({})).await;
 
-    let FromRemote::Reply(reply) = link.next().await else {
+    let FromMachine::Reply(reply) = link.next().await else {
         panic!("a call that changed nothing was answered with something other than its reply");
     };
     let Response { error, .. } = reply.response;
@@ -221,7 +221,7 @@ async fn a_link_whose_hello_names_another_link_version_is_closed() {
     let h = Harness::start(Config::default(), 80, 24).await;
     let mut link = Link::open(&h, LINK_VERSION + 1).await;
 
-    let FromRemote::Hello(_) = link.next().await else {
+    let FromMachine::Hello(_) = link.next().await else {
         panic!("the first frame was not a hello");
     };
     assert!(
@@ -232,13 +232,13 @@ async fn a_link_whose_hello_names_another_link_version_is_closed() {
 }
 
 #[tokio::test]
-async fn a_change_on_the_remote_sends_a_new_tree_and_no_change_sends_none() {
+async fn a_change_on_the_machine_sends_a_new_tree_and_no_change_sends_none() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let (mut link, _) = Link::live(&h).await;
 
     h.api("tab.create", json!({})).await.unwrap();
 
-    let FromRemote::Tree(tree) = link.next().await else {
+    let FromMachine::Tree(tree) = link.next().await else {
         panic!("a change sent something other than a tree");
     };
     assert_eq!(tab_count(&tree), 2);
@@ -284,10 +284,10 @@ async fn a_link_does_not_hold_up_an_upgrade() {
 /// The next frame that is not a tree: a tree goes out after any change, so a test about
 /// panes reads past the trees its own steps cause.
 impl Link {
-    async fn next_not_tree(&mut self) -> FromRemote {
+    async fn next_not_tree(&mut self) -> FromMachine {
         loop {
             match self.next().await {
-                FromRemote::Tree(_) => continue,
+                FromMachine::Tree(_) => continue,
                 other => return other,
             }
         }
@@ -296,7 +296,7 @@ impl Link {
     /// The next tree, reading past anything else.
     async fn next_tree(&mut self) -> Tree {
         loop {
-            if let FromRemote::Tree(tree) = self.next().await {
+            if let FromMachine::Tree(tree) = self.next().await {
                 return tree;
             }
         }
@@ -348,7 +348,7 @@ async fn watching_a_pane_sends_its_screen_then_its_output() {
 
     link.watch(&pane, 40, 10).await;
 
-    let FromRemote::Screen {
+    let FromMachine::Screen {
         pane: screen_of,
         bytes,
     } = link.next_not_tree().await
@@ -364,7 +364,7 @@ async fn watching_a_pane_sends_its_screen_then_its_output() {
     h.feed_pane(pane.clone(), b"world").await;
     assert_eq!(
         link.next_not_tree().await,
-        FromRemote::Output {
+        FromMachine::Output {
             pane: pane.0.clone(),
             bytes: b"world".to_vec(),
         }
@@ -382,7 +382,7 @@ async fn unwatching_a_pane_stops_its_output() {
     let pane = h.focused_pane(h.client.clone());
     let (mut link, _) = Link::live(&h).await;
     link.watch(&pane, 40, 10).await;
-    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+    let FromMachine::Screen { .. } = link.next_not_tree().await else {
         panic!("no screen");
     };
 
@@ -393,7 +393,7 @@ async fn unwatching_a_pane_stops_its_output() {
     // The output reaches the core without passing the link, so a call's reply is what says
     // the unwatch arrived first.
     link.call(1, "server.info", json!({})).await;
-    let FromRemote::Reply(_) = link.next_not_tree().await else {
+    let FromMachine::Reply(_) = link.next_not_tree().await else {
         panic!("no reply");
     };
     h.feed_pane(pane.clone(), b"unseen output").await;
@@ -401,7 +401,7 @@ async fn unwatching_a_pane_stops_its_output() {
     // output went past it first.
     link.watch(&pane, 40, 10).await;
 
-    let FromRemote::Screen {
+    let FromMachine::Screen {
         pane: screen_of, ..
     } = link.next_not_tree().await
     else {
@@ -481,7 +481,7 @@ async fn a_resize_over_a_link_holds_while_an_attached_screen_is_used() {
     let attached = h.pane_size(&pane);
     let (mut link, _) = Link::live(&h).await;
     link.watch(&pane, 40, 10).await;
-    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+    let FromMachine::Screen { .. } = link.next_not_tree().await else {
         panic!("no screen");
     };
 
@@ -562,7 +562,7 @@ async fn the_area_a_link_sends_is_the_area_pane_resize_measures() {
     )
     .await;
 
-    let FromRemote::Reply(reply) = link.next_not_tree().await else {
+    let FromMachine::Reply(reply) = link.next_not_tree().await else {
         panic!("no reply");
     };
     assert!(reply.response.error.is_none(), "{:?}", reply.response);
@@ -590,7 +590,7 @@ async fn colours_over_a_link_answer_a_colour_query_when_no_client_is_attached() 
     .await;
     link.call(1, "tab.create", json!({"workspace": workspace}))
         .await;
-    let FromRemote::Reply(reply) = link.next_not_tree().await else {
+    let FromMachine::Reply(reply) = link.next_not_tree().await else {
         panic!("no reply");
     };
     assert!(reply.response.error.is_none(), "{:?}", reply.response);
@@ -614,20 +614,20 @@ async fn a_focus_move_over_a_link_is_never_sent_back_as_a_focus_request() {
     let pane = h.focused_pane(h.client.clone());
     let (mut link, _) = Link::live(&h).await;
     link.watch(&pane, 40, 10).await;
-    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+    let FromMachine::Screen { .. } = link.next_not_tree().await else {
         panic!("no screen");
     };
 
     link.call(1, "focus.left", json!({"pane": pane.0})).await;
 
-    let FromRemote::Reply(reply) = link.next_not_tree().await else {
+    let FromMachine::Reply(reply) = link.next_not_tree().await else {
         panic!("the call was answered with something other than its reply");
     };
     assert_eq!(reply.seq, 1);
     loop {
         match link.within(Duration::from_millis(300)).await {
             None => break,
-            Some(FromRemote::Tree(_)) => continue,
+            Some(FromMachine::Tree(_)) => continue,
             Some(other) => panic!("the move came back: {other:?}"),
         }
     }
@@ -639,7 +639,7 @@ async fn a_focus_request_goes_to_the_link_that_watches_the_pane() {
     let pane = h.focused_pane(h.client.clone());
     let (mut link, _) = Link::live(&h).await;
     link.watch(&pane, 40, 10).await;
-    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+    let FromMachine::Screen { .. } = link.next_not_tree().await else {
         panic!("no screen");
     };
 
@@ -649,7 +649,7 @@ async fn a_focus_request_goes_to_the_link_that_watches_the_pane() {
     assert_eq!(answer.focus, Focus::Pane(pane.clone()));
     assert_eq!(
         link.next_not_tree().await,
-        FromRemote::FocusRequest(FocusRequest {
+        FromMachine::FocusRequest(FocusRequest {
             pane: pane.0.clone(),
             dir: FocusDir::Left,
         })
@@ -669,7 +669,7 @@ async fn a_focus_request_moves_the_focus_here_when_a_client_here_acted_after_the
     assert_ne!(left, right);
     let (mut link, _) = Link::live(&h).await;
     link.watch(&right, 40, 10).await;
-    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+    let FromMachine::Screen { .. } = link.next_not_tree().await else {
         panic!("no screen");
     };
     link.send(FromLocal::Input {
@@ -691,7 +691,7 @@ async fn a_focus_request_moves_the_focus_here_when_a_client_here_acted_after_the
     loop {
         match link.within(Duration::from_millis(300)).await {
             None => break,
-            Some(FromRemote::Tree(_)) => continue,
+            Some(FromMachine::Tree(_)) => continue,
             Some(other) => panic!("the link was asked to move: {other:?}"),
         }
     }

@@ -1,9 +1,9 @@
 //! The server's half of decision 0069: a machine reached over ssh joins the Navigator. The pure
-//! half, the wire format and the tree, is `domux_core::remote`.
+//! half, the wire format and the tree, is `domux_core::machine`.
 //!
-//! `serve` is the remote side of a link. The local side is here: `Links` is what the core
-//! knows about each remote's link, and `run` is the task that carries one attempt's frames
-//! between ssh and the core. `spawn` starts the attempts, and `pty` is the PTY of a remote
+//! `serve` is the machine's side of a link. The local side is here: `Links` is what the core
+//! knows about each machine's link, and `run` is the task that carries one attempt's frames
+//! between ssh and the core. `spawn` starts the attempts, and `pty` is the PTY of a machine
 //! pane, whose writes and resizes go over the link.
 
 pub mod pty;
@@ -15,14 +15,14 @@ use crate::core::{CoreMsg, JobReply};
 use chrono::{DateTime, Local};
 use domux_core::api::ApiError;
 use domux_core::ids::{ClientId, PaneId, TabId};
-use domux_core::names::{BIN_NAME, PRODUCT_NAME};
-use domux_core::proto::ClientMsg;
-use domux_core::remote::tree::Tree;
-use domux_core::remote::wire::{
-    encode, frame_head, json_error_head, Frame, FromLocal, FromRemote, LinkCall, LinkDecoder,
+use domux_core::machine::tree::Tree;
+use domux_core::machine::wire::{
+    encode, frame_head, json_error_head, Frame, FromLocal, FromMachine, LinkCall, LinkDecoder,
     LinkHello, Seen, KEEPALIVE_INTERVAL,
 };
-use domux_core::remote::{printed_before_link, version_mismatch, LinkState};
+use domux_core::machine::{printed_before_link, version_mismatch, LinkState};
+use domux_core::names::{BIN_NAME, PRODUCT_NAME};
+use domux_core::proto::ClientMsg;
 use domux_term::Size;
 use serde_json::Value;
 use spawn::LinkTransport;
@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 /// How many messages the core may queue for one link's writer.
 pub const LINK_QUEUE: usize = 1024;
 
-/// The longest line of ssh's that a toast or `remote list` shows, in characters.
+/// The longest line of ssh's that a toast or `machine list` shows, in characters.
 pub const LINE_LIMIT: usize = 300;
 
 /// How long the end of a link waits for ssh to exit once the link has ended, before it kills
@@ -65,14 +65,14 @@ pub struct PendingCall {
     pub client: Option<ClientId>,
     pub follow_up: FollowUp,
     /// The call moves where input lands: a pane or tab made or closed, a swap, a focus or a
-    /// zoom. Input bound for this remote's panes waits behind it.
+    /// zoom. Input bound for this machine's panes waits behind it.
     pub moves_input: bool,
-    /// The call is a focus or zoom the copy made before the remote did. A tree from before it
+    /// The call is a focus or zoom the copy made before the machine did. A tree from before it
     /// would move the copy back, so trees wait behind it.
     pub ahead: bool,
 }
 
-/// Input that waits for a remote's answer, with the tab it was typed in. It goes to that tab's
+/// Input that waits for a machine's answer, with the tab it was typed in. It goes to that tab's
 /// focused pane when it is let go, whatever the client has done since.
 pub struct HeldInput {
     pub client: ClientId,
@@ -84,11 +84,11 @@ pub struct HeldInput {
 pub const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long a link has to stay live after its first tree for its end to be tried again at once.
-/// A link that ends sooner, such as a remote that says hello and then fails, counts as a failed
+/// A link that ends sooner, such as a machine that says hello and then fails, counts as a failed
 /// attempt and waits `retry_delay`, so it is not tried on every tick.
 pub const STAYED_LIVE: Duration = Duration::from_secs(30);
 
-/// The refusal for a call to a remote whose link is not live, with the last line ssh printed.
+/// The refusal for a call to a machine whose link is not live, with the last line ssh printed.
 pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
     ApiError::unavailable(match last_line {
         Some(line) => format!("{host} is not connected: {line}"),
@@ -96,7 +96,7 @@ pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
     })
 }
 
-/// What the core knows about one remote's link.
+/// What the core knows about one machine's link.
 pub struct LinkRuntime {
     pub state: LinkState,
     /// Whether the current attempt is one the user asked for.
@@ -126,33 +126,36 @@ pub struct LinkRuntime {
     /// The sequence number of the last call or seen sent on this link.
     pub seq: u64,
     /// The sequence number of the last focus, zoom or seen sent on this link: a change the copy
-    /// made before the remote did. A tree whose `through` is below it is kept back.
+    /// made before the machine did. A tree whose `through` is below it is kept back.
     pub ahead: u64,
     /// What the current attempt's first tree did for the callers waiting on it.
     pub first_tree: FirstTree,
+    /// The hello the machine said on the live attempt: its version and what it can do. A call
+    /// it cannot run is refused before it is sent (decision 0072).
+    pub hello: Option<LinkHello>,
     /// Calls answered once the attempt is live and has sent its first tree, or with the reason
     /// it could not be reached.
     pub waiters: Vec<JobReply>,
     /// The panes this link watches, by local id, at the size each was last given. Empty while
-    /// the link is not live: the remote forgets its watches when the link ends.
+    /// the link is not live: the machine forgets its watches when the link ends.
     pub watched: HashMap<PaneId, Size>,
-    /// The size of the area each shown tab is laid out in, by local id, as the remote was last
+    /// The size of the area each shown tab is laid out in, by local id, as the machine was last
     /// told it.
     pub areas: HashMap<TabId, Size>,
-    /// The calls sent on this attempt that the remote has not answered yet, by sequence number.
+    /// The calls sent on this attempt that the machine has not answered yet, by sequence number.
     pub calls: HashMap<u64, PendingCall>,
-    /// Keys, pastes and pointer events bound for a pane of this remote, which wait while a call
+    /// Keys, pastes and pointer events bound for a pane of this machine, which wait while a call
     /// that moves where input lands is in flight, so they reach the pane the call leaves behind.
     /// They go in order once the last such reply arrives, or after `HOLD_LIMIT`.
     pub held: VecDeque<HeldInput>,
     /// When the oldest held input started waiting.
     pub held_since: Option<DateTime<Local>>,
-    /// The focused and zoomed pane of each tab of this remote, by local id, as the remote last
+    /// The focused and zoomed pane of each tab of this machine, by local id, as the machine last
     /// said or was last told. A tab of the copy that differs has been moved here, and the move is
     /// sent.
     pub focus: HashMap<TabId, (PaneId, Option<PaneId>)>,
-    /// The newest tree that came before the remote had seen the last change the copy made ahead
-    /// of it. The remote sends no tree when only its `through` moved, so this is applied once no
+    /// The newest tree that came before the machine had seen the last change the copy made ahead
+    /// of it. The machine sends no tree when only its `through` moved, so this is applied once no
     /// focus or zoom is in flight.
     pub kept_tree: Option<Tree>,
 }
@@ -174,6 +177,7 @@ impl LinkRuntime {
             seq: 0,
             ahead: 0,
             first_tree: FirstTree::Waiting,
+            hello: None,
             waiters: Vec::new(),
             watched: HashMap::new(),
             areas: HashMap::new(),
@@ -185,7 +189,7 @@ impl LinkRuntime {
         }
     }
 
-    /// Sends a call to the remote's handler with the next sequence number, and keeps `pending`
+    /// Sends a call to the machine's handler with the next sequence number, and keeps `pending`
     /// until its reply arrives. A link that is not live, or whose queue is full, hands
     /// `pending` back with the reason, boxed because a pending call is large.
     pub fn call(
@@ -222,7 +226,7 @@ impl LinkRuntime {
         Ok(())
     }
 
-    /// Tells the remote that the view here focused `pane`, named in the remote's ids, with the
+    /// Tells the machine that the view here focused `pane`, named in the machine's ids, with the
     /// next sequence number.
     pub fn seen(&mut self, host: &str, pane: String) {
         let Some(tx) = self.tx.as_ref().filter(|_| self.state == LinkState::Live) else {
@@ -238,8 +242,8 @@ impl LinkRuntime {
         }
     }
 
-    /// A tree from the remote: answered unless it is from before a change the copy made ahead of
-    /// the remote, which it would undo; such a tree is kept, and the tree the remote sends
+    /// A tree from the machine: answered unless it is from before a change the copy made ahead of
+    /// the machine, which it would undo; such a tree is kept, and the tree the machine sends
     /// before the reply replaces it. A tree from before any other call is applied: that call's
     /// change is simply not in it yet.
     pub fn take_tree(&mut self, tree: Tree) -> Option<Tree> {
@@ -251,7 +255,7 @@ impl LinkRuntime {
         Some(tree)
     }
 
-    /// The tree kept back, once no focus or zoom is in flight. The remote skips a tree that would
+    /// The tree kept back, once no focus or zoom is in flight. The machine skips a tree that would
     /// differ from the last only in its `through`, so the newest tree it sent is the one that
     /// holds every call it has answered.
     pub fn settled_tree(&mut self) -> Option<Tree> {
@@ -261,7 +265,7 @@ impl LinkRuntime {
         }
     }
 
-    /// Whether input bound for this remote's panes waits now.
+    /// Whether input bound for this machine's panes waits now.
     pub fn holds_input(&self) -> bool {
         self.calls.values().any(|call| call.moves_input)
     }
@@ -276,7 +280,7 @@ impl LinkRuntime {
     }
 
     /// The held input, in order, to be run now. With `give_up`, the calls in flight hold no
-    /// more input either: the remote is too slow to wait for.
+    /// more input either: the machine is too slow to wait for.
     pub fn release(&mut self, give_up: bool) -> VecDeque<HeldInput> {
         if give_up {
             for call in self.calls.values_mut() {
@@ -296,7 +300,7 @@ impl LinkRuntime {
         (calls, dropped)
     }
 
-    /// Starts this attempt's calls from nothing: the remote numbers what it has seen per link.
+    /// Starts this attempt's calls from nothing: the machine numbers what it has seen per link.
     pub fn start_calls(&mut self) {
         self.seq = 0;
         self.ahead = 0;
@@ -322,7 +326,7 @@ impl LinkRuntime {
     }
 }
 
-/// Every remote's link, by host. A remote with no entry has not been tried since this server
+/// Every machine's link, by host. A machine with no entry has not been tried since this server
 /// started, and reads as down.
 #[derive(Default)]
 pub struct Links {
@@ -337,7 +341,7 @@ impl Links {
             .map_or(LinkState::Down, |runtime| runtime.state)
     }
 
-    /// Every remote's state, by host, for a frame: a remote with no entry has not been tried.
+    /// Every machine's state, by host, for a frame: a machine with no entry has not been tried.
     pub fn states(&self) -> HashMap<String, LinkState> {
         self.runtimes
             .iter()
@@ -347,6 +351,24 @@ impl Links {
 
     pub fn last_line(&self, host: &str) -> Option<&str> {
         self.runtimes.get(host)?.last_line.as_deref()
+    }
+
+    /// The refusal for a call that needs `capability` on `host`, when the hello `host` said on
+    /// its live link does not name it. `doing` says what the call does, as in "rename a
+    /// project". A link that is not live has no hello to go by, and is refused elsewhere.
+    pub fn lacks(&self, host: &str, capability: &str, doing: &str) -> Option<ApiError> {
+        let runtime = self.runtimes.get(host)?;
+        let hello = runtime
+            .hello
+            .as_ref()
+            .filter(|_| runtime.state == LinkState::Live)?;
+        (!hello.can(capability)).then(|| {
+            ApiError::unavailable(format!(
+                "{host} runs {PRODUCT_NAME} {}, which cannot {doing}; install {PRODUCT_NAME} {} there",
+                hello.version,
+                domux_core::VERSION
+            ))
+        })
     }
 
     /// The runtime of `host`, made when there is none.
@@ -370,16 +392,16 @@ impl Links {
     }
 }
 
-/// The sentence that ends a link to a remote whose server answered `link.open` with an error
+/// The sentence that ends a link to a machine whose server answered `link.open` with an error
 /// line: a domux from before the link.
 pub fn knows_no_link(host: &str) -> String {
     let ours = domux_core::VERSION;
     format!(
-        "{host} has a {PRODUCT_NAME} that does not know the link; run {BIN_NAME} remote add {host} to install {PRODUCT_NAME} {ours} there"
+        "{host} has a {PRODUCT_NAME} that does not know the link; run {BIN_NAME} machine add {host} to install {PRODUCT_NAME} {ours} there"
     )
 }
 
-/// The sentence that refuses a caller when a remote's first tree could not be read. The link
+/// The sentence that refuses a caller when a machine's first tree could not be read. The link
 /// stays up, and the next tree this build can read replaces the copy.
 pub fn unreadable_tree(host: &str) -> String {
     format!(
@@ -392,7 +414,7 @@ pub fn unreadable_tree(host: &str) -> String {
 pub enum FirstTree {
     /// No tree yet, so a caller waits for one.
     Waiting,
-    /// A tree arrived, so the copy holds the remote's projects and a caller is answered at once.
+    /// A tree arrived, so the copy holds the machine's projects and a caller is answered at once.
     Read,
     /// The first tree could not be read, so a caller is refused with `unreadable_tree`.
     Unreadable,
@@ -407,7 +429,7 @@ enum Outcome {
 }
 
 /// Carries one attempt: writes this build's hello, reads ssh's stderr into `LinkLine`s and
-/// the remote's frames into `LinkOpened` and `LinkIn`, and writes what the core queues on
+/// the machine's frames into `LinkOpened` and `LinkIn`, and writes what the core queues on
 /// `rx`. At the end it waits for ssh and sends `LinkEnded`. A link the core dropped, by
 /// closing `rx`, kills ssh and sends nothing.
 pub async fn run(
@@ -444,7 +466,7 @@ pub async fn run(
         Outcome::Ended(reason) => reason,
     };
     if let Some(child) = child.as_mut() {
-        // A link this side ended still has ssh running. One the remote ended has an ssh on its
+        // A link this side ended still has ssh running. One the machine ended has an ssh on its
         // way out, which gets a moment before it is killed too.
         if reason.is_some() {
             let _ = child.start_kill();
@@ -573,7 +595,7 @@ async fn carry(
         let hello = encode(&FromLocal::Hello(LinkHello::ours())).map_err(std::io::Error::other)?;
         writer.write_all(&hello).await?;
         writer.flush().await?;
-        // The remote closes a link that has gone quiet for `KEEPALIVE_SILENCE`, so a link
+        // The machine closes a link that has gone quiet for `KEEPALIVE_SILENCE`, so a link
         // whose laptop vanished does not stay open there.
         let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, KEEPALIVE_INTERVAL);
@@ -590,7 +612,7 @@ async fn carry(
                     writer.write_all(&frame).await?;
                     writer.flush().await?;
                 }
-                Err(e) => tracing::warn!("a message to the remote could not be encoded: {e}"),
+                Err(e) => tracing::warn!("a message to the machine could not be encoded: {e}"),
             }
         }
         std::io::Result::Ok(())
@@ -609,8 +631,8 @@ async fn carry(
     }
 }
 
-/// Reads the remote's frames: a hello first, then the rest, each sent to the core. Answers the
-/// sentence that ends the link when this side ends it, and `None` when the remote did.
+/// Reads the machine's frames: a hello first, then the rest, each sent to the core. Answers the
+/// sentence that ends the link when this side ends it, and `None` when the machine did.
 async fn read_frames(
     host: &str,
     attempt: u64,
@@ -632,16 +654,16 @@ async fn read_frames(
                     ))
                 }
             };
-            let msg = match FromRemote::from_frame(kind, &body) {
+            let msg = match FromMachine::from_frame(kind, &body) {
                 Ok(Some(msg)) => msg,
                 // A type this build does not know (`wire`).
                 Ok(None) => continue,
                 // The copy stays as the last tree left it, and the next tree replaces it.
-                Err(e) if kind == FromRemote::TREE_KIND => {
+                Err(e) if kind == FromMachine::TREE_KIND => {
                     tracing::warn!(
                         "a tree from {host} could not be read, so the copy is kept: {e}"
                     );
-                    // Every one is reported: the copy stops following the remote, and the
+                    // Every one is reported: the copy stops following the machine, and the
                     // user is told why.
                     if opened {
                         let unreadable = CoreMsg::LinkTreeUnreadable {
@@ -661,7 +683,7 @@ async fn read_frames(
                 }
             };
             let to_core = match (opened, msg) {
-                (false, FromRemote::Hello(hello)) => {
+                (false, FromMachine::Hello(hello)) => {
                     if let Some(sentence) = version_mismatch(host, &hello) {
                         return Some(sentence);
                     }
@@ -707,8 +729,8 @@ async fn read_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domux_core::remote::tree::Tree;
-    use domux_core::remote::wire::{Decoded, LINK_VERSION};
+    use domux_core::machine::tree::Tree;
+    use domux_core::machine::wire::{Decoded, LINK_VERSION};
 
     /// A transport whose reader gives `stdout` and whose stderr gives `stderr`, and the far
     /// end of its writer.
@@ -731,7 +753,7 @@ mod tests {
         std::iter::from_fn(|| core_rx.try_recv().ok()).collect()
     }
 
-    fn frame(msg: &FromRemote) -> Vec<u8> {
+    fn frame(msg: &FromMachine) -> Vec<u8> {
         encode(msg).unwrap()
     }
 
@@ -749,7 +771,7 @@ mod tests {
     #[tokio::test]
     async fn the_link_task_says_its_hello_first() {
         let (writer, mut far) = tokio::io::duplex(64 * 1024);
-        // The remote says nothing until the test has read what the task wrote.
+        // The machine says nothing until the test has read what the task wrote.
         let (reader, stdout) = tokio::io::duplex(64);
         let transport = LinkTransport {
             reader: Box::pin(reader),
@@ -780,7 +802,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    /// The remote closes a link that has gone quiet, so the link task speaks every
+    /// The machine closes a link that has gone quiet, so the link task speaks every
     /// `KEEPALIVE_INTERVAL` even when the core has nothing to send.
     #[tokio::test(start_paused = true)]
     async fn the_link_task_sends_a_keepalive_while_the_core_says_nothing() {
@@ -839,17 +861,17 @@ mod tests {
                 "x".repeat(LINE_LIMIT).as_str()
             ]
         );
-        assert_eq!(ended(&msgs), None, "the remote ended it, so no sentence");
+        assert_eq!(ended(&msgs), None, "the machine ended it, so no sentence");
     }
 
     #[tokio::test]
-    async fn an_error_line_where_a_hello_belongs_says_the_remote_knows_no_link() {
+    async fn an_error_line_where_a_hello_belongs_says_the_machine_knows_no_link() {
         let (transport, _far) = transport(b"{\"error\":{}}\n".to_vec(), "");
         let msgs = messages(transport).await;
         assert_eq!(
             ended(&msgs).unwrap(),
             format!(
-                "devbox has a domux that does not know the link; run domux remote add devbox to install domux {} there",
+                "devbox has a domux that does not know the link; run domux machine add devbox to install domux {} there",
                 domux_core::VERSION
             )
         );
@@ -865,11 +887,11 @@ mod tests {
         };
         let bad = |stdout: &mut Vec<u8>| {
             stdout.extend_from_slice(&3u32.to_be_bytes());
-            stdout.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
+            stdout.extend_from_slice(&[FromMachine::TREE_KIND, b'{', b'x']);
         };
-        let mut stdout = frame(&FromRemote::Hello(LinkHello::ours()));
+        let mut stdout = frame(&FromMachine::Hello(LinkHello::ours()));
         bad(&mut stdout);
-        stdout.extend(frame(&FromRemote::Tree(good.clone())));
+        stdout.extend(frame(&FromMachine::Tree(good.clone())));
         bad(&mut stdout);
         let (transport, _far) = transport(stdout, "");
 
@@ -883,7 +905,7 @@ mod tests {
             "the first tree did not read, and the core heard of it"
         );
         assert!(
-            matches!(&msgs[2], CoreMsg::LinkIn { msg: FromRemote::Tree(tree), .. } if *tree == good),
+            matches!(&msgs[2], CoreMsg::LinkIn { msg: FromMachine::Tree(tree), .. } if *tree == good),
             "the good tree after the bad one reached the core"
         );
         assert!(
@@ -897,7 +919,7 @@ mod tests {
     #[tokio::test]
     async fn text_where_the_link_belongs_names_a_shell_startup_file() {
         let mut stdout = b"Welcome to devbox\n".to_vec();
-        stdout.extend(frame(&FromRemote::Hello(LinkHello::ours())));
+        stdout.extend(frame(&FromMachine::Hello(LinkHello::ours())));
         let (transport, _far) = transport(stdout, "");
         let msgs = messages(transport).await;
         assert_eq!(
@@ -909,7 +931,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_frame_that_is_no_hello_ends_the_link() {
-        let (transport, _far) = transport(frame(&FromRemote::Tree(Tree::default())), "");
+        let (transport, _far) = transport(frame(&FromMachine::Tree(Tree::default())), "");
         let msgs = messages(transport).await;
         assert_eq!(
             ended(&msgs).unwrap(),
@@ -958,7 +980,7 @@ mod tests {
         }
     }
 
-    /// A focus the copy made before the remote.
+    /// A focus the copy made before the machine.
     fn focus() -> PendingCall {
         PendingCall {
             ahead: true,
@@ -973,7 +995,7 @@ mod tests {
         }
     }
 
-    /// A focus the copy made first would be undone by a tree from before the remote made it.
+    /// A focus the copy made first would be undone by a tree from before the machine made it.
     #[test]
     fn a_tree_older_than_the_last_focus_is_not_applied() {
         let (mut runtime, mut rx) = live();
@@ -1027,7 +1049,7 @@ mod tests {
         assert_eq!(runtime.take_tree(tree(1)), Some(tree(1)));
     }
 
-    /// The remote sends no tree for a focus that changed nothing, so the tree kept back is the
+    /// The machine sends no tree for a focus that changed nothing, so the tree kept back is the
     /// newest there is once the reply has come.
     #[test]
     fn a_kept_tree_is_applied_once_no_focus_is_in_flight() {
@@ -1095,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_nobody_tried_reads_as_down() {
+    fn a_machine_nobody_tried_reads_as_down() {
         let links = Links::default();
         assert_eq!(links.state("devbox"), LinkState::Down);
         assert_eq!(links.last_line("devbox"), None);

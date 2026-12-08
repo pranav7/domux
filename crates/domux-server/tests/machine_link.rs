@@ -1,23 +1,23 @@
-//! The local half of a link (decision 0069): `remote.add` connects to another machine's domux,
-//! keeps a copy of its Navigator, and keeps the link up. Every remote here is another harness
+//! The local half of a link (decision 0069): `machine.add` connects to another machine's domux,
+//! keeps a copy of its Navigator, and keeps the link up. Every machine here is another harness
 //! reached through `FakeLinkSpawner`, so no test runs ssh.
 
 mod support;
 
-use domux_core::api::{ErrorCode, RemoteInfo};
+use domux_core::api::{ErrorCode, MachineInfo};
+use domux_core::machine::wire::{encode, FromMachine, LinkHello, LINK_VERSION};
+use domux_core::machine::{version_mismatch, LinkState};
 use domux_core::model::agent::AgentKind;
 use domux_core::model::{Model, Project};
-use domux_core::remote::wire::{encode, FromRemote, LinkHello, LINK_VERSION};
-use domux_core::remote::{version_mismatch, LinkState};
 use domux_server::testing::Harness;
 use serde_json::json;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
-use support::remote::{
-    copy, harness, linked, remote_info, remotes, stay_live, take_down, tried_again, wait_for_model,
-    wait_for_remote, DEADLINE, HOST,
+use support::machine::{
+    copy, harness, linked, machine_info, machines, stay_live, take_down, tried_again,
+    wait_for_machine, wait_for_model, DEADLINE, HOST,
 };
 
 /// Sends a call on a connection of its own and does not wait for the answer, for a call that
@@ -33,47 +33,47 @@ async fn call_without_waiting(h: &Harness, method: &str, params: serde_json::Val
 }
 
 #[tokio::test]
-async fn adding_a_remote_brings_its_projects_into_the_copy() {
-    let (mut local, remote) = linked().await;
+async fn adding_a_machine_brings_its_projects_into_the_copy() {
+    let (mut local, machine) = linked().await;
 
-    let theirs = remote.model();
+    let theirs = machine.model();
     let model = local.model();
     let copied = copy(&model);
     assert_eq!(copied.len(), theirs.projects.len());
     assert_eq!(copied[0].name, theirs.projects[0].name);
     let tabs = |p: &Project| p.workspaces.iter().map(|w| w.tabs.len()).sum::<usize>();
     assert_eq!(tabs(copied[0]), tabs(&theirs.projects[0]));
-    let here = model.projects.iter().find(|p| p.remote.is_none()).unwrap();
+    let here = model.projects.iter().find(|p| p.machine.is_none()).unwrap();
     assert_ne!(copied[0].id, here.id, "the copy has ids of its own");
 
-    let info = remote_info(&mut local).await;
+    let info = machine_info(&mut local).await;
     assert_eq!(info.host, HOST);
     assert_eq!(info.command, "domux");
     assert_eq!(info.state, LinkState::Live);
     assert_eq!(info.projects, 1);
 }
 
-/// `domux remote add` prints the count from this answer, so the answer waits for the first
+/// `domux machine add` prints the count from this answer, so the answer waits for the first
 /// tree rather than coming at the hello, when the copy is still empty.
 #[tokio::test]
-async fn remote_add_answers_once_the_copy_holds_the_remote_s_projects() {
-    let remote = harness().await;
+async fn machine_add_answers_once_the_copy_holds_the_machine_s_projects() {
+    let machine = harness().await;
     let mut local = harness().await;
-    local.links.route(HOST, remote.socket_path().to_path_buf());
+    local.links.route(HOST, machine.socket_path().to_path_buf());
 
     let answer = local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap();
 
-    let info: RemoteInfo = serde_json::from_value(answer).unwrap();
+    let info: MachineInfo = serde_json::from_value(answer).unwrap();
     assert_eq!(info.state, LinkState::Live);
-    assert_eq!(info.projects, remote.model().projects.len());
+    assert_eq!(info.projects, machine.model().projects.len());
     assert_eq!(copy(&local.model()).len(), info.projects);
     // A connect to the live link answers at once, with the same count.
-    let again: RemoteInfo = serde_json::from_value(
+    let again: MachineInfo = serde_json::from_value(
         local
-            .api("remote.connect", json!({"host": HOST}))
+            .api("machine.connect", json!({"host": HOST}))
             .await
             .unwrap(),
     )
@@ -81,38 +81,38 @@ async fn remote_add_answers_once_the_copy_holds_the_remote_s_projects() {
     assert_eq!(again.projects, info.projects);
 }
 
-/// A remote that sends a tree this build cannot read sends the next one only after a change, so
+/// A machine that sends a tree this build cannot read sends the next one only after a change, so
 /// a caller waiting for the first tree is refused rather than left waiting. The link stays up.
 #[tokio::test]
 async fn a_first_tree_that_cannot_be_read_refuses_the_connect_and_keeps_the_link() {
     let mut local = harness().await;
-    let mut bytes = encode(&FromRemote::Hello(LinkHello::ours())).unwrap();
+    let mut bytes = encode(&FromMachine::Hello(LinkHello::ours())).unwrap();
     let body = b"not a tree";
     bytes.extend_from_slice(&u32::try_from(body.len() + 1).unwrap().to_be_bytes());
-    bytes.push(FromRemote::TREE_KIND);
+    bytes.push(FromMachine::TREE_KIND);
     bytes.extend_from_slice(body);
     local.links.answer_frames(HOST, bytes);
     let sentence = "devbox sent its projects in a form this domux cannot read; run the same domux version on both machines";
 
     // The harness gives up on a call that is not answered within 5 s.
     let err = local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
 
     assert_eq!(err.code, ErrorCode::Unavailable);
     assert_eq!(err.message, sentence);
-    assert_eq!(remote_info(&mut local).await.state, LinkState::Live);
+    assert_eq!(machine_info(&mut local).await.state, LinkState::Live);
     // A connect to the same link is refused at once, with the same sentence.
     let err = local
-        .api("remote.connect", json!({"host": HOST}))
+        .api("machine.connect", json!({"host": HOST}))
         .await
         .unwrap_err();
     assert_eq!(err.message, sentence);
 }
 
 #[tokio::test]
-async fn a_remote_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
+async fn a_machine_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
     let mut local = harness().await;
     local.links.refuse(
         HOST,
@@ -123,7 +123,7 @@ async fn a_remote_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
     );
 
     let err = local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
 
@@ -132,7 +132,7 @@ async fn a_remote_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
         err.message,
         "devbox could not be reached: ssh: connect to host devbox port 22: timed out"
     );
-    let info = remote_info(&mut local).await;
+    let info = machine_info(&mut local).await;
     assert_eq!(info.state, LinkState::Down);
     assert_eq!(
         info.last_line.as_deref(),
@@ -148,7 +148,7 @@ async fn a_failed_link_is_tried_again_after_two_seconds_then_four() {
         .links
         .refuse(HOST, &["ssh: connect to host devbox: refused"]);
     local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
     assert_eq!(local.links.attempts().len(), 1);
@@ -160,7 +160,7 @@ async fn a_failed_link_is_tried_again_after_two_seconds_then_four() {
     local.advance(Duration::from_secs(1));
     local.tick().await;
     assert_eq!(local.links.attempts().len(), 2, "not tried again at 2 s");
-    wait_for_remote(&mut local, "the second failure", |r| {
+    wait_for_machine(&mut local, "the second failure", |r| {
         r.state == LinkState::Down
     })
     .await;
@@ -179,14 +179,14 @@ async fn background_attempts_say_so_and_foreground_ones_do_not() {
     let mut local = harness().await;
     local.links.refuse(HOST, &[]);
     local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
     local.advance(Duration::from_secs(2));
     local.tick().await;
-    wait_for_remote(&mut local, "the retry", |r| r.state == LinkState::Down).await;
+    wait_for_machine(&mut local, "the retry", |r| r.state == LinkState::Down).await;
     local
-        .api("remote.connect", json!({"host": HOST}))
+        .api("machine.connect", json!({"host": HOST}))
         .await
         .unwrap_err();
 
@@ -199,15 +199,15 @@ async fn background_attempts_say_so_and_foreground_ones_do_not() {
 
 #[tokio::test]
 async fn a_live_link_that_ends_is_tried_again_at_once() {
-    let (mut local, mut remote) = linked().await;
+    let (mut local, mut machine) = linked().await;
     stay_live(&local);
 
-    // An upgrade ends every link the remote serves and keeps its socket listening.
-    remote.upgrade().await;
+    // An upgrade ends every link the machine serves and keeps its socket listening.
+    machine.upgrade().await;
 
     // The clock never moves, so only a link tried again at once can come back.
     tried_again(&mut local, 2).await;
-    wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
+    wait_for_machine(&mut local, "the link back", |r| r.state == LinkState::Live).await;
     assert_eq!(local.links.attempts()[1], (HOST.to_string(), true));
 }
 
@@ -215,10 +215,10 @@ async fn a_live_link_that_ends_is_tried_again_at_once() {
 /// the 2 s a first failure waits rather than being tried on every tick.
 #[tokio::test]
 async fn a_live_link_that_ends_at_once_waits_before_it_is_tried_again() {
-    let (mut local, mut remote) = linked().await;
+    let (mut local, mut machine) = linked().await;
 
-    remote.upgrade().await;
-    wait_for_remote(&mut local, "the link down", |r| r.state == LinkState::Down).await;
+    machine.upgrade().await;
+    wait_for_machine(&mut local, "the link down", |r| r.state == LinkState::Down).await;
     for _ in 0..5 {
         local.tick().await;
     }
@@ -226,7 +226,7 @@ async fn a_live_link_that_ends_at_once_waits_before_it_is_tried_again() {
 
     local.advance(Duration::from_secs(2));
     tried_again(&mut local, 2).await;
-    wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
+    wait_for_machine(&mut local, "the link back", |r| r.state == LinkState::Live).await;
 }
 
 #[tokio::test]
@@ -236,7 +236,7 @@ async fn a_foreground_connect_shows_each_line_ssh_prints_as_a_toast() {
         .links
         .hang(HOST, &["Starting the machine", "Waiting for its ssh"]);
 
-    let _call = call_without_waiting(&local, "remote.add", json!({"host": HOST})).await;
+    let _call = call_without_waiting(&local, "machine.add", json!({"host": HOST})).await;
 
     let client = local.client.clone();
     local
@@ -246,9 +246,31 @@ async fn a_foreground_connect_shows_each_line_ssh_prints_as_a_toast() {
             DEADLINE,
         )
         .await;
-    let info = remote_info(&mut local).await;
+    let info = machine_info(&mut local).await;
     assert_eq!(info.state, LinkState::Connecting);
     assert_eq!(info.last_line.as_deref(), Some("Waiting for its ssh"));
+}
+
+/// A ProxyCommand that already says the host in front of its lines is not said twice
+/// (decision 0072).
+#[tokio::test]
+async fn a_line_that_already_starts_with_the_host_is_shown_as_it_is() {
+    let mut local = harness().await;
+    local
+        .links
+        .hang(HOST, &["devbox: starting devbox-pranav (about a minute)"]);
+
+    let _call = call_without_waiting(&local, "machine.add", json!({"host": HOST})).await;
+
+    let client = local.client.clone();
+    let frame = local
+        .wait_for(client, |f| f.contains("starting devbox-pranav"), DEADLINE)
+        .await;
+    assert!(frame.contains("devbox: starting devbox-pranav"), "{frame}");
+    assert!(
+        !frame.contains("devbox: devbox:"),
+        "the host twice:\n{frame}"
+    );
 }
 
 #[tokio::test]
@@ -256,7 +278,7 @@ async fn a_background_failure_toasts_nothing() {
     let mut local = harness().await;
     local.links.refuse(HOST, &["Connection refused"]);
     local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
     let client = local.client.clone();
@@ -272,7 +294,7 @@ async fn a_background_failure_toasts_nothing() {
     local.advance(Duration::from_secs(7));
     local.tick().await;
     assert_eq!(local.links.attempts().len(), 2);
-    wait_for_remote(&mut local, "the background failure", |r| {
+    wait_for_machine(&mut local, "the background failure", |r| {
         r.state == LinkState::Down
     })
     .await;
@@ -283,26 +305,26 @@ async fn a_background_failure_toasts_nothing() {
         "a toast for a background attempt:\n{frame}"
     );
     assert!(!frame.contains("Connection refused"), "{frame}");
-    let info = remote_info(&mut local).await;
+    let info = machine_info(&mut local).await;
     assert_eq!(info.last_line.as_deref(), Some("Connection refused"));
 }
 
 #[tokio::test]
-async fn remote_connect_answers_once_the_link_is_live() {
-    let remote = harness().await;
+async fn machine_connect_answers_once_the_link_is_live() {
+    let machine = harness().await;
     let mut local = harness().await;
     local
         .links
         .refuse(HOST, &["ssh: Could not resolve hostname devbox"]);
     local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
-    local.links.route(HOST, remote.socket_path().to_path_buf());
+    local.links.route(HOST, machine.socket_path().to_path_buf());
 
-    let info: RemoteInfo = serde_json::from_value(
+    let info: MachineInfo = serde_json::from_value(
         local
-            .api("remote.connect", json!({"host": HOST}))
+            .api("machine.connect", json!({"host": HOST}))
             .await
             .unwrap(),
     )
@@ -312,9 +334,9 @@ async fn remote_connect_answers_once_the_link_is_live() {
     assert_eq!(info.last_line, None, "a live link has no reason to give");
     // A live link answers at once, with no new attempt.
     let attempts = local.links.attempts().len();
-    let again: RemoteInfo = serde_json::from_value(
+    let again: MachineInfo = serde_json::from_value(
         local
-            .api("remote.connect", json!({"host": HOST}))
+            .api("machine.connect", json!({"host": HOST}))
             .await
             .unwrap(),
     )
@@ -324,37 +346,37 @@ async fn remote_connect_answers_once_the_link_is_live() {
 }
 
 #[tokio::test]
-async fn adding_a_remote_twice_is_a_conflict_and_connects_nothing() {
-    let (mut local, _remote) = linked().await;
+async fn adding_a_machine_twice_is_a_conflict_and_connects_nothing() {
+    let (mut local, _machine) = linked().await;
 
     let err = local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
 
     assert_eq!(err.code, ErrorCode::Conflict);
-    assert_eq!(err.message, "devbox is already a remote");
+    assert_eq!(err.message, "devbox is already a machine");
     assert_eq!(local.links.attempts().len(), 1);
-    assert_eq!(remote_info(&mut local).await.state, LinkState::Live);
+    assert_eq!(machine_info(&mut local).await.state, LinkState::Live);
 }
 
 #[tokio::test]
-async fn remote_connect_names_a_host_that_is_no_remote() {
+async fn machine_connect_names_a_host_that_is_no_machine() {
     let mut local = harness().await;
     let err = local
-        .api("remote.connect", json!({"host": HOST}))
+        .api("machine.connect", json!({"host": HOST}))
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
     assert_eq!(
         err.message,
-        "devbox is not a remote; add it with domux remote add devbox"
+        "devbox is not a machine; add it with domux machine add devbox"
     );
     assert!(local.links.attempts().is_empty());
 }
 
 #[tokio::test]
-async fn a_remote_with_a_newer_link_version_is_down_with_both_versions_named() {
+async fn a_machine_with_a_newer_link_version_is_down_with_both_versions_named() {
     let mut local = harness().await;
     let hello = LinkHello {
         version: "9.9.9".to_string(),
@@ -364,7 +386,7 @@ async fn a_remote_with_a_newer_link_version_is_down_with_both_versions_named() {
     local.links.answer_hello(HOST, hello.clone());
 
     let err = local
-        .api("remote.add", json!({"host": HOST}))
+        .api("machine.add", json!({"host": HOST}))
         .await
         .unwrap_err();
 
@@ -376,19 +398,19 @@ async fn a_remote_with_a_newer_link_version_is_down_with_both_versions_named() {
         err.message,
         format!("devbox could not be reached: {sentence}")
     );
-    let info = remote_info(&mut local).await;
+    let info = machine_info(&mut local).await;
     assert_eq!(info.state, LinkState::Down);
     assert_eq!(info.last_line, Some(sentence));
 }
 
 #[tokio::test]
 async fn an_upgrade_drops_the_links_and_connects_them_again() {
-    let (mut local, _remote) = linked().await;
+    let (mut local, _machine) = linked().await;
 
     local.upgrade().await;
 
     local.tick().await;
-    let info = wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
+    let info = wait_for_machine(&mut local, "the link back", |r| r.state == LinkState::Live).await;
     assert_eq!(info.projects, 1);
     let host = || HOST.to_string();
     assert_eq!(local.links.attempts(), [(host(), false), (host(), true)]);
@@ -396,7 +418,7 @@ async fn an_upgrade_drops_the_links_and_connects_them_again() {
 
 #[tokio::test]
 async fn an_upgrade_keeps_the_copy_and_spawns_nothing_for_it() {
-    let (mut local, _remote) = linked().await;
+    let (mut local, _machine) = linked().await;
     let before = local.model();
     let spawned = local.spawner.as_ref().unwrap().requests().len();
 
@@ -447,38 +469,38 @@ async fn an_upgrade_keeps_the_copy_and_spawns_nothing_for_it() {
 }
 
 #[tokio::test]
-async fn removing_a_remote_takes_its_projects_off_the_copy() {
-    let (mut local, _remote) = linked().await;
+async fn removing_a_machine_takes_its_projects_off_the_copy() {
+    let (mut local, _machine) = linked().await;
 
     local
-        .api("remote.remove", json!({"host": HOST}))
+        .api("machine.remove", json!({"host": HOST}))
         .await
         .unwrap();
 
     let model = local.model();
     assert!(copy(&model).is_empty());
-    assert!(model.remotes.is_empty());
-    assert!(model.remote(HOST).is_none());
-    assert!(remotes(&mut local).await.is_empty());
+    assert!(model.machines.is_empty());
+    assert!(model.machine(HOST).is_none());
+    assert!(machines(&mut local).await.is_empty());
     assert_eq!(model.projects.len(), 1, "the local project stays");
 }
 
-/// The client is on the remote's tab when the copy goes, so it moves to a tab the model holds,
+/// The client is on the machine's tab when the copy goes, so it moves to a tab the model holds,
 /// as a client in a removed project does.
 #[tokio::test]
-async fn removing_a_remote_moves_a_client_off_its_tab() {
-    let (mut local, _remote) = linked().await;
+async fn removing_a_machine_moves_a_client_off_its_tab() {
+    let (mut local, _machine) = linked().await;
     let model = local.model();
-    let remote_ws = copy(&model)[0].workspaces[0].id.clone();
+    let machine_ws = copy(&model)[0].workspaces[0].id.clone();
     local
-        .api("workspace.focus", json!({"workspace": remote_ws}))
+        .api("workspace.focus", json!({"workspace": machine_ws}))
         .await
         .unwrap();
     let client = local.client.clone();
-    assert_eq!(local.model().client(&client).unwrap().workspace, remote_ws);
+    assert_eq!(local.model().client(&client).unwrap().workspace, machine_ws);
 
     local
-        .api("remote.remove", json!({"host": HOST}))
+        .api("machine.remove", json!({"host": HOST}))
         .await
         .unwrap();
 
@@ -491,11 +513,11 @@ async fn removing_a_remote_moves_a_client_off_its_tab() {
     assert!(model.tab(&view.tab).is_some(), "the client's tab went");
 }
 
-/// The remote closed the tab the local client is on, and gave its workspace a new one. The
+/// The machine closed the tab the local client is on, and gave its workspace a new one. The
 /// client moves to the tab that is there.
 #[tokio::test]
 async fn a_tree_that_drops_the_tab_a_client_is_on_moves_the_client() {
-    let (mut local, mut remote) = linked().await;
+    let (mut local, mut machine) = linked().await;
     let model = local.model();
     let ws = copy(&model)[0].workspaces[0].clone();
     let old_tab = ws.tabs[0].id.clone();
@@ -506,7 +528,7 @@ async fn a_tree_that_drops_the_tab_a_client_is_on_moves_the_client() {
     let client = local.client.clone();
     assert_eq!(local.model().client(&client).unwrap().tab, old_tab);
 
-    remote.api("tab.close", json!({})).await.unwrap();
+    machine.api("tab.close", json!({})).await.unwrap();
 
     let model = wait_for_model(&mut local, "the new tab in the copy", |m| {
         m.workspace(&ws.id)
@@ -518,30 +540,30 @@ async fn a_tree_that_drops_the_tab_a_client_is_on_moves_the_client() {
     assert_eq!(view.tab, model.workspace(&ws.id).unwrap().tabs[0].id);
 }
 
-/// `agent.list` on this machine names the remote a record was copied from, and the remote's own
-/// list keeps its shape: a record of its own machine carries no `remote` at all.
+/// `agent.list` on this machine names the machine a record was copied from, and the machine's own
+/// list keeps its shape: a record of its own machine carries no `machine` at all.
 #[tokio::test]
-async fn agent_list_on_the_laptop_names_the_remote_and_on_the_remote_does_not() {
-    let (mut local, mut remote) = linked().await;
-    let pane = remote.focused_pane(remote.client.clone());
-    remote
+async fn agent_list_on_the_laptop_names_the_machine_and_on_the_machine_does_not() {
+    let (mut local, mut machine) = linked().await;
+    let pane = machine.focused_pane(machine.client.clone());
+    machine
         .report(
             pane,
             AgentKind::Claude,
             r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#,
         )
         .await;
-    wait_for_model(&mut local, "the remote's agent", |m| !m.agents.is_empty()).await;
+    wait_for_model(&mut local, "the machine's agent", |m| !m.agents.is_empty()).await;
 
     let here = local.api("agent.list", json!({})).await.unwrap();
-    let there = remote.api("agent.list", json!({})).await.unwrap();
+    let there = machine.api("agent.list", json!({})).await.unwrap();
 
     assert_eq!(here["agents"].as_array().unwrap().len(), 1, "{here}");
-    assert_eq!(here["agents"][0]["remote"], HOST, "{here}");
+    assert_eq!(here["agents"][0]["machine"], HOST, "{here}");
     assert_eq!(there["agents"].as_array().unwrap().len(), 1, "{there}");
     assert!(
-        there["agents"][0].get("remote").is_none(),
-        "the remote's own record has no remote key: {there}"
+        there["agents"][0].get("machine").is_none(),
+        "the machine's own record has no machine key: {there}"
     );
     assert_eq!(
         here["agents"][0]["session_id"],
@@ -549,24 +571,24 @@ async fn agent_list_on_the_laptop_names_the_remote_and_on_the_remote_does_not() 
     );
 }
 
-/// Selecting a row of a remote whose link is down connects to it while the user watches: ssh
+/// Selecting a row of a machine whose link is down connects to it while the user watches: ssh
 /// runs without the background variable, and what it prints shows as a toast.
 #[tokio::test]
-async fn selecting_a_down_remote_s_row_connects_in_the_foreground() {
-    let (mut local, mut remote) = linked().await;
-    let pane = remote.focused_pane(remote.client.clone());
-    remote
+async fn selecting_a_down_machine_s_row_connects_in_the_foreground() {
+    let (mut local, mut machine) = linked().await;
+    let pane = machine.focused_pane(machine.client.clone());
+    machine
         .report(
             pane,
             AgentKind::Claude,
             r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#,
         )
         .await;
-    let model = wait_for_model(&mut local, "the remote's agent", |m| !m.agents.is_empty()).await;
+    let model = wait_for_model(&mut local, "the machine's agent", |m| !m.agents.is_empty()).await;
     let workspace = copy(&model)[0].workspaces[0].clone();
     let tab = workspace.tabs[0].id.clone();
     let agent = model.agents[0].id.clone();
-    take_down(&mut local, &mut remote, "devbox is asleep").await;
+    take_down(&mut local, &mut machine, "devbox is asleep").await;
 
     let selections = [
         ("workspace.focus", json!({"workspace": workspace.id})),
@@ -583,7 +605,7 @@ async fn selecting_a_down_remote_s_row_connects_in_the_foreground() {
             Some(&(HOST.to_string(), false)),
             "{method} did not connect in the foreground"
         );
-        wait_for_remote(&mut local, "the attempt failing", |r| {
+        wait_for_machine(&mut local, "the attempt failing", |r| {
             r.state == LinkState::Down
         })
         .await;
@@ -599,18 +621,18 @@ async fn selecting_a_down_remote_s_row_connects_in_the_foreground() {
 }
 
 #[tokio::test]
-async fn project_list_names_the_remote_of_a_remote_project() {
-    let (mut local, _remote) = linked().await;
+async fn project_list_names_the_machine_of_a_machine_project() {
+    let (mut local, _machine) = linked().await;
 
     let list = local.api("project.list", json!({})).await.unwrap();
 
     let projects = list.as_array().unwrap();
     assert_eq!(projects.len(), 2, "{list}");
-    let remote: Vec<_> = projects.iter().filter(|p| p["remote"] == HOST).collect();
-    assert_eq!(remote.len(), 1, "one project of devbox: {list}");
+    let machine: Vec<_> = projects.iter().filter(|p| p["machine"] == HOST).collect();
+    assert_eq!(machine.len(), 1, "one project of devbox: {list}");
     let here: Vec<_> = projects
         .iter()
-        .filter(|p| p.get("remote").is_none())
+        .filter(|p| p.get("machine").is_none())
         .collect();
     assert_eq!(here.len(), 1, "one project of this machine: {list}");
 }

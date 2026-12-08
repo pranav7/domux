@@ -4,13 +4,13 @@
 
 use crate::client::HintKind;
 use crate::render::boxed::{put, put_within};
-use crate::render::projects_box::{host_style, remote_label};
+use crate::render::projects_box::{host_style, machine_label};
 use crate::render::tab_row::{TabRow, TabTarget};
 use crate::render::theme::color;
 use crate::render::RenderInput;
 use domux_core::ids::TabId;
+use domux_core::machine::MACHINE_MARK;
 use domux_core::model::{ConfirmKind, Focus, Overlay};
-use domux_core::remote::REMOTE_MARK;
 use domux_core::text::{display_width, sanitize_for_display, truncate_to_width};
 use domux_core::theme::{Role, Theme};
 use ratatui::buffer::Buffer;
@@ -139,9 +139,9 @@ pub fn location_label(input: &RenderInput, width: usize) -> Option<String> {
 }
 
 /// The location label as runs of text with their styles on `bg`, for `width` cells.
-/// Everything is bold `text` but a remote's mark: its project names its host as its header in
+/// Everything is bold `text` but a machine's mark: its project names its host as its header in
 /// the Navigator does, the globe in `dim_text` and the host in `soft_text` (decision 0069), and
-/// shortens the same way, by `remote_label`. A local label is clipped at the edge as drawn.
+/// shortens the same way, by `machine_label`. A local label is clipped at the edge as drawn.
 fn location_parts(input: &RenderInput, bg: Color, width: usize) -> Option<Vec<(String, Style)>> {
     let ws = input.model.workspace(&input.view.workspace)?;
     let project = input.model.project_of_workspace(&ws.id);
@@ -149,15 +149,15 @@ fn location_parts(input: &RenderInput, bg: Color, width: usize) -> Option<Vec<(S
     let text = Style::default().fg(color(input.theme, Role::Text)).bg(bg);
     let bold = text.add_modifier(Modifier::BOLD);
     let place = (format!(" › {} ", ws.display_name()), bold);
-    let Some(host) = project.and_then(|p| p.remote.as_deref()) else {
+    let Some(host) = project.and_then(|p| p.machine.as_deref()) else {
         return Some(vec![(format!(" {name}"), bold), place]);
     };
-    Some(remote_location(input.theme, name, host, place, bg, width))
+    Some(machine_location(input.theme, name, host, place, bg, width))
 }
 
-/// A remote place's label, ` name <globe> host › workspace `, in `width` cells: the host goes
+/// A machine place's label, ` name <globe> host › workspace `, in `width` cells: the host goes
 /// first, then the workspace is cut, then the name is shortened, and the globe goes last.
-fn remote_location(
+fn machine_location(
     theme: &Theme,
     name: &str,
     host: &str,
@@ -170,9 +170,9 @@ fn remote_location(
         .bg(bg)
         .add_modifier(Modifier::BOLD);
     let mark = Style::default().fg(color(theme, Role::DimText)).bg(bg);
-    remote_label(
+    machine_label(
         (format!(" {name}"), bold),
-        (format!(" {REMOTE_MARK}"), mark),
+        (format!(" {MACHINE_MARK}"), mark),
         (format!(" {host}"), host_style(theme).bg(bg)),
         vec![place],
         width,
@@ -557,7 +557,7 @@ mod tests {
 
     fn location(width: usize) -> String {
         let place = (" › main ".to_string(), Style::default());
-        remote_location(
+        machine_location(
             Theme::domux(),
             "audrey",
             "devbox",
@@ -570,7 +570,7 @@ mod tests {
         .collect()
     }
 
-    /// The bar's label for a remote place gives way as the Navigator's header does: the host
+    /// The bar's label for a machine place gives way as the Navigator's header does: the host
     /// first, then the workspace, then the name, and the globe last.
     #[test]
     fn a_narrow_bar_drops_the_host_then_shortens_and_keeps_the_globe_last() {

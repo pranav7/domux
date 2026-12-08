@@ -11,8 +11,8 @@
 use domux_core::config::Config;
 use domux_core::facts::{Fact, FactKey, FACT_BRANCH, FACT_PR};
 use domux_core::ids::{PaneId, WorkspaceId};
+use domux_core::machine::tree::Tree;
 use domux_core::model::{Model, Project};
-use domux_core::remote::tree::Tree;
 use domux_core::state_file;
 use domux_server::facts::{FactProvider, FactTarget, ProviderScope};
 use domux_server::testing::{Harness, HarnessOptions};
@@ -786,14 +786,14 @@ async fn the_facts_of_a_pruned_workspace_are_forgotten_and_its_neighbour_keeps_i
     );
 }
 
-/// A state file holding a git project at `here` and the copy of the remote `devbox`: one git
+/// A state file holding a git project at `here` and the copy of the machine `devbox`: one git
 /// project whose root is a path this machine does not have, with a tab of two panes in `main`
 /// and no tab in `workspace-1`. Answers the copy as the file holds it.
 fn state_with_a_copy(state: &Path, here: &Path) -> Project {
     let mut m = Model::new(5);
     m.add_git_project(here.to_path_buf(), "main".into())
         .unwrap();
-    m.add_remote("devbox", "domux").unwrap();
+    m.add_machine("devbox", "domux").unwrap();
     let leaf =
         |id: &str| json!({"node": "leaf", "kind": "terminal", "id": id, "cwd": "/home/me/api"});
     let tree: Tree = serde_json::from_value(json!({
@@ -820,7 +820,10 @@ fn state_with_a_copy(state: &Path, here: &Path) -> Project {
     std::fs::create_dir_all(state).unwrap();
     let json = state_file::to_json(&state_file::snapshot(&m, "2026-12-08T10:00:00Z"));
     std::fs::write(state.join("state.json"), json).unwrap();
-    m.projects.into_iter().find(|p| p.remote.is_some()).unwrap()
+    m.projects
+        .into_iter()
+        .find(|p| p.machine.is_some())
+        .unwrap()
 }
 
 /// A temporary directory with a state file built by `state_with_a_copy` and the local project's
@@ -835,14 +838,14 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Project) {
 
 /// The copy's projects of a model.
 fn copies(m: &Model) -> Vec<&Project> {
-    m.projects.iter().filter(|p| p.remote.is_some()).collect()
+    m.projects.iter().filter(|p| p.machine.is_some()).collect()
 }
 
-/// A remote project is on the remote, so the start leaves it as the file holds it: its root not
+/// A machine's project is on the machine, so the start leaves it as the file holds it: its root not
 /// being on this machine is no reason to prune it, a workspace of it with no tab gets none, and
 /// no shell starts for any pane of it.
 #[tokio::test]
-async fn a_remote_project_survives_a_restart_and_starts_no_shell() {
+async fn a_machine_project_survives_a_restart_and_starts_no_shell() {
     let (_tmp, state, saved) = fixture();
     let mut h = Harness::start_with(HarnessOptions {
         state_dir: Some(state),
@@ -908,10 +911,10 @@ impl FactProvider for Recording {
     }
 }
 
-/// A remote workspace's branch comes in the remote's tree. Asking git on this machine would
-/// run it in a path that is the remote's, or in nothing at all.
+/// A machine's workspace's branch comes in the machine's tree. Asking git on this machine would
+/// run it in a path that is the machine's, or in nothing at all.
 #[tokio::test]
-async fn a_remote_workspace_is_never_asked_for_its_branch() {
+async fn a_machine_workspace_is_never_asked_for_its_branch() {
     let (_tmp, state, saved) = fixture();
     let recording = Arc::new(Recording::default());
     let mut h = Harness::start_with(HarnessOptions {
@@ -925,7 +928,7 @@ async fn a_remote_workspace_is_never_asked_for_its_branch() {
         .model()
         .projects
         .iter()
-        .find(|p| p.remote.is_none())
+        .find(|p| p.machine.is_none())
         .unwrap()
         .workspaces[0]
         .id
@@ -944,7 +947,7 @@ async fn a_remote_workspace_is_never_asked_for_its_branch() {
     for w in &saved.workspaces {
         assert!(
             !keys.contains(&FactKey::workspace(&w.id, FACT_BRANCH)),
-            "{} of the remote was asked: {keys:?}",
+            "{} of the machine was asked: {keys:?}",
             w.id
         );
     }

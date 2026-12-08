@@ -57,7 +57,7 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         scroll: input.list_scroll(),
         empty_text: &empty,
         pad: OVERLAY_PAD,
-        dim: Some(input.remote_dim()),
+        dim: Some(input.machine_dim()),
     }
     .render(input.theme, area, buf);
     // The footer's row is the box's last, inside the border (MUX-16), so the keys read as
@@ -129,7 +129,7 @@ mod tests {
             name: "proj".into(),
             root: "/p".into(),
             kind: ProjectKind::Folder,
-            remote: None,
+            machine: None,
             workspaces,
         });
         model

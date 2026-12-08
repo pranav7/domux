@@ -2,13 +2,14 @@
 //! Writing the file is the server's job (`persist.rs`); this module only shapes the bytes.
 
 use crate::ids::WorkspaceId;
-use crate::model::{Model, Project, Remote};
+use crate::model::{Machine, Model, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 1 at the end of M1, 2 at M2, 3 at M3 (agent records), 4 with stay awake (decision 0029),
-/// 5 when the agent records went again (decision 0030), 6 with remotes (decision 0069).
-pub const SCHEMA_VERSION: u32 = 6;
+/// 5 when the agent records went again (decision 0030), 6 with remotes (decision 0069), 7 when
+/// a remote became a machine (decision 0071).
+pub const SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateFile {
@@ -27,7 +28,7 @@ pub struct StateFile {
     /// The machines reached over ssh, with their tables of ids. Their projects are in
     /// `projects`, each marked with its host. Added in schema version 6.
     #[serde(default)]
-    pub remotes: Vec<Remote>,
+    pub machines: Vec<Machine>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,14 +98,36 @@ pub fn v5_to_v6(v: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// 6 to 7: a remote is called a machine (decision 0071). The `remotes` list becomes
+/// `machines`, and each project's `remote` becomes `machine`. Nothing else moves.
+pub fn v6_to_v7(v: &mut Value) -> Result<(), String> {
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| "state.json is not an object".to_string())?;
+    let machines = obj
+        .remove("remotes")
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    obj.insert("machines".to_string(), machines);
+    if let Some(Value::Array(projects)) = obj.get_mut("projects") {
+        for project in projects.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(host) = project.remove("remote") {
+                project.insert("machine".to_string(), host);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Migrations from version N to N+1, in order. M1 had none; M2 adds the sidebar; M3 adds
-/// agents; stay awake adds its flag; 5 takes the agents away again; and 6 adds remotes.
+/// agents; stay awake adds its flag; 5 takes the agents away again; 6 adds remotes; and 7
+/// calls them machines.
 pub const MIGRATIONS: &[Migration] = &[
     (1, v1_to_v2),
     (2, v2_to_v3),
     (3, v3_to_v4),
     (4, v4_to_v5),
     (5, v5_to_v6),
+    (6, v6_to_v7),
 ];
 
 pub fn snapshot(model: &Model, saved_at: &str) -> StateFile {
@@ -115,7 +138,7 @@ pub fn snapshot(model: &Model, saved_at: &str) -> StateFile {
         last_workspace: model.last_workspace.clone(),
         sidebar_open: model.sidebar_open,
         stay_awake: model.stay_awake,
-        remotes: model.remotes.clone(),
+        machines: model.machines.clone(),
     }
 }
 
@@ -127,13 +150,13 @@ pub fn restore(file: StateFile) -> Result<Model, StateError> {
     model.last_workspace = file.last_workspace;
     model.sidebar_open = file.sidebar_open;
     model.stay_awake = file.stay_awake;
-    model.remotes = file.remotes;
-    // A copy whose remote is no longer recorded has no link to keep it true and no way to be
+    model.machines = file.machines;
+    // A copy whose machine is no longer recorded has no link to keep it true and no way to be
     // removed, so it goes.
-    let hosts: Vec<String> = model.remotes.iter().map(|r| r.host.clone()).collect();
+    let hosts: Vec<String> = model.machines.iter().map(|r| r.host.clone()).collect();
     model
         .projects
-        .retain(|p| p.remote.as_ref().is_none_or(|host| hosts.contains(host)));
+        .retain(|p| p.machine.as_ref().is_none_or(|host| hosts.contains(host)));
     model.reseat_last_workspace();
     for p in &model.projects {
         for w in &p.workspaces {
@@ -462,7 +485,7 @@ mod tests {
     /// A file from before remotes holds none, and the rung writes the empty list rather than
     /// leaving it to the field's default.
     #[test]
-    fn a_version_5_file_reads_with_no_remotes() {
+    fn a_version_5_file_reads_with_no_machines() {
         let text = r#"{
             "schema_version": 5,
             "saved_at": "2026-12-01T10:00:00Z",
@@ -480,13 +503,13 @@ mod tests {
 
         let file = parse(text).unwrap();
         assert_eq!(file.schema_version, SCHEMA_VERSION);
-        assert!(file.remotes.is_empty());
+        assert!(file.machines.is_empty());
         let model = restore(file).unwrap();
         assert_eq!(model.projects.len(), 1);
-        assert_eq!(model.projects[0].remote, None);
+        assert_eq!(model.projects[0].machine, None);
     }
 
-    fn tree() -> crate::remote::tree::Tree {
+    fn tree() -> crate::machine::tree::Tree {
         serde_json::from_value(json!({
             "projects": [{
                 "id": "pr_0001", "name": "api", "root": "/home/me/api",
@@ -508,7 +531,7 @@ mod tests {
     fn the_copy_and_its_ids_survive_a_save_and_a_restore() {
         let mut m = Model::new(3);
         m.add_folder_project(PathBuf::from("/x")).unwrap();
-        m.add_remote("devbox", "~/.local/bin/domux").unwrap();
+        m.add_machine("devbox", "~/.local/bin/domux").unwrap();
         m.apply_tree("devbox", &tree()).unwrap();
         let agent = m.agents[0].id.clone();
 
@@ -519,7 +542,7 @@ mod tests {
             back.projects, m.projects,
             "the copy is on screen from the start"
         );
-        assert_eq!(back.remotes, m.remotes, "with its host, command and ids");
+        assert_eq!(back.machines, m.machines, "with its host, command and ids");
         assert!(back.agents.is_empty(), "records are never persisted");
         // The next tree finds every id it names already in the table, the agent's too.
         let applied = back.apply_tree("devbox", &tree()).unwrap();
@@ -529,19 +552,65 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_project_whose_remote_is_gone_is_dropped_on_restore() {
+    fn a_machine_project_whose_machine_is_gone_is_dropped_on_restore() {
         let mut m = Model::new(3);
         m.add_folder_project(PathBuf::from("/x")).unwrap();
-        m.add_remote("devbox", "domux").unwrap();
+        m.add_machine("devbox", "domux").unwrap();
         m.apply_tree("devbox", &tree()).unwrap();
         let mut file = snapshot(&m, "2026-12-08T10:00:00Z");
-        file.remotes.clear();
+        file.machines.clear();
 
         let back = restore(parse(&to_json(&file)).unwrap()).unwrap();
 
         assert_eq!(back.projects.len(), 1);
         assert_eq!(back.projects[0].root, PathBuf::from("/x"));
-        assert_eq!(back.projects[0].remote, None);
+        assert_eq!(back.projects[0].machine, None);
+    }
+
+    /// A file 0.1.4 wrote, with a remote and its project, reads as a machine and that
+    /// machine's project, and is written back with the new keys only.
+    #[test]
+    fn a_version_6_file_with_a_remote_reads_as_a_machine() {
+        let text = r#"{
+            "schema_version": 6,
+            "saved_at": "2026-12-08T10:00:00Z",
+            "projects": [
+                {
+                    "id": "pr_19f0", "name": "x", "root": "/x", "kind": {"kind": "folder"},
+                    "workspaces": [{"id": "w_c3a1", "handle": "main", "name": null, "path": "/x", "tabs": [], "last_tab": null}]
+                },
+                {
+                    "id": "pr_2a01", "name": "api", "root": "/home/me/api", "kind": {"kind": "folder"},
+                    "workspaces": [{"id": "w_2b01", "handle": "main", "name": null, "path": "/home/me/api", "tabs": [], "last_tab": null}],
+                    "remote": "devbox"
+                }
+            ],
+            "last_workspace": "w_c3a1",
+            "sidebar_open": true,
+            "stay_awake": false,
+            "remotes": [{
+                "host": "devbox",
+                "command": "~/.local/bin/domux",
+                "ids": {"pr_0001": "pr_2a01", "w_0001": "w_2b01"}
+            }]
+        }"#;
+
+        let file = parse(text).unwrap();
+        assert_eq!(file.schema_version, SCHEMA_VERSION);
+        assert_eq!(file.machines.len(), 1);
+        assert_eq!(file.machines[0].host, "devbox");
+        assert_eq!(file.machines[0].command, "~/.local/bin/domux");
+        assert_eq!(file.machines[0].ids["w_0001"], "w_2b01");
+        let model = restore(file).unwrap();
+        assert_eq!(model.projects.len(), 2, "the machine's project is kept");
+        assert_eq!(model.projects[0].machine, None);
+        assert_eq!(model.projects[1].machine.as_deref(), Some("devbox"));
+
+        let written: Value = serde_json::from_str(&to_json(&snapshot(&model, "now"))).unwrap();
+        assert_eq!(written["machines"][0]["host"], "devbox");
+        assert_eq!(written["projects"][1]["machine"], "devbox");
+        assert!(written.get("remotes").is_none(), "{written}");
+        assert!(written["projects"][1].get("remote").is_none(), "{written}");
     }
 
     /// Every rung of the ladder, from the oldest fixture to the current version.

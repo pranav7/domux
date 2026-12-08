@@ -1,11 +1,11 @@
-//! `domux link` and `domux remote` end to end (decision 0069). `domux link` is the command ssh
-//! runs on a remote: it starts the server when none is running and then carries the link between
-//! its stdio and the socket. `domux remote` runs on the local machine and reaches the remote
+//! `domux link` and `domux machine` end to end (decision 0069). `domux link` is the command ssh
+//! runs on a machine: it starts the server when none is running and then carries the link between
+//! its stdio and the socket. `domux machine` runs on the local machine and reaches the machine
 //! through a fake ssh, a shell script that runs `domux link` against a second scratch server.
 //! Nothing here runs ssh or touches a real server's state directory.
 
-use domux_core::remote::wire::{encode, Decoded, FromLocal, FromRemote, LinkDecoder, LinkHello};
-use domux_core::remote::{install_line, ssh_args};
+use domux_core::machine::wire::{encode, Decoded, FromLocal, FromMachine, LinkDecoder, LinkHello};
+use domux_core::machine::{install_line, ssh_args};
 use domux_core::text::projects_phrase;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
@@ -83,7 +83,7 @@ impl Drop for Scratch {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn domux_link_starts_the_server_and_answers_with_a_hello() {
+async fn domux_link_starts_a_server_that_registers_nothing_and_answers_with_a_hello() {
     let s = Scratch::new();
     let mut child = s
         .cli()
@@ -105,7 +105,7 @@ async fn domux_link_starts_the_server_and_answers_with_a_hello() {
     let mut buf = vec![0u8; 64 * 1024];
     let first = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if let Some(frame) = decoder.next::<FromRemote>().unwrap() {
+            if let Some(frame) = decoder.next::<FromMachine>().unwrap() {
                 return frame;
             }
             let n = stdout.read(&mut buf).await.unwrap();
@@ -116,7 +116,7 @@ async fn domux_link_starts_the_server_and_answers_with_a_hello() {
     .await
     .expect("domux link sent a frame within 30 s");
 
-    let Decoded::Message(FromRemote::Hello(hello)) = first else {
+    let Decoded::Message(FromMachine::Hello(hello)) = first else {
         panic!("the first frame was not a hello: {first:?}");
     };
     assert_eq!(hello, LinkHello::ours());
@@ -125,6 +125,15 @@ async fn domux_link_starts_the_server_and_answers_with_a_hello() {
         status.status.success(),
         "{}",
         String::from_utf8_lossy(&status.stderr)
+    );
+    // ssh runs `link` in a home directory nobody chose, so the server it starts seeds nothing
+    // there (decision 0072).
+    let listed = s.run(&["project", "list"]).await;
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let projects: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(
+        projects.is_empty(),
+        "the link's server registered {projects:?}"
     );
 
     // The end of stdin is the end of the link.
@@ -140,13 +149,13 @@ async fn domux_link_starts_the_server_and_answers_with_a_hello() {
     );
 }
 
-/// The host every `remote` test adds.
+/// The host every `machine` test adds.
 const HOST: &str = "devbox";
 
-/// A local scratch server whose ssh is a fake that reaches `remote`, a second scratch server.
-struct Remotes {
+/// A local scratch server whose ssh is a fake that reaches `machine`, a second scratch server.
+struct Machines {
     local: Scratch,
-    remote: Scratch,
+    machine: Scratch,
     /// Every ssh the fake ran: its arguments, then `|` and `DOMUX_BACKGROUND_RECONNECT`.
     log: PathBuf,
     /// Present while the fake fails as an ssh that cannot reach the host.
@@ -159,14 +168,14 @@ struct Remotes {
 /// What the fake says when it cannot reach the host.
 const SSH_REFUSED: &str = "ssh: connect to host devbox port 22: Connection refused";
 
-impl Remotes {
+impl Machines {
     /// Writes the fake ssh. It logs its arguments, says `$FAKE_SSH_SAY` on stderr, skips the
     /// options up to the host, and exits 127 for a command `$FAKE_SSH_MISSING` names, until an
-    /// install has run. It runs the real binary as `link` against the remote scratch, and
+    /// install has run. It runs the real binary as `link` against the machine scratch, and
     /// anything else is the install line, which it records as having run.
-    fn new(env: &[(&str, &str)]) -> Remotes {
+    fn new(env: &[(&str, &str)]) -> Machines {
         let local = Scratch::new();
-        let remote = Scratch::new();
+        let machine = Scratch::new();
         let log = local.root.join("ssh.log");
         let down = local.root.join("down");
         let installed = local.root.join("installed");
@@ -203,10 +212,10 @@ echo "domux installed"
             down = down.display(),
             refused = SSH_REFUSED,
             installed = installed.display(),
-            proj = remote.root.join("proj").display(),
-            socket = remote.socket.display(),
-            state = remote.state.display(),
-            config = remote.config.display(),
+            proj = machine.root.join("proj").display(),
+            socket = machine.socket.display(),
+            state = machine.state.display(),
+            config = machine.config.display(),
             bin = env!("CARGO_BIN_EXE_domux"),
         );
         std::fs::write(&ssh, script).unwrap();
@@ -214,9 +223,9 @@ echo "domux installed"
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut all = vec![("DOMUX_SSH".to_string(), ssh.display().to_string())];
         all.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        Remotes {
+        Machines {
             local,
-            remote,
+            machine,
             log,
             down,
             ssh,
@@ -226,11 +235,11 @@ echo "domux installed"
 
     /// Starts both servers. The local one reads the fake's settings now, as a real server
     /// reads its environment once.
-    async fn start(env: &[(&str, &str)]) -> Remotes {
-        let r = Remotes::new(env);
+    async fn start(env: &[(&str, &str)]) -> Machines {
+        let r = Machines::new(env);
         let started = r.domux(&["server", "start"]).await;
         assert!(started.status.success(), "{}", text(&started.stderr));
-        let started = r.remote.run(&["server", "start"]).await;
+        let started = r.machine.run(&["server", "start"]).await;
         assert!(started.status.success(), "{}", text(&started.stderr));
         r
     }
@@ -252,16 +261,16 @@ echo "domux installed"
         self.local.run_with(args, &env).await
     }
 
-    /// `remote list --json` on the local machine.
+    /// `machine list --json` on the local machine.
     async fn list(&self) -> Vec<Value> {
-        let out = self.domux(&["remote", "list", "--json"]).await;
+        let out = self.domux(&["machine", "list", "--json"]).await;
         assert!(out.status.success(), "{}", text(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    /// How many projects the remote server itself holds.
-    async fn remote_projects(&self) -> usize {
-        let out = self.remote.run(&["project", "list"]).await;
+    /// How many projects the machine server itself holds.
+    async fn machine_projects(&self) -> usize {
+        let out = self.machine.run(&["project", "list"]).await;
         assert!(out.status.success(), "{}", text(&out.stderr));
         let projects: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
         projects.len()
@@ -278,13 +287,13 @@ echo "domux installed"
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    /// The remote as `remote list --json` gives it, once it is `state`.
+    /// The machine as `machine list --json` gives it, once it is `state`.
     async fn wait_for_state(&self, state: &str, within: Duration) -> Value {
-        self.wait_for_remote(|r| r["state"] == state, within).await
+        self.wait_for_machine(|r| r["state"] == state, within).await
     }
 
-    /// The remote as `remote list --json` gives it, once `done` holds for it.
-    async fn wait_for_remote(&self, done: impl Fn(&Value) -> bool, within: Duration) -> Value {
+    /// The machine as `machine list --json` gives it, once `done` holds for it.
+    async fn wait_for_machine(&self, done: impl Fn(&Value) -> bool, within: Duration) -> Value {
         let deadline = std::time::Instant::now() + within;
         loop {
             let listed = self.list().await;
@@ -293,22 +302,22 @@ echo "domux installed"
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the remote never got there: {listed:?}"
+                "the machine never got there: {listed:?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
-    /// The remote's first workspace and the focused pane of its first tab, in the local ids the
+    /// The machine's first workspace and the focused pane of its first tab, in the local ids the
     /// laptop gives them.
-    async fn remote_place(&self) -> (String, String) {
+    async fn machine_place(&self) -> (String, String) {
         let projects = self.api("project.list", serde_json::json!({})).await;
         let project = projects
             .as_array()
             .unwrap()
             .iter()
-            .find(|p| p["remote"] == HOST)
-            .unwrap_or_else(|| panic!("no remote project on the laptop: {projects}"))["id"]
+            .find(|p| p["machine"] == HOST)
+            .unwrap_or_else(|| panic!("no project of the machine on the laptop: {projects}"))["id"]
             .clone();
         let workspaces = self.api("workspace.list", serde_json::json!({})).await;
         let workspace = workspaces
@@ -316,7 +325,8 @@ echo "domux installed"
             .unwrap()
             .iter()
             .find(|w| w["project"] == project)
-            .unwrap_or_else(|| panic!("no remote workspace on the laptop: {workspaces}"))["id"]
+            .unwrap_or_else(|| panic!("no workspace of the machine on the laptop: {workspaces}"))
+            ["id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -346,9 +356,9 @@ echo "domux installed"
         }
     }
 
-    /// `remote add`, which has to succeed.
+    /// `machine add`, which has to succeed.
     async fn add(&self) {
-        let added = self.domux(&["remote", "add", HOST]).await;
+        let added = self.domux(&["machine", "add", HOST]).await;
         assert!(added.status.success(), "{}", text(&added.stderr));
     }
 }
@@ -364,20 +374,20 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_records_a_remote_and_lists_it_live() {
-    let r = Remotes::start(&[]).await;
+async fn machine_add_records_a_machine_and_lists_it_live() {
+    let r = Machines::start(&[]).await;
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert!(added.status.success(), "{}", text(&added.stderr));
-    let n = r.remote_projects().await;
-    assert!(n > 0, "the remote server holds its own project");
+    let n = r.machine_projects().await;
+    assert!(n > 0, "the machine server holds its own project");
     assert!(
         text(&added.stderr).contains(&format!("Added devbox: {}", projects_phrase(n))),
         "{}",
         text(&added.stderr)
     );
-    let rows = r.domux(&["remote", "list"]).await;
+    let rows = r.domux(&["machine", "list"]).await;
     assert_eq!(
         text(&rows.stdout),
         format!("devbox  live  {}\n", projects_phrase(n))
@@ -391,10 +401,10 @@ async fn remote_add_records_a_remote_and_lists_it_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_prints_what_ssh_prints() {
-    let r = Remotes::start(&[("FAKE_SSH_SAY", "Starting devbox...")]).await;
+async fn machine_add_prints_what_ssh_prints() {
+    let r = Machines::start(&[("FAKE_SSH_SAY", "Starting devbox...")]).await;
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert!(added.status.success(), "{}", text(&added.stderr));
     assert!(
@@ -404,13 +414,13 @@ async fn remote_add_prints_what_ssh_prints() {
     );
 }
 
-/// `remote add` is a foreground attempt, so a variable left in the shell that runs it does
+/// `machine add` is a foreground attempt, so a variable left in the shell that runs it does
 /// not reach ssh, and a ProxyCommand that honours it still wakes the machine.
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_runs_ssh_without_the_background_variable() {
-    let r = Remotes::start(&[("DOMUX_BACKGROUND_RECONNECT", "1")]).await;
+async fn machine_add_runs_ssh_without_the_background_variable() {
+    let r = Machines::start(&[("DOMUX_BACKGROUND_RECONNECT", "1")]).await;
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert!(added.status.success(), "{}", text(&added.stderr));
     let log = r.ssh_log();
@@ -425,10 +435,10 @@ async fn remote_add_runs_ssh_without_the_background_variable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_falls_back_to_the_install_directory() {
-    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux")]).await;
+async fn machine_add_falls_back_to_the_install_directory() {
+    let r = Machines::start(&[("FAKE_SSH_MISSING", "domux")]).await;
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert!(added.status.success(), "{}", text(&added.stderr));
     let listed = r.list().await;
@@ -443,10 +453,10 @@ async fn remote_add_falls_back_to_the_install_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_against_a_machine_without_domux_prints_the_pinned_install_line() {
-    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
+async fn machine_add_against_a_machine_without_domux_prints_the_pinned_install_line() {
+    let r = Machines::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert_eq!(added.status.code(), Some(1), "{}", text(&added.stderr));
     let ours = domux_core::VERSION;
@@ -466,10 +476,10 @@ async fn remote_add_against_a_machine_without_domux_prints_the_pinned_install_li
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_installs_on_yes_and_then_adds_the_remote() {
-    let r = Remotes::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
+async fn machine_add_installs_on_yes_and_then_adds_the_machine() {
+    let r = Machines::start(&[("FAKE_SSH_MISSING", "domux ~/.local/bin/domux")]).await;
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_domux"));
-    cmd.args(["remote", "add", HOST]);
+    cmd.args(["machine", "add", HOST]);
     cmd.cwd(r.local.root.join("proj"));
     cmd.env("DOMUX_SOCKET", &r.local.socket);
     cmd.env("DOMUX_STATE_DIR", &r.local.state);
@@ -511,11 +521,11 @@ async fn remote_add_installs_on_yes_and_then_adds_the_remote() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_against_an_unreachable_host_records_nothing() {
-    let r = Remotes::start(&[]).await;
+async fn machine_add_against_an_unreachable_host_records_nothing() {
+    let r = Machines::start(&[]).await;
     std::fs::write(&r.down, "").unwrap();
 
-    let added = r.domux(&["remote", "add", HOST]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
 
     assert_eq!(added.status.code(), Some(1));
     assert!(
@@ -526,15 +536,15 @@ async fn remote_add_against_an_unreachable_host_records_nothing() {
     assert!(r.list().await.is_empty(), "nothing was recorded");
 }
 
-/// Pre-flight ruling 6: the version sentence tells the user to run `remote add` on a host
+/// Pre-flight ruling 6: the version sentence tells the user to run `machine add` on a host
 /// already recorded, so that runs the checks again and connects rather than failing.
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_on_a_recorded_host_connects_to_it() {
-    let r = Remotes::start(&[]).await;
-    let first = r.domux(&["remote", "add", HOST]).await;
+async fn machine_add_on_a_recorded_host_connects_to_it() {
+    let r = Machines::start(&[]).await;
+    let first = r.domux(&["machine", "add", HOST]).await;
     assert!(first.status.success(), "{}", text(&first.stderr));
 
-    let again = r.domux(&["remote", "add", HOST]).await;
+    let again = r.domux(&["machine", "add", HOST]).await;
 
     assert!(again.status.success(), "{}", text(&again.stderr));
     assert_eq!(text(&again.stderr), "devbox is live\n");
@@ -544,13 +554,13 @@ async fn remote_add_on_a_recorded_host_connects_to_it() {
 /// The link runs the recorded command and nothing changes it, so a recorded host that now
 /// answers only to the other command is not connected with a command that no longer works.
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_on_a_recorded_host_that_answers_to_another_command_says_to_add_it_again() {
-    let r = Remotes::start(&[]).await;
-    let first = r.domux(&["remote", "add", HOST]).await;
+async fn machine_add_on_a_recorded_host_that_answers_to_another_command_says_to_add_it_again() {
+    let r = Machines::start(&[]).await;
+    let first = r.domux(&["machine", "add", HOST]).await;
     assert!(first.status.success(), "{}", text(&first.stderr));
 
     let again = r
-        .domux_with(&["remote", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
+        .domux_with(&["machine", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
         .await;
 
     assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
@@ -558,25 +568,25 @@ async fn remote_add_on_a_recorded_host_that_answers_to_another_command_says_to_a
         text(&again.stderr),
         "sh: domux: command not found\n\
          devbox is recorded with domux, and ~/.local/bin/domux is the one that answers there now; \
-         run domux remote remove devbox and then domux remote add devbox\n"
+         run domux machine remove devbox and then domux machine add devbox\n"
     );
     let listed = r.list().await;
     assert_eq!(listed[0]["command"], "domux", "the record is unchanged");
 }
 
-/// A remote recorded with the install directory's binary still answers to it once `domux` is
-/// on its `PATH` too: the recorded command is checked first, so `remote add` connects rather
-/// than telling the user to add the remote again.
+/// A machine's recorded with the install directory's binary still answers to it once `domux` is
+/// on its `PATH` too: the recorded command is checked first, so `machine add` connects rather
+/// than telling the user to add the machine again.
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_add_on_a_host_recorded_with_the_fallback_connects_once_domux_is_on_path() {
-    let r = Remotes::start(&[]).await;
+async fn machine_add_on_a_host_recorded_with_the_fallback_connects_once_domux_is_on_path() {
+    let r = Machines::start(&[]).await;
     let first = r
-        .domux_with(&["remote", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
+        .domux_with(&["machine", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
         .await;
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert_eq!(r.list().await[0]["command"], "~/.local/bin/domux");
 
-    let again = r.domux(&["remote", "add", HOST]).await;
+    let again = r.domux(&["machine", "add", HOST]).await;
 
     assert!(again.status.success(), "{}", text(&again.stderr));
     assert_eq!(text(&again.stderr), "devbox is live\n");
@@ -584,45 +594,45 @@ async fn remote_add_on_a_host_recorded_with_the_fallback_connects_once_domux_is_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_connect_says_the_remote_is_live() {
-    let r = Remotes::start(&[]).await;
-    let added = r.domux(&["remote", "add", HOST]).await;
+async fn machine_connect_says_the_machine_is_live() {
+    let r = Machines::start(&[]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
     assert!(added.status.success(), "{}", text(&added.stderr));
 
-    let connected = r.domux(&["remote", "connect", HOST]).await;
+    let connected = r.domux(&["machine", "connect", HOST]).await;
 
     assert!(connected.status.success(), "{}", text(&connected.stderr));
     assert_eq!(text(&connected.stderr), "devbox is live\n");
-    let unknown = r.domux(&["remote", "connect", "elsewhere"]).await;
+    let unknown = r.domux(&["machine", "connect", "elsewhere"]).await;
     assert_eq!(unknown.status.code(), Some(1));
     assert_eq!(
         text(&unknown.stderr),
-        "not_found: elsewhere is not a remote; add it with domux remote add elsewhere\n"
+        "not_found: elsewhere is not a machine; add it with domux machine add elsewhere\n"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_list_shows_the_last_line_under_a_down_remote() {
-    let r = Remotes::start(&[]).await;
-    let added = r.domux(&["remote", "add", HOST]).await;
+async fn machine_list_shows_the_last_line_under_a_down_machine() {
+    let r = Machines::start(&[]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
     assert!(added.status.success(), "{}", text(&added.stderr));
-    let n = r.remote_projects().await;
+    let n = r.machine_projects().await;
 
-    // The link ends with the remote server, and every attempt after it fails.
+    // The link ends with the machine server, and every attempt after it fails.
     std::fs::write(&r.down, "").unwrap();
-    let stopped = r.remote.run(&["server", "stop"]).await;
+    let stopped = r.machine.run(&["server", "stop"]).await;
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
 
     let want = format!("devbox  down  {}\n  {SSH_REFUSED}\n", projects_phrase(n));
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let rows = r.domux(&["remote", "list"]).await;
+        let rows = r.domux(&["machine", "list"]).await;
         if text(&rows.stdout) == want {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "remote list never showed the down remote: {:?}",
+            "machine list never showed the down machine: {:?}",
             text(&rows.stdout)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -630,17 +640,17 @@ async fn remote_list_shows_the_last_line_under_a_down_remote() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_remove_takes_the_remote_away() {
-    let r = Remotes::start(&[]).await;
-    let added = r.domux(&["remote", "add", HOST]).await;
+async fn machine_remove_takes_the_machine_away() {
+    let r = Machines::start(&[]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
     assert!(added.status.success(), "{}", text(&added.stderr));
 
-    let removed = r.domux(&["remote", "remove", HOST]).await;
+    let removed = r.domux(&["machine", "remove", HOST]).await;
 
     assert!(removed.status.success(), "{}", text(&removed.stderr));
     assert_eq!(text(&removed.stderr), "Removed devbox\n");
     assert!(r.list().await.is_empty());
-    let rows = r.domux(&["remote", "list"]).await;
+    let rows = r.domux(&["machine", "list"]).await;
     assert!(rows.stdout.is_empty(), "{}", text(&rows.stdout));
 }
 
@@ -706,32 +716,32 @@ async fn answer_in_a_pty(
     (text(&output), status)
 }
 
-/// The id of the first pane on the remote scratch server.
-async fn remote_pane(r: &Remotes) -> String {
-    let out = r.remote.run(&["api", "workspace.list"]).await;
+/// The id of the first pane on the machine scratch server.
+async fn machine_pane(r: &Machines) -> String {
+    let out = r.machine.run(&["api", "workspace.list"]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
     let workspaces: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     let workspace = workspaces[0]["id"].as_str().unwrap().to_string();
     let params = serde_json::json!({ "workspace": workspace }).to_string();
-    let out = r.remote.run(&["api", "tab.list", &params]).await;
+    let out = r.machine.run(&["api", "tab.list", &params]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
     let tabs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     tabs[0]["focused"].as_str().unwrap().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
-    let r = Remotes::start(&[]).await;
-    let added = r.domux(&["remote", "add", HOST]).await;
+async fn peek_on_the_laptop_shows_a_machine_agent_with_its_mark() {
+    let r = Machines::start(&[]).await;
+    let added = r.domux(&["machine", "add", HOST]).await;
     assert!(added.status.success(), "{}", text(&added.stderr));
-    let pane = remote_pane(&r).await;
+    let pane = machine_pane(&r).await;
     let report = serde_json::json!({
         "pane": pane,
         "kind": "claude",
         "payload": {"hook_event_name": "SessionStart", "session_id": "r1"},
     })
     .to_string();
-    let reported = r.remote.run(&["api", "agent.report", &report]).await;
+    let reported = r.machine.run(&["api", "agent.report", &report]).await;
     assert!(reported.status.success(), "{}", text(&reported.stderr));
 
     // The record reaches the laptop with the next tree.
@@ -745,11 +755,11 @@ async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the remote's agent never reached the laptop"
+            "the machine's agent never reached the laptop"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert_eq!(listed["agents"][0]["remote"], HOST, "{listed}");
+    assert_eq!(listed["agents"][0]["machine"], HOST, "{listed}");
 
     let out = r.domux(&["peek"]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -758,21 +768,21 @@ async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
     assert!(lines[0].starts_with("• claude  "), "{printed}");
     assert!(lines[1].starts_with("  claude · "), "{printed}");
     assert!(lines[1].ends_with(")  \u{f0ac} devbox"), "{printed}");
-    let there = r.remote.run(&["peek"]).await;
+    let there = r.machine.run(&["peek"]).await;
     assert!(
         !text(&there.stdout).contains('\u{f0ac}'),
-        "the remote's own record takes no mark: {}",
+        "the machine's own record takes no mark: {}",
         text(&there.stdout)
     );
 }
 
 /// Every ssh the link runs is the record's command line: the options, the host, the recorded
 /// command and `link`. The first attempt is the user's and runs without
-/// `DOMUX_BACKGROUND_RECONNECT`; the one the server makes by itself after the remote stops runs
+/// `DOMUX_BACKGROUND_RECONNECT`; the one the server makes by itself after the machine stops runs
 /// with it set to 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_link_runs_ssh_with_the_records_arguments() {
-    let r = Remotes::start(&[]).await;
+    let r = Machines::start(&[]).await;
     r.add().await;
     let args = ssh_args(HOST, "domux").join(" ");
     let foreground = format!("{args} | ");
@@ -781,8 +791,8 @@ async fn the_link_runs_ssh_with_the_records_arguments() {
     assert!(first.len() >= 2, "the check and the server's link: {log}");
     assert!(first.iter().all(|l| *l == foreground), "{log}");
 
-    // The link ends with the remote server, and the server tries again by itself.
-    let stopped = r.remote.run(&["server", "stop"]).await;
+    // The link ends with the machine server, and the server tries again by itself.
+    let stopped = r.machine.run(&["server", "stop"]).await;
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
 
     let background = format!("{args} | 1");
@@ -803,36 +813,36 @@ async fn the_link_runs_ssh_with_the_records_arguments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn text_sent_to_a_remote_pane_comes_back_in_its_screen() {
-    let r = Remotes::start(&[]).await;
+async fn text_sent_to_a_machine_pane_comes_back_in_its_screen() {
+    let r = Machines::start(&[]).await;
     r.add().await;
-    let (_, pane) = r.remote_place().await;
+    let (_, pane) = r.machine_place().await;
 
     r.api(
         "pane.send_text",
-        serde_json::json!({ "pane": pane, "text": "echo remote-ok\n" }),
+        serde_json::json!({ "pane": pane, "text": "echo machine-ok\n" }),
     )
     .await;
 
-    r.read_until(&pane, |screen| has_line(screen, "remote-ok"))
+    r.read_until(&pane, |screen| has_line(screen, "machine-ok"))
         .await;
-    // The shell that printed it is the remote's.
-    let theirs = remote_pane(&r).await;
+    // The shell that printed it is the machine's.
+    let theirs = machine_pane(&r).await;
     let params = serde_json::json!({ "pane": theirs }).to_string();
-    let read = r.remote.run(&["api", "pane.read", &params]).await;
+    let read = r.machine.run(&["api", "pane.read", &params]).await;
     assert!(read.status.success(), "{}", text(&read.stderr));
     let read: Value = serde_json::from_slice(&read.stdout).unwrap();
     assert!(
-        has_line(read["text"].as_str().unwrap(), "remote-ok"),
+        has_line(read["text"].as_str().unwrap(), "machine-ok"),
         "{read}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tab_made_on_the_laptop_appears_on_the_remote() {
-    let r = Remotes::start(&[]).await;
+async fn a_tab_made_on_the_laptop_appears_on_the_machine() {
+    let r = Machines::start(&[]).await;
     r.add().await;
-    let (workspace, _) = r.remote_place().await;
+    let (workspace, _) = r.machine_place().await;
 
     r.api(
         "tab.create",
@@ -840,11 +850,11 @@ async fn a_tab_made_on_the_laptop_appears_on_the_remote() {
     )
     .await;
 
-    let out = r.remote.run(&["api", "workspace.list"]).await;
+    let out = r.machine.run(&["api", "workspace.list"]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
     let theirs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     let params = serde_json::json!({ "workspace": theirs[0]["id"] }).to_string();
-    let out = r.remote.run(&["api", "tab.list", &params]).await;
+    let out = r.machine.run(&["api", "tab.list", &params]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
     let tabs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(tabs.len(), 2, "{tabs:?}");
@@ -857,18 +867,57 @@ async fn a_tab_made_on_the_laptop_appears_on_the_remote() {
     assert_eq!(ours[1]["name"], "made-here", "{ours}");
 }
 
-/// `domux link` starts a remote server that is not running, so the fake ssh is what keeps the
-/// remote down here: while the flag file is there it fails as an ssh that cannot reach the host.
+/// `project add host:path` on the laptop registers the folder on the machine, which reads a
+/// relative path against its own home, as scp does (decision 0072).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_server_that_stops_is_down_and_comes_back_live() {
-    let r = Remotes::start(&[]).await;
+async fn project_add_with_a_host_registers_the_folder_on_the_machine() {
+    let r = Machines::new(&[]);
+    let home = r.machine.root.join("home");
+    std::fs::create_dir_all(home.join("code/app")).unwrap();
+    let started = r.domux(&["server", "start"]).await;
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let started = r
+        .machine
+        .run_with(&["server", "start"], &[("HOME", home.to_str().unwrap())])
+        .await;
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    r.add().await;
+    let before = r.machine_projects().await;
+
+    let out = r
+        .domux(&["project", "add", &format!("{HOST}:code/app")])
+        .await;
+
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let added: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        added["root"],
+        home.join("code/app").display().to_string(),
+        "{added}"
+    );
+    assert_eq!(r.machine_projects().await, before + 1);
+    let ours = r.api("project.list", serde_json::json!({})).await;
+    assert!(
+        ours.as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == added["project"] && p["machine"] == HOST),
+        "{ours}"
+    );
+}
+
+/// `domux link` starts a machine server that is not running, so the fake ssh is what keeps the
+/// machine down here: while the flag file is there it fails as an ssh that cannot reach the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_server_that_stops_is_down_and_comes_back_live() {
+    let r = Machines::start(&[]).await;
     r.add().await;
     std::fs::write(&r.down, "").unwrap();
-    let stopped = r.remote.run(&["server", "stop"]).await;
+    let stopped = r.machine.run(&["server", "stop"]).await;
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
 
     // Down at once, and the reason once the first attempt after it has failed.
-    r.wait_for_remote(
+    r.wait_for_machine(
         |r| r["state"] == "down" && r["last_line"] == SSH_REFUSED,
         Duration::from_secs(20),
     )
@@ -878,7 +927,7 @@ async fn a_remote_server_that_stops_is_down_and_comes_back_live() {
     // The retries run 2 s, 4 s, 8 s and on, so the next one comes within this.
     let live = r.wait_for_state("live", Duration::from_secs(30)).await;
     assert_eq!(live["projects"], 1, "{live}");
-    let (_, pane) = r.remote_place().await;
+    let (_, pane) = r.machine_place().await;
     r.api(
         "pane.send_text",
         serde_json::json!({ "pane": pane, "text": "echo back-again\n" }),
@@ -892,7 +941,7 @@ async fn a_remote_server_that_stops_is_down_and_comes_back_live() {
 /// again by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_upgrade_connects_the_link_again() {
-    let r = Remotes::start(&[]).await;
+    let r = Machines::start(&[]).await;
     r.add().await;
     let before = r.ssh_log().lines().count();
 
@@ -909,7 +958,7 @@ async fn a_local_upgrade_connects_the_link_again() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     r.wait_for_state("live", Duration::from_secs(20)).await;
-    let (_, pane) = r.remote_place().await;
+    let (_, pane) = r.machine_place().await;
     r.api(
         "pane.send_text",
         serde_json::json!({ "pane": pane, "text": "echo after-upgrade\n" }),
@@ -919,24 +968,24 @@ async fn a_local_upgrade_connects_the_link_again() {
         .await;
 }
 
-/// A key typed into a remote pane on the laptop is input on the remote, so the remote's
+/// A key typed into a machine's pane on the laptop is input on the machine, so the machine's
 /// `last_input_at` moves from null to a time. `pane.send_text` is not input, so the test types
 /// through an attached client on a real pty.
 #[tokio::test(flavor = "multi_thread")]
-async fn server_status_json_on_the_remote_reports_input_from_the_link() {
-    let r = Remotes::start(&[]).await;
+async fn server_status_json_on_the_machine_reports_input_from_the_link() {
+    let r = Machines::start(&[]).await;
     r.add().await;
-    let (workspace, _) = r.remote_place().await;
-    let theirs = remote_pane(&r).await;
+    let (workspace, _) = r.machine_place().await;
+    let theirs = machine_pane(&r).await;
     let params = serde_json::json!({ "pane": theirs, "text": "echo ready-$((2+3))\n" });
     let sent = r
-        .remote
+        .machine
         .run(&["api", "pane.send_text", &params.to_string()])
         .await;
     assert!(sent.status.success(), "{}", text(&sent.stderr));
     assert!(
-        remote_status(&r).await["last_input_at"].is_null(),
-        "nobody has typed on the remote yet"
+        machine_status(&r).await["last_input_at"].is_null(),
+        "nobody has typed on the machine yet"
     );
 
     let home = tempfile::tempdir().unwrap();
@@ -961,7 +1010,7 @@ async fn server_status_json_on_the_remote_reports_input_from_the_link() {
     }
     let mut pty = Pty::spawn(cmd);
     pty.wait_for("\u{250c}").await;
-    // The client is the most recent one, so the focus moves its view onto the remote's pane.
+    // The client is the most recent one, so the focus moves its view onto the machine's pane.
     r.api(
         "workspace.focus",
         serde_json::json!({ "workspace": workspace }),
@@ -974,18 +1023,18 @@ async fn server_status_json_on_the_remote_reports_input_from_the_link() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let params = serde_json::json!({ "pane": theirs }).to_string();
-        let read = r.remote.run(&["api", "pane.read", &params]).await;
+        let read = r.machine.run(&["api", "pane.read", &params]).await;
         let read: Value = serde_json::from_slice(&read.stdout).unwrap();
         if has_line(read["text"].as_str().unwrap(), "typed-7") {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the keys never reached the remote's pane: {read}"
+            "the keys never reached the machine's pane: {read}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let at = remote_status(&r).await["last_input_at"].clone();
+    let at = machine_status(&r).await["last_input_at"].clone();
     let at = at
         .as_str()
         .unwrap_or_else(|| panic!("last_input_at is still {at}"));
@@ -994,9 +1043,9 @@ async fn server_status_json_on_the_remote_reports_input_from_the_link() {
     pty.detach().await;
 }
 
-/// `domux server status --json` on the remote.
-async fn remote_status(r: &Remotes) -> Value {
-    let out = r.remote.run(&["server", "status", "--json"]).await;
+/// `domux server status --json` on the machine.
+async fn machine_status(r: &Machines) -> Value {
+    let out = r.machine.run(&["server", "status", "--json"]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
     serde_json::from_slice(&out.stdout).unwrap()
 }

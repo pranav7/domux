@@ -167,7 +167,7 @@ pub fn select(ctx: &mut Ctx, p: TabSelectParams) -> Result<Value, ApiError> {
     let events = ctx.model.select_tab(&client, &tab)?;
     ctx.events.extend(events);
     ctx.view_dirty = true;
-    let remote = ctx.model.remote_of_tab(&tab).map(str::to_string);
-    super::remote::connect_if_down(ctx, remote.as_deref());
+    let machine = ctx.model.machine_of_tab(&tab).map(str::to_string);
+    super::machine::connect_if_down(ctx, machine.as_deref());
     ok(Ack { ok: true })
 }

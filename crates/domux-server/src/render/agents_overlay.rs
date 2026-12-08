@@ -61,7 +61,7 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         scroll: input.view.agents_scroll,
         empty_text: &empty,
         pad: OVERLAY_PAD,
-        dim: Some(input.remote_dim()),
+        dim: Some(input.machine_dim()),
     }
     .render(input.theme, area, buf);
     // The footer's row is the box's last, inside the border, the same as the switcher's

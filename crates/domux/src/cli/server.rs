@@ -7,9 +7,9 @@ use domux_client::control;
 use domux_core::api::ServerInfo;
 use domux_core::names::{BIN_NAME, OLD_NAME, PRODUCT_NAME};
 use domux_core::paths;
+use domux_server::machine::spawn::SshSpawner;
 use domux_server::pane::RealSpawner;
 use domux_server::process::RealInspector;
-use domux_server::remote::spawn::SshSpawner;
 use domux_server::{load_config, CoreDeps, Server, ServerOptions, SystemClock};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -57,17 +57,21 @@ pub struct RunArgs {
     /// Take over from the server that wrote this handover (decision 0046)
     #[arg(long)]
     pub handoff: Option<PathBuf>,
+    /// Register nothing when the state file holds no project. `link` starts the server with
+    /// it, because ssh runs `link` in a directory nobody chose (decision 0072)
+    #[arg(long)]
+    pub no_seed: bool,
 }
 
 pub async fn run(cmd: ServerCmd) -> anyhow::Result<()> {
     match cmd.action {
-        ServerAction::Start => start(Announce::Yes).await,
+        ServerAction::Start => start(Announce::Yes, Seed::Here).await,
         ServerAction::Stop => stop().await,
         ServerAction::Restart => restart().await,
         ServerAction::Upgrade => upgrade().await,
         ServerAction::Status { json } => status(json).await,
         ServerAction::Log => super::print_line(&paths::log_file().display().to_string()),
-        ServerAction::Run(args) => run_server(args.handoff).await,
+        ServerAction::Run(args) => run_server(args).await,
     }
 }
 
@@ -81,9 +85,18 @@ pub enum Announce {
     No,
 }
 
+/// Whether a server that finds no project in its state file registers the directory it starts
+/// in (decision 0010). A server a person starts does. The one `link` starts does not: ssh
+/// runs `link` in the home directory, which nobody chose as a project (decision 0072).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Seed {
+    Here,
+    Nothing,
+}
+
 /// Spawns `server run` in its own session, detached from this terminal, and waits
-/// for the socket. Called by `start` and by attach when the socket is absent.
-pub async fn start(announce: Announce) -> anyhow::Result<()> {
+/// for the socket. Called by `start`, by attach when the socket is absent, and by `link`.
+pub async fn start(announce: Announce, seed: Seed) -> anyhow::Result<()> {
     let socket = socket();
     if control::is_live(&socket).await {
         if announce == Announce::Yes {
@@ -99,8 +112,11 @@ pub async fn start(announce: Announce) -> anyhow::Result<()> {
     let written_before = sink.metadata().map(|m| m.len()).unwrap_or(0);
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["server", "run"])
-        .stdin(std::process::Stdio::null())
+    cmd.args(["server", "run"]);
+    if seed == Seed::Nothing {
+        cmd.arg("--no-seed");
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(sink));
     // Safe: `setsid` has no preconditions in a freshly forked child, and both calls in the
@@ -143,7 +159,7 @@ pub async fn start(announce: Announce) -> anyhow::Result<()> {
 /// restart, so the stop is quiet about it and only the start reports itself.
 async fn restart() -> anyhow::Result<()> {
     stop_if_running().await?;
-    start(Announce::Yes).await
+    start(Announce::Yes, Seed::Here).await
 }
 
 /// How long `upgrade` waits for the new server to answer. The old one waits up to ten seconds
@@ -156,7 +172,7 @@ const UPGRADE_SETTLE: Duration = Duration::from_secs(60);
 async fn upgrade() -> anyhow::Result<()> {
     let socket = socket();
     if !control::is_live(&socket).await {
-        start(Announce::No).await?;
+        start(Announce::No, Seed::Here).await?;
         eprintln!("No server was running, so this started one. Attach with {BIN_NAME}.");
         return Ok(());
     }
@@ -369,7 +385,7 @@ fn id_seed_from(source: &Path) -> anyhow::Result<u64> {
 
 /// The server process. Logs to the state directory, serves until SIGTERM or SIGINT or a
 /// `server.stop`, then persists and exits.
-async fn run_server(handoff: Option<PathBuf>) -> anyhow::Result<()> {
+async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     let state_dir = paths::state_dir();
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("create {}", state_dir.display()))?;
@@ -377,7 +393,7 @@ async fn run_server(handoff: Option<PathBuf>) -> anyhow::Result<()> {
     // The log exists from here on, so a failure is written there as well as returned. That
     // covers `server run` typed by hand, where stderr is a terminal and not the log.
     carry_over_from_the_old_name().inspect_err(|e| tracing::error!("the server stopped: {e:#}"))?;
-    serve(state_dir, handoff)
+    serve(state_dir, args)
         .await
         .inspect_err(|e| tracing::error!("the server stopped: {e:#}"))
 }
@@ -415,15 +431,20 @@ pub(crate) fn ssh_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ssh"))
 }
 
-async fn serve(state_dir: PathBuf, handoff: Option<PathBuf>) -> anyhow::Result<()> {
+async fn serve(state_dir: PathBuf, args: RunArgs) -> anyhow::Result<()> {
+    let project_root = if args.no_seed {
+        None
+    } else {
+        Some(std::env::current_dir()?)
+    };
     let opts = ServerOptions {
         socket_path: socket(),
         state_dir,
         config: load_config(&paths::config_file()),
-        project_root: std::env::current_dir()?,
+        project_root,
         providers: domux_server::facts::default_providers(),
         theme: None,
-        handoff,
+        handoff: args.handoff,
         deps: CoreDeps {
             spawner: Arc::new(RealSpawner),
             inspector: Arc::new(RealInspector),
@@ -433,6 +454,7 @@ async fn serve(state_dir: PathBuf, handoff: Option<PathBuf>) -> anyhow::Result<(
             runner: Arc::new(domux_server::command::RealRunner::default()),
             exec: Arc::new(domux_server::upgrade::RealExec),
             platform: std::env::consts::OS.into(),
+            home: paths::Env::from_process().home,
             links: Arc::new(SshSpawner {
                 program: ssh_program(),
             }),

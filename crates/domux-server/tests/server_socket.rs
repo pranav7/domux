@@ -38,7 +38,7 @@ async fn start_with_config(config: &str) -> (domux_server::ServerHandle, tempfil
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config: load_config(&dir.path().join(config)),
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -51,7 +51,8 @@ async fn start_with_config(config: &str) -> (domux_server::ServerHandle, tempfil
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     (Server::start(opts).await.unwrap(), dir)
@@ -367,7 +368,7 @@ async fn a_broken_config_is_reported_and_the_server_still_starts() {
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config: loaded,
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -380,7 +381,8 @@ async fn a_broken_config_is_reported_and_the_server_still_starts() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -434,7 +436,7 @@ async fn a_shell_that_exits_immediately_has_bounded_respawns_and_keeps_the_serve
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config,
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -447,7 +449,8 @@ async fn a_shell_that_exits_immediately_has_bounded_respawns_and_keeps_the_serve
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -534,7 +537,7 @@ async fn a_workspace_whose_shell_survives_gets_its_full_respawn_allowance_back()
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config: load_config(&dir.path().join("none.toml")),
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -547,7 +550,8 @@ async fn a_workspace_whose_shell_survives_gets_its_full_respawn_allowance_back()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -624,7 +628,7 @@ async fn a_client_attached_when_the_guard_trips_is_told_which_shell_failed() {
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config,
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -637,7 +641,8 @@ async fn a_client_attached_when_the_guard_trips_is_told_which_shell_failed() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -722,7 +727,7 @@ async fn enter_on_a_retained_pane_starts_no_shell_until_the_config_is_reloaded()
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config: load_config(&config_path),
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -735,7 +740,8 @@ async fn enter_on_a_retained_pane_starts_no_shell_until_the_config_is_reloaded()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -880,7 +886,7 @@ async fn a_pane_that_is_not_the_workspaces_last_does_not_spend_the_respawn_allow
         socket_path: dir.path().join("s.sock"),
         state_dir: dir.path().join("state"),
         config: load_config(&dir.path().join("none.toml")),
-        project_root: project,
+        project_root: Some(project),
         providers: Vec::new(),
         theme: None,
         handoff: None,
@@ -893,7 +899,8 @@ async fn a_pane_that_is_not_the_workspaces_last_does_not_spend_the_respawn_allow
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
-            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
+            home: std::env::temp_dir(),
+            links: Arc::new(domux_server::machine::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -1031,7 +1038,7 @@ fn a_socket_directory_the_server_creates_is_private() {
     drop(listener);
 }
 
-/// What a person last typed is the `server.info` field the remote design reads, so it is
+/// What a person last typed is the `server.info` field decision 0069 reads, so it is
 /// RFC 3339 in UTC and the same text the clock gives.
 fn utc_now(h: &Harness) -> Value {
     json!(h

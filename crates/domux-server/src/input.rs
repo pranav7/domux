@@ -207,9 +207,9 @@ fn forward_to_pane(core: &mut Core, client: &ClientId, key: &KeyEvent) {
                 rt.emulator.encode_key(key, &mut out);
                 core.type_into(&pane, &out);
             }
-            // A remote pane with no screen to encode against, whose link is down.
+            // A machine's pane with no screen to encode against, whose link is down.
             None => {
-                core.refuses_remote_input(&pane);
+                core.refuses_machine_input(&pane);
             }
         }
     }
@@ -452,21 +452,13 @@ fn overlay_key(core: &mut Core, client: &ClientId, key: KeyEvent) {
         // its own title shows however it was opened: `leader N` from the workspace, or `n` on
         // the row under the cursor.
         Overlay::NameWorkspace(id) => {
-            // A key in the box clears the last result (interface spec 12.12), the rule
-            // `list_key` follows for the same reason: a pill answers the key before this one.
-            if let Some(view) = core.model.client_mut(client) {
-                view.pill = None;
-            }
-            match key.key {
-                // `close_top_overlay` rather than `close_overlay`. Both pop one level since
-                // Task 20, so neither strands what is underneath, and `n` on a row opens this
-                // box over the switcher which has to come back. The difference is the route:
-                // this one dispatches `focus.pane`, so where the keys land is decided by the
-                // handler that owns that question rather than by a second copy of it here.
-                Key::Escape => close_top_overlay(core, client),
-                Key::Enter => save_name(core, client, &id),
-                _ => edit_name(core, client, &key),
-            }
+            name_box_key(core, client, &key, |core| save_name(core, client, &id));
+        }
+        // The same box on a project, which `N` in the Navigator opens (decision 0072).
+        Overlay::NameProject(id) => {
+            name_box_key(core, client, &key, |core| {
+                save_project_name(core, client, &id)
+            });
         }
         // The Agents box has its own `[keys.list]` table, the same one the switcher's box
         // has, so the two arms are one line each and neither holds a copy of it.
@@ -488,6 +480,56 @@ fn close_top_overlay(core: &mut Core, client: &ClientId) {
         client: Some(client.clone()),
     };
     let _ = core.dispatch_from_key(Method::FocusPane(params), Some(client.clone()));
+}
+
+/// A key in a name box: Esc closes it, Enter runs `save`, and the rest edit the field.
+fn name_box_key(core: &mut Core, client: &ClientId, key: &KeyEvent, save: impl FnOnce(&mut Core)) {
+    // A key in the box clears the last result (interface spec 12.12), the rule `list_key`
+    // follows for the same reason: a pill answers the key before this one.
+    if let Some(view) = core.model.client_mut(client) {
+        view.pill = None;
+    }
+    match key.key {
+        // `close_top_overlay` rather than `close_overlay`. Both pop one level since Task 20,
+        // so neither strands what is underneath, and `n` on a row opens this box over the
+        // switcher which has to come back. The difference is the route: this one dispatches
+        // `focus.pane`, so where the keys land is decided by the handler that owns that
+        // question rather than by a second copy of it here.
+        Key::Escape => close_top_overlay(core, client),
+        Key::Enter => save(core),
+        _ => edit_name(core, client, key),
+    }
+}
+
+/// Enter in a project's name box: the name goes through `project.rename`, so the key, the CLI
+/// and the API reach one handler, and a machine's project is renamed on the machine. The box
+/// closes only when the call went through, as the workspace's box does.
+fn save_project_name(core: &mut Core, client: &ClientId, project: &domux_core::ids::ProjectId) {
+    let (Some(name), Some((old, folder))) = (
+        core.model.client(client).map(|v| v.input.text.clone()),
+        core.model
+            .project(project)
+            .map(|p| (p.name.clone(), domux_core::model::folder_name(&p.root))),
+    ) else {
+        // The client detached, or the project went away while its box was open.
+        return;
+    };
+    let params = domux_core::api::ProjectRenameParams {
+        project: Some(project.to_string()),
+        name: Some(name.clone()),
+        client: Some(client.clone()),
+    };
+    match core.dispatch_from_key(Method::ProjectRename(params), Some(client.clone())) {
+        Ok(_) => {
+            close_top_overlay(core, client);
+            let new = match name.trim() {
+                "" => folder,
+                name => name.to_string(),
+            };
+            core.set_pill(Some(client), format!("Renamed {old} to {new}"), true);
+        }
+        Err(e) => core.set_pill(Some(client), e.message, false),
+    }
 }
 
 /// Enter in the name box: save what was typed, close the box, and say what happened.

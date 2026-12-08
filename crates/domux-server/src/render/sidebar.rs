@@ -335,7 +335,7 @@ fn draw_projects(input: &RenderInput, area: Rect, buf: &mut Buffer) {
         scroll: input.list_scroll(),
         empty_text: &empty,
         pad: pad_for(input.navigator),
-        dim: Some(input.remote_dim()),
+        dim: Some(input.machine_dim()),
     }
     .render(input.theme, area, buf);
 }
@@ -379,7 +379,7 @@ fn draw_agents(input: &RenderInput, area: Rect, buf: &mut Buffer) {
         // row of one starting in a different place from a row of the other would read as an
         // indent nobody meant (decision record 0023).
         pad: SIDEBAR_PAD,
-        dim: Some(input.remote_dim()),
+        dim: Some(input.machine_dim()),
     }
     .render(input.theme, area, buf);
 }
@@ -387,13 +387,25 @@ fn draw_agents(input: &RenderInput, area: Rect, buf: &mut Buffer) {
 /// The hint row's pieces: the keys of the row the cursor is on while focus is in one of the
 /// boxes, and the sidebar's own keys otherwise (interface spec 12.11).
 ///
-/// Three arms in one function, so the row cannot answer one way for one box and another way
-/// for the other.
+/// Every arm in one function, so the row cannot answer one way for one box and another way
+/// for the other without the difference being written here.
 pub fn hint_for(input: &RenderInput) -> Vec<Piece> {
     match focused_box(input.view) {
         // Either box: Enter opens the row under the cursor, and `list.activate` is the action
         // both name. The Agents box said `resume` on an exited row until decision record 0030
         // took the verb and the row away; every row here is a live session and Enter opens it.
+        //
+        // The Navigator adds the key that removes the project under the cursor, which the row
+        // did not say until decision 0072. In the Agents box the key names no project and is
+        // refused, so the row does not offer it there.
+        Some(RegionKind::SidebarProjects) => pieces(
+            input.theme,
+            &[
+                (input.keymap.list_key_for("list.activate"), "open"),
+                (input.keymap.list_key_for("help"), "more"),
+                (input.keymap.list_key_for("project.remove"), "remove"),
+            ],
+        ),
         Some(_) => pieces(
             input.theme,
             &[
@@ -742,12 +754,13 @@ mod tests {
     }
 
     /// The keys of the row the cursor is on, not the sidebar's own keys, once focus is in
-    /// the box (interface spec 12.11).
+    /// the box (interface spec 12.11), and the key that removes a project, which the row
+    /// did not say before decision 0072.
     #[test]
-    fn the_hint_row_names_the_rows_keys_while_focus_is_in_the_box() {
+    fn the_hint_row_names_the_rows_keys_and_remove_while_the_navigator_has_the_focus() {
         let mut v = view(120, 24);
         v.focus = Focus::Region(RegionKind::SidebarProjects);
-        assert_eq!(row_of(&v), " ⏎ open · ? more                      ");
+        assert_eq!(row_of(&v), " ⏎ open · ? more · X remove           ");
     }
 
     /// A result displaces the keys until it clears (interface spec 12.12).
@@ -1237,7 +1250,7 @@ mod tests {
             recap: Some("read the transcript".into()),
             workspace: domux_core::ids::WorkspaceId("w_c3a1".into()),
             project: "audrey-app".into(),
-            remote: None,
+            machine: None,
             dimmed: false,
             place_with_tab: "audrey-app › main › pr1".into(),
             place_without_tab: "audrey-app › main".into(),

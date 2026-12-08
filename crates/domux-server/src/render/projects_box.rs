@@ -9,12 +9,12 @@
 use crate::facts::FactRegistry;
 use crate::render::agents_box::{self, AgentsView, RowForm};
 use crate::render::list_box::{best_match, filter_rows, needs_gap_between, ListRow};
-use crate::render::remote_down;
+use crate::render::machine_down;
 use crate::render::theme::color;
 use domux_core::facts::{Fact, FactKey, FactState, FACT_BRANCH, FACT_PR};
 use domux_core::fuzzy::FIELD_SEPARATOR;
+use domux_core::machine::{LinkState, MACHINE_MARK};
 use domux_core::model::{Model, Project, Workspace, WorkspaceHandle};
-use domux_core::remote::{LinkState, REMOTE_MARK};
 use domux_core::text::{display_width, truncate_to_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
 use ratatui::style::{Modifier, Style};
@@ -66,7 +66,7 @@ pub struct Extras<'a> {
     /// client drawn. True unless a surface says otherwise, because the rows are also built for
     /// their keys alone, and the number takes its cells either way (decision record 0065).
     pub numbers: bool,
-    /// Where each remote's link stands, which dims the rows of a remote that is not live
+    /// Where each machine's link stands, which dims the rows of a machine that is not live
     /// (decision 0069). `None` dims nothing: the rows are built for their keys alone.
     pub links: Option<&'a HashMap<String, LinkState>>,
 }
@@ -95,7 +95,7 @@ impl<'a> Extras<'a> {
         Extras { numbers, ..self }
     }
 
-    /// The same, dimming the rows of each remote `links` does not have live.
+    /// The same, dimming the rows of each machine `links` does not have live.
     pub fn with_links(self, links: &'a HashMap<String, LinkState>) -> Extras<'a> {
         Extras {
             links: Some(links),
@@ -103,10 +103,9 @@ impl<'a> Extras<'a> {
         }
     }
 
-    /// Whether `project`'s rows are drawn dimmed.
-    fn dims(&self, project: &Project) -> bool {
-        self.links
-            .is_some_and(|links| remote_down(links, project.remote.as_deref()))
+    /// Whether the rows of `machine`, `None` for this one, are drawn dimmed.
+    fn dims(&self, machine: Option<&str>) -> bool {
+        self.links.is_some_and(|links| machine_down(links, machine))
     }
 }
 
@@ -119,10 +118,11 @@ pub struct Rows {
     pub filled: Option<usize>,
 }
 
-/// Every row, in the order drawn: projects alphabetically (interface spec 12.15), `main`
-/// first inside each and then the slots by number. `filled` is the key of the row that
-/// carries the fill, which is the cursor when focus is in the box and the current workspace
-/// otherwise (5.3).
+/// Every row, in the order drawn: this machine's projects alphabetically (interface spec
+/// 12.15), then each machine's, in order of host under a divider that names it (decision 0072),
+/// with `main` first inside each project and then the slots by number. `filled` is the key of
+/// the row that carries the fill, which is the cursor when focus is in the box and the current
+/// workspace otherwise (5.3).
 ///
 /// The blank rows say what belongs to what. One goes before each header, and under it only
 /// where `needs_gap_between` asks for one, so a project's one-line slots read as one block
@@ -134,7 +134,8 @@ pub struct Rows {
 /// branch and the pull request number, each term of it fuzzily within one of them (decision
 /// record 0060); a project whose workspaces all fail it disappears with its header.
 ///
-/// Every project holds `main`, so no header here is left without rows under it.
+/// Every project holds `main`, so no header here is left without rows under it. A machine with
+/// no project has its divider and one line under it that says how to add one.
 pub fn rows(
     theme: &Theme,
     model: &Model,
@@ -145,39 +146,46 @@ pub fn rows(
     agents: Option<&AgentsView>,
 ) -> Rows {
     let mut out: Vec<ListRow> = Vec::new();
-    // The order `navigator_agents` numbers the agents in, so the numbers run down the box.
-    for project in model.projects_in_order() {
+    // The order `navigator_agents` numbers the agents in, so the numbers run down the box:
+    // this machine's projects, then each machine's under its divider (decision 0072).
+    let projects = model.projects_in_order();
+    for project in projects.iter().filter(|p| p.machine.is_none()) {
         if !out.is_empty() {
             out.push(ListRow::blank());
         }
-        // Every row of a remote that is not live, where it always is (decision 0069).
-        let dims = extras.dims(project);
+        out.extend(project_rows(theme, project, facts, filled, extras, agents));
+    }
+    // Every machine the model has, and any a project names that it does not, so a project is
+    // never left out of the box.
+    let mut hosts: Vec<&str> = model
+        .machines
+        .iter()
+        .map(|m| m.host.as_str())
+        .chain(projects.iter().filter_map(|p| p.machine.as_deref()))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    for host in hosts {
+        if !out.is_empty() {
+            out.push(ListRow::blank());
+        }
+        let dims = extras.dims(Some(host));
         let dim = |row: ListRow| if dims { row.dimmed() } else { row };
-        out.push(dim(header(
-            theme,
-            &project.name,
-            project.remote.as_deref(),
-            extras.width,
-        )));
-        // No blank after the header, and none between two workspaces that each say one line.
-        // `needs_gap_between` is the whole rule, and `filter_rows` rebuilds to the same one.
+        out.push(dim(divider(theme, host, extras.width)));
         let mut first = true;
-        for w in project.workspaces.iter() {
-            let row = dim(workspace_row(theme, project, w, facts, filled, extras));
-            if !first
-                && out
-                    .last()
-                    .is_some_and(|above| needs_gap_between(above, &row))
-            {
+        for project in projects
+            .iter()
+            .filter(|p| p.machine.as_deref() == Some(host))
+        {
+            // The first header sits straight under the divider, which leads it.
+            if !first {
                 out.push(ListRow::blank());
             }
             first = false;
-            out.push(row);
-            // The agents running in this workspace, in the order they started. Nothing
-            // reorders them, so a row does not move under the reader while a state changes
-            // (decision record 0030). No blank between them: they are one block under the
-            // workspace they belong to, and a gap would read as a second workspace.
-            out.extend(agent_rows(theme, w, agents, extras).into_iter().map(dim));
+            out.extend(project_rows(theme, project, facts, filled, extras, agents));
+        }
+        if first {
+            out.push(dim(add_line(theme, host, extras.width)));
         }
     }
     // The box's own filter, not a second one here: `/` keeps the same rows in the sidebar,
@@ -185,6 +193,97 @@ pub fn rows(
     let rows = filter_rows(&out, filter);
     let filled = filled_index(&rows, filled);
     Rows { rows, filled }
+}
+
+/// One project's rows: its header, then each workspace with the agents running in it. Every
+/// row of a machine that is not live is dimmed, where it always is (decision 0069).
+fn project_rows(
+    theme: &Theme,
+    project: &Project,
+    facts: &FactRegistry,
+    filled: Option<&str>,
+    extras: Extras,
+    agents: Option<&AgentsView>,
+) -> Vec<ListRow> {
+    let dims = extras.dims(project.machine.as_deref());
+    let dim = |row: ListRow| if dims { row.dimmed() } else { row };
+    // No mark on the header: a machine's project sits under the divider that names the machine
+    // (decision 0072).
+    let mut out = vec![dim(header(theme, &project.name, None, extras.width))];
+    // No blank after the header, and none between two workspaces that each say one line.
+    // `needs_gap_between` is the whole rule, and `filter_rows` rebuilds to the same one.
+    let mut first = true;
+    for w in project.workspaces.iter() {
+        let row = dim(workspace_row(theme, project, w, facts, filled, extras));
+        if !first
+            && out
+                .last()
+                .is_some_and(|above| needs_gap_between(above, &row))
+        {
+            out.push(ListRow::blank());
+        }
+        first = false;
+        out.push(row);
+        // The agents running in this workspace, in the order they started. Nothing
+        // reorders them, so a row does not move under the reader while a state changes
+        // (decision record 0030). No blank between them: they are one block under the
+        // workspace they belong to, and a gap would read as a second workspace.
+        out.extend(agent_rows(theme, w, agents, extras).into_iter().map(dim));
+    }
+    out
+}
+
+/// `── <globe> devbox ─────────`: the row over a machine's projects (decision 0072). The rule is
+/// in `Rule`, the globe in `dim_text` and the host in `soft_text`, the roles a machine's mark
+/// takes everywhere else, and nothing is bold. A box too narrow for all of it shortens the host,
+/// then drops it, then drops the leading rule, and the globe is the last thing to go. It is never
+/// wider than `width`.
+pub(crate) fn divider(theme: &Theme, host: &str, width: usize) -> ListRow {
+    let rule = Style::default().fg(color(theme, Role::Rule));
+    let lead = ("── ".to_string(), rule);
+    let globe = (
+        MACHINE_MARK.to_string(),
+        Style::default().fg(color(theme, Role::DimText)),
+    );
+    let measure = |parts: &[(String, Style)]| -> usize {
+        parts.iter().map(|(text, _)| display_width(text)).sum()
+    };
+    let head = vec![lead, globe.clone()];
+    // The host's room, after the rule, the globe and the blank before it.
+    let room = width.saturating_sub(measure(&head) + 1);
+    let host = truncate_with_ellipsis(host, room);
+    // A host cut to nothing but its ellipsis says nothing, so it goes whole.
+    let mut parts = if !host.is_empty() && host != "…" {
+        let mut parts = head;
+        parts.push((format!(" {host}"), host_style(theme)));
+        parts
+    } else if measure(&head) <= width {
+        head
+    } else if display_width(&globe.0) <= width {
+        vec![globe]
+    } else {
+        Vec::new()
+    };
+    let rest = width.saturating_sub(measure(&parts));
+    if rest >= 2 {
+        parts.push((format!(" {}", "─".repeat(rest - 1)), rule));
+    }
+    let spans: Vec<Span<'static>> = parts
+        .into_iter()
+        .map(|(text, style)| Span::styled(text, style))
+        .collect();
+    ListRow::divider(vec![Line::from(spans)])
+}
+
+/// The line under the divider of a machine that holds no project: the command that adds one,
+/// in the faint colour of the box's own empty state. It takes no cursor and never wraps.
+fn add_line(theme: &Theme, host: &str, width: usize) -> ListRow {
+    let text = format!("{} project add {host}:<path>", domux_core::names::BIN_NAME);
+    let line = Line::from(Span::styled(
+        truncate_with_ellipsis(&text, width.saturating_sub(INDENT)),
+        Style::default().fg(color(theme, Role::FaintText)),
+    ));
+    ListRow::header(vec![indented(line)])
 }
 
 /// `rows`, with the fill on the cursor when there is one, and otherwise on the workspace this
@@ -228,20 +327,22 @@ pub fn rows_at(
 /// A name too long for the box is shortened like any other (interface spec 5.6), and the
 /// rule then has nothing left to draw.
 ///
-/// A remote's project reads `AUDREY-APP <globe> devbox ───`: the globe, U+F0AC, in the
+/// Where a machine's project is named on its own, as in the agents overlay, it reads
+/// `AUDREY-APP <globe> devbox ───`: the globe, U+F0AC, in the
 /// header's `dim_text`, so it dims with the row, then the host in `soft_text`, one step
 /// brighter, as plain text with no ground of its own. The host is written as given, because an
 /// ssh name is case sensitive (decision 0069). A header too narrow for all of it is shortened
-/// by `remote_label`: the host goes first, then the name is shortened, and the globe goes last.
-pub(crate) fn header(theme: &Theme, name: &str, remote: Option<&str>, width: usize) -> ListRow {
+/// by `machine_label`: the host goes first, then the name is shortened, and the globe goes last.
+/// The Navigator passes no machine, because its divider names the machine (decision 0072).
+pub(crate) fn header(theme: &Theme, name: &str, machine: Option<&str>, width: usize) -> ListRow {
     let dim_text = Style::default().fg(color(theme, Role::DimText));
     let bold = dim_text.add_modifier(Modifier::BOLD);
     let name = name.to_uppercase();
-    let parts = match remote {
+    let parts = match machine {
         None => shortened(vec![(format!("{name} "), bold)], width),
-        Some(host) => remote_label(
+        Some(host) => machine_label(
             (name, bold),
-            (format!(" {REMOTE_MARK}"), dim_text),
+            (format!(" {MACHINE_MARK}"), dim_text),
             (format!(" {host}"), host_style(theme)),
             vec![(" ".to_string(), dim_text)],
             width,
@@ -259,18 +360,18 @@ pub(crate) fn header(theme: &Theme, name: &str, remote: Option<&str>, width: usi
     ListRow::header(vec![Line::from(spans)])
 }
 
-/// The host after a remote's mark: `soft_text`, not bold, on no ground of its own. The top bar
+/// The host after a machine's mark: `soft_text`, not bold, on no ground of its own. The top bar
 /// draws it so too.
 pub(crate) fn host_style(theme: &Theme) -> Style {
     Style::default().fg(color(theme, Role::SoftText))
 }
 
-/// A remote's label in at most `width` cells: `name`, `mark` (the globe), `host`, then
+/// A machine's label in at most `width` cells: `name`, `mark` (the globe), `host`, then
 /// `tail`. The host is the first thing to go, because the globe already says the project is a
-/// remote's. Then `tail` is cut from its end, then the name is shortened from its end, down
+/// machine's. Then `tail` is cut from its end, then the name is shortened from its end, down
 /// to one grapheme and `…`, and the globe is the last thing to go, alone at the end, since it
-/// is what tells a remote project from a local one of the same name (decision 0069).
-pub(crate) fn remote_label(
+/// is what tells a machine's project from a local one of the same name (decision 0069).
+pub(crate) fn machine_label(
     name: (String, Style),
     mark: (String, Style),
     host: (String, Style),
@@ -615,7 +716,7 @@ mod tests {
     /// The whole header: the name in bold `dim_text`, the globe in `dim_text`, then the host,
     /// and only the name is bold. The globe counts one cell.
     #[test]
-    fn a_remote_header_reads_name_globe_host_and_only_the_name_is_bold() {
+    fn a_machine_header_reads_name_globe_host_and_only_the_name_is_bold() {
         let theme = Theme::domux();
         let whole = header(theme, "audrey-app", Some("devbox"), 30);
         assert_eq!(text(&whole), "AUDREY-APP \u{f0ac} devbox ──────────");
@@ -631,7 +732,7 @@ mod tests {
 
     /// Too narrow for the host: the host goes first, and the name and the globe stay whole.
     #[test]
-    fn a_narrow_remote_header_drops_the_host_first() {
+    fn a_narrow_machine_header_drops_the_host_first() {
         let theme = Theme::domux();
         let row = header(theme, "audrey-app", Some("devbox"), 15);
         assert_eq!(text(&row), "AUDREY-APP \u{f0ac} ──");
@@ -642,7 +743,7 @@ mod tests {
     /// Narrower still: the name is shortened, down to one grapheme and `…`, and the globe stays
     /// after it. Only the name is bold.
     #[test]
-    fn a_narrower_remote_header_shortens_the_name_and_keeps_the_globe() {
+    fn a_narrower_machine_header_shortens_the_name_and_keeps_the_globe() {
         let theme = Theme::domux();
         let row = header(theme, "audrey-app", Some("devbox"), 11);
         assert_eq!(text(&row), "AUDREY-A… \u{f0ac}");
@@ -655,7 +756,7 @@ mod tests {
     /// The globe is the last thing to go: alone when not even one grapheme of the name fits
     /// beside it, and gone only when the box has no cell for it.
     #[test]
-    fn the_globe_is_the_last_thing_a_remote_header_drops() {
+    fn the_globe_is_the_last_thing_a_machine_header_drops() {
         let theme = Theme::domux();
         let row = header(theme, "audrey-app", Some("devbox"), 3);
         assert_eq!(text(&row), "\u{f0ac}──");
@@ -682,6 +783,49 @@ mod tests {
             .map(|s| display_width(&s.content))
             .sum();
         assert_eq!(width, 30, "the rule ends at the box's edge");
+    }
+
+    /// The divider: a rule in `Rule`, the globe in `dim_text`, the host in `soft_text`, and a
+    /// rule to the box's edge. Only the host is bright, and nothing is bold.
+    #[test]
+    fn a_divider_reads_rule_globe_host_rule_to_the_edge() {
+        let theme = Theme::domux();
+        let row = divider(theme, "devbox", 24);
+        assert_eq!(text(&row), "── \u{f0ac} devbox ────────────");
+        assert!(row.divider && row.key.is_none());
+        let spans = &row.lines[0].spans;
+        let fg = |i: usize| spans[i].style.fg;
+        assert_eq!(spans[0].content, "── ");
+        assert_eq!(fg(0), Some(color(theme, Role::Rule)));
+        assert_eq!(spans[1].content, "\u{f0ac}");
+        assert_eq!(fg(1), Some(color(theme, Role::DimText)));
+        assert_eq!(spans[2].content, " devbox");
+        assert_eq!(fg(2), Some(color(theme, Role::SoftText)));
+        assert_eq!(fg(3), Some(color(theme, Role::Rule)));
+        assert!(spans.iter().all(|s| !bold(s)));
+    }
+
+    /// Too narrow for the host: it is shortened, then it goes, and the globe is the last thing
+    /// to go. The divider is never wider than the box.
+    #[test]
+    fn a_narrow_divider_shortens_the_host_then_drops_it_and_keeps_the_globe() {
+        let theme = Theme::domux();
+        let at = |width: usize| text(&divider(theme, "devbox", width));
+        assert_eq!(at(11), "── \u{f0ac} devbox");
+        assert_eq!(at(10), "── \u{f0ac} devb…");
+        assert_eq!(at(7), "── \u{f0ac} d…");
+        assert_eq!(at(6), "── \u{f0ac} ─");
+        assert_eq!(at(4), "── \u{f0ac}");
+        assert_eq!(at(3), "\u{f0ac} ─");
+        assert_eq!(at(1), "\u{f0ac}");
+        assert_eq!(at(0), "");
+        for width in 0..40 {
+            assert!(
+                display_width(&at(width)) <= width,
+                "{width}: {:?}",
+                at(width)
+            );
+        }
     }
 
     #[test]

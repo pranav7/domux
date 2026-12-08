@@ -551,13 +551,13 @@ fn a_wide_grapheme_in_a_tab_name_leaves_no_hole_in_the_top_bar() {
     );
 }
 
-/// A remote's pane keeps its last screen while its link is not live, one dimming step past the
+/// A machine's pane keeps its last screen while its link is not live, one dimming step past the
 /// other panes, and its box keeps its colours because the focus did not move (decision 0069).
 #[test]
-fn a_pane_of_a_remote_that_is_not_live_is_dimmed_one_step_more() {
+fn a_pane_of_a_machine_that_is_not_live_is_dimmed_one_step_more() {
+    use domux_core::machine::LinkState;
     use domux_core::model::ClientView;
     use domux_core::proto::Capabilities;
-    use domux_core::remote::LinkState;
     use domux_core::theme::mix;
     use domux_server::pane::{new_pane_emulator, HandedOver, PaneRuntime};
     use domux_server::render::{compose, RenderInput};
@@ -565,7 +565,7 @@ fn a_pane_of_a_remote_that_is_not_live_is_dimmed_one_step_more() {
     use std::collections::HashMap;
 
     let (mut model, tab) = model_with_clients(&[("c_one", Size { cols: 60, rows: 20 })]);
-    model.projects[0].remote = Some("devbox".into());
+    model.projects[0].machine = Some("devbox".into());
     let pane = model.tab(&tab).unwrap().focused.clone();
     let (fg, bg) = (RISTRETTO.fg.unwrap(), RISTRETTO.bg.unwrap());
     let emulator = new_pane_emulator(Size { cols: 58, rows: 17 }, 100, fg, bg).unwrap();
@@ -614,7 +614,7 @@ fn a_pane_of_a_remote_that_is_not_live_is_dimmed_one_step_more() {
         30,
     );
     let down = draw(&HashMap::new(), 30);
-    // With the unfocused dimming off, a down remote still takes the default step.
+    // With the unfocused dimming off, a down machine still takes the default step.
     let down_without_dimming = draw(&HashMap::new(), 0);
 
     assert_eq!(live[(1, 2)].symbol(), "x", "{:?}", row(&live, 2));
@@ -633,6 +633,6 @@ fn a_pane_of_a_remote_that_is_not_live_is_dimmed_one_step_more() {
     assert_eq!(
         down_without_dimming[(1, 2)].fg,
         down[(1, 2)].fg,
-        "dim_unfocused 0 dims a down remote by the default step"
+        "dim_unfocused 0 dims a down machine by the default step"
     );
 }

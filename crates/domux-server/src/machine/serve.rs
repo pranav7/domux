@@ -1,4 +1,4 @@
-//! The remote half of a link (decision 0069): what this server sends a domux on another machine
+//! The machine's half of a link (decision 0069): what this server sends a domux on another machine
 //! that opened a link to it with `link.open`. `socket::control` hands the connection to
 //! `run`, which carries frames between the socket and the core; the core keeps each link's
 //! state in `Served` and decides what goes out and when.
@@ -8,12 +8,12 @@ use crate::facts::FactRegistry;
 use crate::pane::PaneRuntime;
 use domux_core::facts::{FactKey, FACT_BRANCH, FACT_PR};
 use domux_core::ids::{PaneId, TabId};
-use domux_core::model::{Model, Rect};
-use domux_core::remote::tree::{Tree, TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
-use domux_core::remote::wire::{
-    encode, Decoded, FocusDir, FocusRequest, FromLocal, FromRemote, LinkDecoder, LinkHello,
+use domux_core::machine::tree::{Tree, TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
+use domux_core::machine::wire::{
+    encode, Decoded, FocusDir, FocusRequest, FromLocal, FromMachine, LinkDecoder, LinkHello,
     LinkReply, KEEPALIVE_SILENCE, LINK_VERSION,
 };
+use domux_core::model::{Model, Rect};
 use domux_core::theme::TerminalColors;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -51,7 +51,7 @@ pub enum Sent {
 
 /// What the core knows about one served link.
 pub struct ServedLink {
-    pub tx: mpsc::Sender<FromRemote>,
+    pub tx: mpsc::Sender<FromMachine>,
     /// Whether the local side's hello has arrived. Nothing but our own hello goes out before.
     pub hello_seen: bool,
     /// The highest sequence number of a call from this link whose reply is queued or sent,
@@ -84,7 +84,7 @@ pub struct ServedLink {
 struct Closed;
 
 impl ServedLink {
-    fn new(tx: mpsc::Sender<FromRemote>) -> ServedLink {
+    fn new(tx: mpsc::Sender<FromMachine>) -> ServedLink {
         ServedLink {
             tx,
             hello_seen: false,
@@ -122,7 +122,7 @@ impl ServedLink {
         }
         self.send_pane(
             pane,
-            FromRemote::Output {
+            FromMachine::Output {
                 pane: pane.0.clone(),
                 bytes: bytes.to_vec(),
             },
@@ -133,7 +133,7 @@ impl ServedLink {
     pub fn send_screen(&mut self, pane: &PaneId, bytes: Vec<u8>) -> Sent {
         let sent = self.send_pane(
             pane,
-            FromRemote::Screen {
+            FromMachine::Screen {
                 pane: pane.0.clone(),
                 bytes,
             },
@@ -144,7 +144,7 @@ impl ServedLink {
         sent
     }
 
-    fn send_pane(&mut self, pane: &PaneId, msg: FromRemote) -> Sent {
+    fn send_pane(&mut self, pane: &PaneId, msg: FromMachine) -> Sent {
         if self.has_room() && self.tx.try_send(msg).is_ok() {
             return Sent::Sent;
         }
@@ -163,7 +163,7 @@ impl ServedLink {
         }
     }
 
-    fn send(&self, msg: FromRemote) -> Result<(), Closed> {
+    fn send(&self, msg: FromMachine) -> Result<(), Closed> {
         self.tx.try_send(msg).map_err(|e| {
             if let mpsc::error::TrySendError::Full(_) = e {
                 tracing::warn!("a link fell {SERVED_QUEUE} messages behind, so it is closed");
@@ -177,12 +177,12 @@ impl ServedLink {
         if doc != self.last_tree.as_slice() {
             let mut sent = tree.clone();
             sent.through = self.through;
-            self.send(FromRemote::Tree(sent))?;
+            self.send(FromMachine::Tree(sent))?;
             self.last_tree = doc.to_vec();
             self.tree_at = Some(now);
         }
         for reply in std::mem::take(&mut self.replies) {
-            self.send(FromRemote::Reply(reply))?;
+            self.send(FromMachine::Reply(reply))?;
         }
         Ok(())
     }
@@ -200,11 +200,11 @@ pub struct Served {
 
 impl Served {
     /// A new link, which is sent this build's hello at once.
-    pub fn open(&mut self, tx: mpsc::Sender<FromRemote>) -> ServedId {
+    pub fn open(&mut self, tx: mpsc::Sender<FromMachine>) -> ServedId {
         let id = ServedId(self.next);
         self.next += 1;
         let link = ServedLink::new(tx);
-        if link.send(FromRemote::Hello(LinkHello::ours())).is_ok() {
+        if link.send(FromMachine::Hello(LinkHello::ours())).is_ok() {
             self.links.insert(id, link);
         }
         id
@@ -323,7 +323,7 @@ impl Served {
                     dir: *dir,
                 };
                 if link.watched.contains(pane)
-                    && link.send(FromRemote::FocusRequest(request)).is_err()
+                    && link.send(FromMachine::FocusRequest(request)).is_err()
                 {
                     closed.push(*id);
                     break;
@@ -376,14 +376,14 @@ pub fn screen(runtime: Option<&PaneRuntime>) -> Vec<u8> {
 
 /// This server's Navigator as the link's tree: its projects, workspaces, tabs and panes, each
 /// workspace's branch and pull request, and its agent records. Only its own: the copy of a
-/// remote of this server is that remote's to serve, so a machine that is both local and remote
-/// never passes a copy on.
+/// machine of this server is that machine's to serve, so a server that is a machine of one server
+/// and has machines of its own never passes a copy on.
 pub fn tree(model: &Model, facts: &FactRegistry, holds: &HashSet<PaneId>, through: u64) -> Tree {
     let fact = |key: FactKey| facts.get(&key).cloned();
     let projects = model
         .projects
         .iter()
-        .filter(|p| p.remote.is_none())
+        .filter(|p| p.machine.is_none())
         .map(|p| TreeProject {
             id: p.id.0.clone(),
             name: p.name.clone(),
@@ -430,7 +430,7 @@ pub fn tree(model: &Model, facts: &FactRegistry, holds: &HashSet<PaneId>, throug
     let agents = model
         .agents
         .iter()
-        .filter(|a| a.remote.is_none())
+        .filter(|a| a.machine.is_none())
         .map(|a| TreeAgent {
             id: a.id.0.clone(),
             kind: a.kind,
@@ -570,23 +570,23 @@ mod tests {
     }
 
     /// Everything the link has been given so far.
-    fn sent(rx: &mut mpsc::Receiver<FromRemote>) -> Vec<FromRemote> {
+    fn sent(rx: &mut mpsc::Receiver<FromMachine>) -> Vec<FromMachine> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    fn kinds(msgs: &[FromRemote]) -> Vec<&'static str> {
+    fn kinds(msgs: &[FromMachine]) -> Vec<&'static str> {
         msgs.iter()
             .map(|m| match m {
-                FromRemote::Hello(_) => "hello",
-                FromRemote::Tree(_) => "tree",
-                FromRemote::Reply(_) => "reply",
+                FromMachine::Hello(_) => "hello",
+                FromMachine::Tree(_) => "tree",
+                FromMachine::Reply(_) => "reply",
                 _ => "other",
             })
             .collect()
     }
 
     /// A served link past its hello, with the first tree already sent at `at`.
-    fn live(served: &mut Served, at: Instant) -> (ServedId, mpsc::Receiver<FromRemote>) {
+    fn live(served: &mut Served, at: Instant) -> (ServedId, mpsc::Receiver<FromMachine>) {
         let (tx, mut rx) = mpsc::channel(SERVED_QUEUE);
         let id = served.open(tx);
         assert!(served.hello(id, &LinkHello::ours()));
@@ -690,7 +690,7 @@ mod tests {
 
         let msgs = sent(&mut rx);
         assert_eq!(kinds(&msgs), ["tree", "reply"]);
-        let FromRemote::Tree(tree) = &msgs[0] else {
+        let FromMachine::Tree(tree) = &msgs[0] else {
             unreachable!()
         };
         assert_eq!(tree.through, 4);
@@ -716,7 +716,7 @@ mod tests {
 
         served.slot(&tree_with(2), t0 + TREE_INTERVAL);
         let msgs = sent(&mut rx);
-        let [FromRemote::Tree(before)] = msgs.as_slice() else {
+        let [FromMachine::Tree(before)] = msgs.as_slice() else {
             panic!("expected one tree: {:?}", kinds(&msgs));
         };
         assert_eq!(before.through, 0);
@@ -725,7 +725,7 @@ mod tests {
         served.slot(&tree_with(3), t0 + TREE_INTERVAL * 2);
         let msgs = sent(&mut rx);
         assert_eq!(kinds(&msgs), ["tree", "reply"]);
-        let FromRemote::Tree(after) = &msgs[0] else {
+        let FromMachine::Tree(after) = &msgs[0] else {
             unreachable!()
         };
         assert_eq!(after.through, 1);
@@ -741,7 +741,7 @@ mod tests {
         served.slot(&tree_with(2), t0 + TREE_INTERVAL);
         let msgs = sent(&mut rx);
         assert_eq!(kinds(&msgs), ["tree", "reply", "reply"]);
-        let FromRemote::Tree(tree) = &msgs[0] else {
+        let FromMachine::Tree(tree) = &msgs[0] else {
             unreachable!()
         };
         assert_eq!(tree.through, 2);
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(link.send_output(&pane, b"one"), Sent::Sent);
         assert_eq!(link.send_output(&pane, b"two"), Sent::Stale);
         assert!(link.stale.contains(&pane));
-        let output = |bytes: &[u8]| FromRemote::Output {
+        let output = |bytes: &[u8]| FromMachine::Output {
             pane: pane.0.clone(),
             bytes: bytes.to_vec(),
         };
@@ -796,7 +796,7 @@ mod tests {
             b"screen".to_vec()
         });
 
-        let screen = FromRemote::Screen {
+        let screen = FromMachine::Screen {
             pane: pane.0.clone(),
             bytes: b"screen".to_vec(),
         };
@@ -833,10 +833,10 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_leaves_out_the_copy_of_a_remote() {
+    fn the_tree_leaves_out_the_copy_of_a_machine() {
         let mut model = Model::new(7);
         model.add_folder_project(PathBuf::from("/work")).unwrap();
-        model.add_remote("devbox", "domux").unwrap();
+        model.add_machine("devbox", "domux").unwrap();
         let theirs: Tree = serde_json::from_value(json!({
             "projects": [{
                 "id": "pr_0001",

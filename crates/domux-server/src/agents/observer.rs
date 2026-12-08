@@ -43,8 +43,8 @@ pub fn run(
 ) -> Vec<Event> {
     let mut events = Vec::new();
     for p in panes {
-        // A remote pane's records are the remote's own observer's to keep (decision 0069).
-        if model.remote_of_pane(&p.pane).is_some() {
+        // A machine's pane's records are the machine's own observer's to keep (decision 0069).
+        if model.machine_of_pane(&p.pane).is_some() {
             continue;
         }
         // The kind and process id of a known agent in front of the pane, if one is there. The

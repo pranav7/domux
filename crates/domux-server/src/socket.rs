@@ -290,7 +290,7 @@ async fn control(
             // It answers no JSON line: the first thing written is the link's hello. The reader
             // goes with it, with anything it already read past this line (decision 0069).
             drop(open);
-            return crate::remote::serve::run(lines.into_inner(), w, core_tx).await;
+            return crate::machine::serve::run(lines.into_inner(), w, core_tx).await;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         core_tx

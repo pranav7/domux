@@ -1,7 +1,7 @@
-//! The remote's Navigator as one document. The remote sends it whole at hello and after every
-//! change, and the local server swaps its copy for it (decision 0069). Ids are the remote's own
+//! The machine's Navigator as one document. The machine sends it whole at hello and after every
+//! change, and the local server swaps its copy for it (decision 0069). Ids are the machine's own
 //! strings. Every field past the ids has a default and no struct denies unknown fields, so a
-//! newer remote that adds a field still reads; a field whose value has no honest default
+//! newer machine that adds a field still reads; a field whose value has no honest default
 //! (an agent's kind, a workspace's handle, a tab's layout) is required.
 
 use crate::facts::Fact;
@@ -17,10 +17,10 @@ pub struct Tree {
     #[serde(default)]
     pub through: u64,
     /// A project this build cannot read, such as one holding a layout node or a workspace
-    /// handle a newer remote added, is dropped and the rest are kept, as an agent is.
+    /// handle a newer machine added, is dropped and the rest are kept, as an agent is.
     #[serde(default, deserialize_with = "lenient")]
     pub projects: Vec<TreeProject>,
-    /// An agent record this build cannot read, such as a state a newer remote added, is
+    /// An agent record this build cannot read, such as a state a newer machine added, is
     /// dropped and the rest of the tree is kept.
     #[serde(default, deserialize_with = "lenient")]
     pub agents: Vec<TreeAgent>,
@@ -73,7 +73,7 @@ pub struct TreeTab {
     pub panes: Vec<TreePane>,
 }
 
-/// The facts of one pane that the remote's inspector and emulator know and the layout does
+/// The facts of one pane that the machine's inspector and emulator know and the layout does
 /// not carry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreePane {
@@ -237,7 +237,7 @@ mod tests {
 
     /// The tree carries three of the model's own types as they are: a project's kind, a
     /// workspace's handle and a tab's layout. A change to how any of them serialises is a
-    /// change to the link, which an older remote or laptop may not read, so this pins the
+    /// change to the link, which an older machine or laptop may not read, so this pins the
     /// document byte for byte and fails on such a change. Read it with decision 0069 before
     /// updating it: such a change bumps `LINK_VERSION` or stays readable both ways.
     #[test]

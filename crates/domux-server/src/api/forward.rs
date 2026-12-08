@@ -1,18 +1,20 @@
-//! Where a call runs when its target is a remote's (decision 0069). A change to a remote object
-//! runs the remote's handler, over the link, so there is one implementation of each operation.
-//! A read of the copy and a change to this machine's view run here. A claim on a remote pane is
+//! Where a call runs when its target is a machine's (decision 0069). A change to a machine's object
+//! runs the machine's handler, over the link, so there is one implementation of each operation.
+//! A read of the copy and a change to this machine's view run here. A claim on a machine's pane is
 //! refused, because a program claims its keys on the machine it runs on.
 
 use super::Ctx;
-use crate::remote::not_connected;
+use crate::machine::not_connected;
 use domux_core::api::{
     ApiError, Method, PaneReadParams, PaneResizeParams, PaneSendKeyParams, PaneSendTextParams,
-    PaneSplitParams, PaneSwapParams, PaneTargetParams, ProjectRemoveParams, TabCreateParams,
-    TabRenameParams, TabTargetParams, WorkspaceClearParams, WorkspaceCreateParams,
-    WorkspaceDeleteParams, WorkspaceRenameParams, WorkspaceTargetParams,
+    PaneSplitParams, PaneSwapParams, PaneTargetParams, ProjectAddParams, ProjectRemoveParams,
+    ProjectRenameParams, TabCreateParams, TabRenameParams, TabTargetParams, WorkspaceClearParams,
+    WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceRenameParams, WorkspaceTargetParams,
 };
 use domux_core::ids::ClientId;
-use domux_core::remote::LinkState;
+use domux_core::machine::wire::{PROJECT_ADD_HOME, PROJECT_RENAME};
+use domux_core::machine::LinkState;
+use domux_core::model::machine::not_a_machine;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -20,13 +22,13 @@ use serde_json::Value;
 pub enum Routed {
     /// This server's handler runs it.
     Local,
-    /// The remote's handler runs it, and the core sends it.
+    /// The machine's handler runs it, and the core sends it.
     Forward(Forwarded),
     /// Nobody runs it.
     Refused(ApiError),
 }
 
-/// A call for a remote's handler: every target resolved here, named in the remote's ids, and no
+/// A call for a machine's handler: every target resolved here, named in the machine's ids, and no
 /// client, because a client is this server's.
 pub struct Forwarded {
     pub host: String,
@@ -36,13 +38,13 @@ pub struct Forwarded {
     /// is told to.
     pub client: Option<ClientId>,
     pub follow_up: FollowUp,
-    /// The call moves where input lands, so input bound for the remote's panes waits for its
+    /// The call moves where input lands, so input bound for the machine's panes waits for its
     /// answer.
     pub moves_input: bool,
 }
 
 /// What the handler would have done here for the calling client, which the core does once the
-/// remote has answered: a call over the link acts for no client.
+/// machine has answered: a call over the link acts for no client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp {
     None,
@@ -69,7 +71,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 client: None,
                 ..p.clone()
             };
-            let host = ctx.model.remote_of_workspace(&ws);
+            let host = ctx.model.machine_of_workspace(&ws);
             forward(ctx, host, method, params, FollowUp::SelectTab)
         }
         // With no name it opens the prompt here, and saving the prompt sends the named call.
@@ -83,7 +85,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
             };
             forward(
                 ctx,
-                ctx.model.remote_of_tab(&tab),
+                ctx.model.machine_of_tab(&tab),
                 method,
                 params,
                 FollowUp::None,
@@ -97,7 +99,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
             };
             forward(
                 ctx,
-                ctx.model.remote_of_tab(&tab),
+                ctx.model.machine_of_tab(&tab),
                 method,
                 params,
                 FollowUp::None,
@@ -141,7 +143,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
             let Ok(pane) = ctx.model.resolve_pane(&p.pane) else {
                 return Ok(Routed::Local);
             };
-            Ok(match ctx.model.remote_of_pane(&pane) {
+            Ok(match ctx.model.machine_of_pane(&pane) {
                 Some(host) => Routed::Refused(ApiError::refused(format!(
                     "pane {pane} is on {host}; a program there claims its keys on {host}"
                 ))),
@@ -158,7 +160,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 client: None,
                 ..p.clone()
             };
-            let host = ctx.model.remote_of_project(&project);
+            let host = ctx.model.machine_of_project(&project);
             forward(ctx, host, method, params, FollowUp::SayCreated)
         }
         WorkspaceClear(p) => {
@@ -170,7 +172,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 workspace: Some(ws.to_string()),
                 yes: p.yes,
             };
-            let host = ctx.model.remote_of_workspace(&ws);
+            let host = ctx.model.machine_of_workspace(&ws);
             forward(ctx, host, method, params, FollowUp::SayCleared)
         }
         WorkspaceDelete(p) => {
@@ -185,7 +187,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 workspace: Some(ws.to_string()),
                 ..p.clone()
             };
-            let host = ctx.model.remote_of_workspace(&ws);
+            let host = ctx.model.machine_of_workspace(&ws);
             forward(ctx, host, method, params, FollowUp::None)
         }
         // With no name it opens the name box here, and saving the box sends the named call.
@@ -197,7 +199,7 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 name: p.name.clone(),
                 client: None,
             };
-            let host = ctx.model.remote_of_workspace(&ws);
+            let host = ctx.model.machine_of_workspace(&ws);
             forward(ctx, host, method, params, FollowUp::None)
         }
         WorkspaceClearName(p) => {
@@ -205,17 +207,15 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
             let params = WorkspaceTargetParams {
                 workspace: Some(ws.to_string()),
             };
-            let host = ctx.model.remote_of_workspace(&ws);
+            let host = ctx.model.machine_of_workspace(&ws);
             forward(ctx, host, method, params, FollowUp::None)
         }
         // Every project at once is this machine's own: `remove_all` leaves the copies to their
-        // remotes.
+        // machines.
         ProjectRemove(p) if p.all => Ok(Routed::Local),
         ProjectRemove(p) => {
-            let project = match p.project.as_deref() {
-                Some(target) => ctx.resolve_project_param(target)?,
-                None => ctx.project_of_cursor()?,
-            };
+            let refusal = super::project::REMOVE_NAMES_NONE;
+            let project = ctx.project_param_or_cursor(p.project.as_deref(), refusal)?;
             if asks_here(ctx, p.yes) {
                 return Ok(Routed::Local);
             }
@@ -224,23 +224,65 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 yes: p.yes,
                 all: false,
             };
-            let host = ctx.model.remote_of_project(&project);
+            let host = ctx.model.machine_of_project(&project);
             forward(ctx, host, method, params, FollowUp::None)
         }
+        // A machine that cannot rename is told so before its box opens. With no name the box
+        // opens here, and saving it sends the named call.
+        ProjectRename(p) => {
+            let refusal = super::project::RENAME_NAMES_NONE;
+            let project = ctx.project_param_or_cursor(p.project.as_deref(), refusal)?;
+            let host = ctx.model.machine_of_project(&project);
+            if let Some(refused) = cannot(ctx, host, PROJECT_RENAME, "rename a project") {
+                return Ok(refused);
+            }
+            if p.name.is_none() {
+                return Ok(Routed::Local);
+            }
+            let params = ProjectRenameParams {
+                project: Some(project.to_string()),
+                name: p.name.clone(),
+                client: None,
+            };
+            forward(ctx, host, method, params, FollowUp::None)
+        }
+        // A folder on a machine is registered by the machine's handler, which reads `~` against
+        // its own home. An older machine refuses `~` in words about its own rules, so that is
+        // refused here; a full path works there.
+        ProjectAdd(p) => {
+            let Some(host) = p.machine.as_deref() else {
+                return Ok(Routed::Local);
+            };
+            if ctx.model.machine(host).is_none() {
+                return Err(not_a_machine(host));
+            }
+            if p.path.starts_with('~') {
+                let doing = "expand ~ in a project's path";
+                if let Some(refused) = cannot(ctx, Some(host), PROJECT_ADD_HOME, doing) {
+                    return Ok(refused);
+                }
+            }
+            let params = ProjectAddParams {
+                path: p.path.clone(),
+                client: None,
+                machine: None,
+            };
+            forward(ctx, Some(host), method, params, FollowUp::None)
+        }
         // Lists and agent reads answer from the copy. A selection, a focus, a zoom and copy mode
-        // change this machine's view, and the core sends the focus and the zoom of a remote tab
+        // change this machine's view, and the core sends the focus and the zoom of a machine's tab
         // after the batch. The rest is this server's own.
         ServerInfo(_) | ServerStop(_) | ServerUpgrade(_) | EventsSubscribe(_) | LinkOpen(_)
         | ConfigReload(_) | ClientDetach(_) | Help(_) | TabList(_) | TabSelect(_) | PaneList(_)
         | PaneFocus(_) | PaneZoom(_) | PaneCopyMode(_) | FocusLeft(_) | FocusRight(_)
         | FocusUp(_) | FocusDown(_) | FocusLast(_) | FocusRegion(_) | FocusPane(_)
-        | FocusNextRegion(_) | ProjectList(_) | ProjectAdd(_) | WorkspaceList(_)
-        | WorkspaceFocus(_) | SwitcherOpen(_) | SwitcherClose(_) | SidebarToggle(_)
-        | SidebarShow(_) | SidebarHide(_) | ListDown(_) | ListUp(_) | ListActivate(_)
-        | ListFilter(_) | AgentList(_) | AgentGet(_) | AgentSelf(_) | AgentReport(_)
-        | AgentFocus(_) | AgentSend(_) | AgentRead(_) | AgentWait(_) | AgentsOpen(_)
-        | AgentsClose(_) | StayAwakeEnable(_) | StayAwakeDisable(_) | StayAwakeToggle(_)
-        | RemoteAdd(_) | RemoteList(_) | RemoteConnect(_) | RemoteRemove(_) => Ok(Routed::Local),
+        | FocusNextRegion(_) | ProjectList(_) | WorkspaceList(_) | WorkspaceFocus(_)
+        | SwitcherOpen(_) | SwitcherClose(_) | SidebarToggle(_) | SidebarShow(_)
+        | SidebarHide(_) | ListDown(_) | ListUp(_) | ListActivate(_) | ListFilter(_)
+        | AgentList(_) | AgentGet(_) | AgentSelf(_) | AgentReport(_) | AgentFocus(_)
+        | AgentSend(_) | AgentRead(_) | AgentWait(_) | AgentsOpen(_) | AgentsClose(_)
+        | StayAwakeEnable(_) | StayAwakeDisable(_) | StayAwakeToggle(_) | MachineAdd(_)
+        | MachineList(_) | MachineConnect(_) | MachineRemove(_) => Ok(Routed::Local),
     }
 }
 
@@ -256,7 +298,7 @@ fn on_pane<P: Serialize>(
     let params = build(Some(pane.to_string()));
     forward(
         ctx,
-        ctx.model.remote_of_pane(&pane),
+        ctx.model.machine_of_pane(&pane),
         method,
         params,
         FollowUp::None,
@@ -264,7 +306,7 @@ fn on_pane<P: Serialize>(
 }
 
 /// Whether a call moves where input lands: input typed after it belongs in the pane it leaves
-/// focused, so input bound for the remote's panes waits for its answer. A slow call that moves
+/// focused, so input bound for the machine's panes waits for its answer. A slow call that moves
 /// nothing, such as `workspace.create`, holds no input.
 fn moves_input(method: &Method) -> bool {
     matches!(
@@ -277,19 +319,29 @@ fn moves_input(method: &Method) -> bool {
     )
 }
 
+/// The refusal for a call `host` cannot run, given before it is sent (decision 0072). An older
+/// machine would refuse it itself, as an unknown method or in words about its own rules, which
+/// send the reader the wrong way. `capability` is what the machine's hello has to name, and
+/// `doing` says what the call does, as in "rename a project". A project of this machine, and
+/// a machine whose link is not live, are not refused here.
+fn cannot(ctx: &Ctx, host: Option<&str>, capability: &str, doing: &str) -> Option<Routed> {
+    let refusal = ctx.links.lacks(host?, capability, doing)?;
+    Some(Routed::Refused(refusal))
+}
+
 /// Whether a destructive call asks its question here first: a key with no consent yet. The
 /// question is asked on the screen the key was pressed on, and the call its answer sends carries
-/// the `yes` to the remote.
+/// the `yes` to the machine.
 fn asks_here(ctx: &Ctx, yes: bool) -> bool {
     ctx.from_key && !yes
 }
 
 /// The call for `host`'s handler, or `Local` when the target is this machine's. The link
 /// must be live. `params` names its targets in local ids and has no client; the ids go out as
-/// the remote's, and nothing else in the params is rewritten.
+/// the machine's, and nothing else in the params is rewritten.
 ///
 /// A field left out goes out absent rather than `null`. The params are part of the link
-/// (decision 0069), and the remote may be an older build whose params deny a field this build
+/// (decision 0069), and the machine may be an older build whose params deny a field this build
 /// added: a field the caller did not give must not be what refuses the call there.
 fn forward(
     ctx: &Ctx,
@@ -312,7 +364,7 @@ fn forward(
         map.remove("client");
         map.retain(|_, value| !value.is_null());
     }
-    ctx.model.ids_to_remote(host, &mut params)?;
+    ctx.model.ids_to_machine(host, &mut params)?;
     Ok(Routed::Forward(Forwarded {
         host: host.to_string(),
         method: method.name().to_string(),

@@ -228,11 +228,12 @@ pub struct Agent {
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
     pub source: AgentSource,
-    /// The host of the remote whose record this is a copy of, or `None` for a record of this
-    /// machine (decision 0069). Absent from a local record's JSON, so a remote's own
-    /// `agent list --json` keeps its shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
+    /// The host of the machine whose record this is a copy of, or `None` for a record of this
+    /// machine (decision 0069). Absent from a local record's JSON, so a machine's own
+    /// `agent list --json` keeps its shape. `remote` is the key 0.1.4 wrote, which the
+    /// records in its handover still carry (decision 0071).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "remote")]
+    pub machine: Option<String>,
 }
 
 impl Agent {
@@ -265,7 +266,7 @@ impl Agent {
             last_pane: Some(pane),
             transcript_path: None,
             source,
-            remote: None,
+            machine: None,
         }
     }
 
@@ -510,5 +511,30 @@ mod tests {
         assert_eq!(a.state, Unknown);
         assert_eq!(a.last_pane, Some(PaneId("p_8f2a".into())));
         assert!(!a.unseen);
+    }
+
+    /// A record in a 0.1.4 handover names its host under `remote`, and reads with the same
+    /// host under `machine`. Only `machine` is written.
+    #[test]
+    fn a_record_with_the_old_remote_key_reads_its_machine() {
+        let mut a = Agent::new(
+            AgentId("a_5e21".into()),
+            AgentKind::Claude,
+            crate::ids::WorkspaceId("w_c3a1".into()),
+            PaneId("p_8f2a".into()),
+            std::path::PathBuf::from("/x"),
+            AgentSource::Hook,
+            "2026-09-04T14:32:00+00:00",
+        );
+        a.machine = Some("devbox".into());
+        let mut value = serde_json::to_value(&a).unwrap();
+        assert_eq!(value["machine"], "devbox");
+        assert!(value.get("remote").is_none(), "{value}");
+        let object = value.as_object_mut().unwrap();
+        let host = object.remove("machine").unwrap();
+        object.insert("remote".into(), host);
+
+        let back: Agent = serde_json::from_value(value).unwrap();
+        assert_eq!(back, a);
     }
 }

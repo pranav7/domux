@@ -137,39 +137,69 @@ explain on its own. `docs/nvim.md` is what a user reads. Read both before changi
 - Every request the plugin sends is a line in `tests/nvim/requests.jsonl`. A new request is a new
   line, or the suite fails.
 
-## Remotes
+## Machines
 
-A local server reaches another machine's domux server over ssh and shows its projects in its own
-Navigator. `docs/decisions/0069` records the design and `docs/remote.md` is what a user reads.
-Read both before changing any of it.
+A local server reaches a machine, the domux server on another computer, over ssh and shows its
+projects in its own Navigator. `docs/decisions/0069` records the design, `0071` records why a
+remote is now called a machine, and `docs/machines.md` is what a user reads.
+Read them before changing any of it.
 
 - The link is one command: `ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o
-  ServerAliveCountMax=3 -- <host> domux link`, where `domux` is the remote's recorded command
-  (`~/.local/bin/domux` when that is the one that answered `remote add`). `--` keeps the host
-  from being read as an option, and `Model::add_remote` refuses a command that starts with `-`
+  ServerAliveCountMax=3 -- <host> domux link`, where `domux` is the machine's recorded command
+  (`~/.local/bin/domux` when that is the one that answered `machine add`). `--` keeps the host
+  from being read as an option, and `Model::add_machine` refuses a command that starts with `-`
   or holds a control character. An attempt the server
   makes by itself sets `DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment; one the user starts
   removes it.
 - `LINK_VERSION` and the capability list in the hello are how the link changes. It is its own
   number, apart from `PROTOCOL_VERSION`, and a change to the tree's shape is a change to the link.
-- The copy lives in the model: `Project.remote` and `Agent.remote` name the host, and the local
+- A forwarded call that an older machine cannot run needs a capability, a constant in
+  `machine::wire` that `LINK_CAPABILITIES` lists once this build does what it names. The local
+  server keeps each machine's hello in `LinkRuntime.hello`, and the router refuses such a call
+  before it sends it, through `Links::lacks`, in a sentence that names the machine's version and
+  the one to install (`0072`). `project.rename` is the first; `FakeLinkSpawner::route_saying`
+  gives a test a machine that says another hello.
+- A project's name is its own: `project.rename`, `domux project rename` and `N` in the Navigator
+  set it on whichever machine holds the project, and a blank name gives back the folder's name
+  (`Model::rename_project`, `0072`). The name box is `Overlay::NameProject`.
+- The copy lives in the model: `Project.machine` and `Agent.machine` name the host, and the local
   mechanisms (the observer, quiet, recaps, session names, the process inspector, the handover)
   skip it. The tree a server serves leaves out its own copies.
 - `api::forward` is the router: one arm per method and no catch-all, so a new method does not
-  compile until it says where it runs. A change to a remote object runs the remote's handler,
+  compile until it says where it runs. A change to a machine's object runs the machine's handler,
   never a local copy of it.
-- The remote's emulator answers the program; the local emulator only draws, and its answers are
+- The machine's emulator answers the program; the local emulator only draws, and its answers are
   dropped.
-- A remote project's mark is the Nerd Font globe U+F0AC (`domux_core::remote::REMOTE_MARK`),
+- The mark of a machine is the Nerd Font globe U+F0AC (`domux_core::machine::MACHINE_MARK`),
   one cell wide, in `dim_text`, then the host as plain text in `soft_text`, not bold, after one
-  blank and on no ground of its own. `peek` writes `<globe> devbox`. No role was added for it.
-  A header too narrow for it drops the host first, then shortens the name, and drops the globe
-  last (`render::projects_box::remote_label`, which the top bar uses too).
-- `remote add` is the only thing that installs on a remote, and only after a yes. Never run it
+  blank and on no ground of its own. No role was added for it.
+- **The Navigator and the switcher draw a machine as a section** (`0072`): this machine's
+  projects first with no heading, then each machine in order of host under a divider,
+  `── <globe> devbox ───` with the rule in `Rule` (`render::projects_box::divider`), and that
+  machine's projects by name under it with no mark on their headers. A machine with no project
+  keeps its divider and one keyless line, `domux project add devbox:<path>`, in `faint_text`.
+  `ListRow.divider` is how `filter_rows` keeps a divider while any row under it is kept.
+  `Model::projects_in_order` gives the same order, so the agent numbers (`0065`) follow it.
+  With no machines, every frame is what it was.
+- Everywhere else a machine's project is named on its own, it carries the mark after its name:
+  the top bar, `peek` (`<globe> devbox`), `agent list` and the agents overlay, which orders by
+  attention. A header too narrow for it drops the host first, then shortens the name, and drops
+  the globe last (`render::projects_box::machine_label`, which the top bar uses too).
+- A server that `domux link` starts runs `server run --no-seed` and registers nothing, because ssh
+  runs `link` in a home directory nobody chose (`0072`). `ServerOptions.project_root` is `None`
+  for it. A server an upgrade handed over to seeds nothing either: it is the same server going on.
+  Only a server a person starts seeds the directory it starts in (`0010`).
+- `project.add` takes `machine`, and the router sends the call to that machine's handler
+  without the field (`0072`). The CLI reads `host:path` with scp's rule in `cli::on_machine`:
+  a colon before any `/` names a host, and a relative path goes as `~/` and the path. The
+  machine expands `~` and `~/...` against `CoreDeps.home`, the home of the user its server
+  runs as; `~name` and a relative path are still refused (`api::project::full_path`). A `~`
+  path needs the capability `project.add.home`; a full path goes to a 0.1.4 machine as it is.
+- `machine add` is the only thing that installs on a machine, and only after a yes. Never run it
   against the author's machines without the author saying so, and never run
-  `scripts/dev/remote-check.sh` with a host other than `localhost` without the same.
-- Tests use `FakeLinkSpawner` (in `remote::spawn`, behind `Harness::link_to`) or the fake ssh
-  that `DOMUX_SSH` names in `crates/domux/tests/remote.rs`. No test runs ssh.
+  `scripts/dev/machine-check.sh` with a host other than `localhost` without the same.
+- Tests use `FakeLinkSpawner` (in `machine::spawn`, behind `Harness::link_to`) or the fake ssh
+  that `DOMUX_SSH` names in `crates/domux/tests/machine.rs`. No test runs ssh.
 
 ## Rules
 

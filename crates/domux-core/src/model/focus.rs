@@ -166,6 +166,8 @@ pub enum Overlay {
     Agents,
     Prompt(PromptKind),
     NameWorkspace(WorkspaceId),
+    /// The same name box, naming a project (decision 0072).
+    NameProject(ProjectId),
     Confirm(ConfirmKind),
     Usage,
     Help,
@@ -187,6 +189,7 @@ mod tests {
                 input: TextInput::new("hello"),
             }),
             Overlay::NameWorkspace(WorkspaceId("w_0001".into())),
+            Overlay::NameProject(ProjectId("pr_0001".into())),
             Overlay::Confirm(ConfirmKind::CloseTab(TabId("t_0001".into()))),
             Overlay::Confirm(ConfirmKind::ClearWorkspace(WorkspaceId("w_0001".into()))),
             Overlay::Confirm(ConfirmKind::DeleteWorkspace(WorkspaceId("w_0001".into()))),
@@ -200,6 +203,7 @@ mod tests {
                 | Overlay::Agents
                 | Overlay::Prompt(_)
                 | Overlay::NameWorkspace(_)
+                | Overlay::NameProject(_)
                 | Overlay::Usage
                 | Overlay::Help => {}
                 // The same forcing function one level down: a new question to ask has to be

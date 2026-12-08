@@ -11,7 +11,7 @@
 use crate::render::boxed::put_within;
 use crate::render::theme::color;
 use crate::render::{overlay, RenderInput};
-use domux_core::ids::WorkspaceId;
+use domux_core::ids::{ProjectId, WorkspaceId};
 use domux_core::text::{display_width, sanitize_for_display, truncate_with_ellipsis};
 use domux_core::theme::Role;
 use ratatui::buffer::Buffer;
@@ -33,6 +33,32 @@ pub fn draw(input: &RenderInput, workspace: &WorkspaceId, buf: &mut Buffer) {
     let Some(w) = input.model.workspace(workspace) else {
         return;
     };
+    draw_box(
+        input,
+        &format!("Name {}", w.handle),
+        "an empty name clears it",
+        buf,
+    );
+}
+
+/// The same box naming a project (decision 0072). The title says it is a project, because a
+/// project and a workspace can have the same name, and a blank name gives the project back the
+/// name of its folder rather than clearing it.
+pub fn draw_project(input: &RenderInput, project: &ProjectId, buf: &mut Buffer) {
+    let Some(p) = input.model.project(project) else {
+        return;
+    };
+    draw_box(
+        input,
+        &format!("Name project {}", p.name),
+        "an empty name uses the folder",
+        buf,
+    );
+}
+
+/// The box with `title` on its border, the field, and the hints, the last of which, `empty`,
+/// says what an empty name does.
+fn draw_box(input: &RenderInput, title: &str, empty: &str, buf: &mut Buffer) {
     let area = overlay::centred_area(WIDTH, HEIGHT, buf);
     if area.width == 0 || area.height == 0 {
         return;
@@ -40,7 +66,7 @@ pub fn draw(input: &RenderInput, workspace: &WorkspaceId, buf: &mut Buffer) {
     // `frame_at` clears the area first, so the switcher this box opens over is covered rather
     // than showing through it (interface spec 12.7).
     let theme = input.theme;
-    let inner = overlay::frame_at(theme, &format!("Name {}", w.handle), area, buf);
+    let inner = overlay::frame_at(theme, title, area, buf);
     let last_x = inner.x + inner.width.saturating_sub(1);
     let ground = Style::default().bg(color(theme, Role::OverlayBackground));
     let text = ground.fg(color(theme, Role::Text));
@@ -116,7 +142,7 @@ pub fn draw(input: &RenderInput, workspace: &WorkspaceId, buf: &mut Buffer) {
                     (" save    ", text),
                     ("esc", key),
                     (" cancel    ", text),
-                    ("an empty name clears it", quiet),
+                    (empty, quiet),
                 ] {
                     if left == 0 {
                         break;
@@ -163,7 +189,7 @@ mod tests {
             name: "proj".into(),
             root: "/p".into(),
             kind: ProjectKind::Folder,
-            remote: None,
+            machine: None,
             workspaces: vec![
                 workspace(WorkspaceHandle::Main, "w_main", None),
                 workspace(WorkspaceHandle::Slot(1), "w_1", name),

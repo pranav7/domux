@@ -1,6 +1,6 @@
-//! The copy of each remote in the local model (decision 0069). A remote's projects sit in
+//! The copy of each machine in the local model (decision 0069). A machine's projects sit in
 //! `Model::projects` beside the local ones, each marked with its host, and its agent records in
-//! `Model::agents`. Each remote keeps a table from the remote's ids to the local ids this
+//! `Model::agents`. Each machine keeps a table from the machine's ids to the local ids this
 //! machine gave them, so a local id never collides with a local object and stays the same
 //! across trees, reconnects and restarts.
 
@@ -8,8 +8,8 @@ use super::{Agent, AgentSource, LayoutNode, Model, Pane, PaneContent, Project, T
 use crate::api::{ApiError, Event};
 use crate::facts::{Fact, FactKey, FACT_BRANCH, FACT_PR};
 use crate::ids::{AgentId, PaneId, ProjectId, TabId, WorkspaceId};
-use crate::remote::tree::{Tree, TreePane};
-use crate::remote::{validate_command, validate_host};
+use crate::machine::tree::{Tree, TreePane};
+use crate::machine::{validate_command, validate_host};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A machine this server reaches over ssh, as the state file records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Remote {
-    /// The ssh host, as it was given to `remote add`.
+pub struct Machine {
+    /// The ssh host, as it was given to `machine add`.
     pub host: String,
-    /// The command ssh runs on the remote before `link`.
+    /// The command ssh runs on the machine before `link`.
     pub command: String,
-    /// The remote's id of each object in the copy, to the local id it was given.
+    /// The machine's id of each object in the copy, to the local id it was given.
     #[serde(default)]
     pub ids: BTreeMap<String, String>,
 }
@@ -30,7 +30,7 @@ pub struct Remote {
 /// What one tree did to the copy.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeApplied {
-    /// `remote.updated` when the copy changed, and nothing when it did not.
+    /// `machine.updated` when the copy changed, and nothing when it did not.
     pub events: Vec<Event>,
     /// The branch and pull request of every workspace and agent in the tree, under the local
     /// ids, and `None` for each of those that left it. The server compares them with what it
@@ -62,7 +62,7 @@ const ID_FIELDS: &[&str] = &[
     "last_workspace",
 ];
 
-/// The prefix of an id of an object a remote holds: a project, workspace, tab, pane or agent.
+/// The prefix of an id of an object a machine holds: a project, workspace, tab, pane or agent.
 /// A client id names a client of one server and never crosses a link.
 fn id_prefix(s: &str) -> Option<&'static str> {
     if s.parse::<ProjectId>().is_ok() {
@@ -122,10 +122,10 @@ fn each_id(
     Ok(())
 }
 
-/// The refusal for a host that is no remote of this server.
-pub fn not_a_remote(host: &str) -> ApiError {
+/// The refusal for a host that is no machine of this server.
+pub fn not_a_machine(host: &str) -> ApiError {
     ApiError::not_found(format!(
-        "{host} is not a remote; add it with domux remote add {host}"
+        "{host} is not a machine; add it with domux machine add {host}"
     ))
 }
 
@@ -145,85 +145,85 @@ impl IdPass<'_> {
 }
 
 impl Model {
-    /// Records a remote with no copy yet. The link fills the copy in from its first tree.
-    pub fn add_remote(&mut self, host: &str, command: &str) -> Result<Vec<Event>, ApiError> {
+    /// Records a machine with no copy yet. The link fills the copy in from its first tree.
+    pub fn add_machine(&mut self, host: &str, command: &str) -> Result<Vec<Event>, ApiError> {
         validate_host(host).map_err(ApiError::invalid_params)?;
         validate_command(command).map_err(ApiError::invalid_params)?;
-        if self.remote(host).is_some() {
-            return Err(ApiError::conflict(format!("{host} is already a remote")));
+        if self.machine(host).is_some() {
+            return Err(ApiError::conflict(format!("{host} is already a machine")));
         }
-        self.remotes.push(Remote {
+        self.machines.push(Machine {
             host: host.to_string(),
             command: command.to_string(),
             ids: BTreeMap::new(),
         });
-        Ok(vec![Event::RemoteAdded {
-            remote: host.to_string(),
+        Ok(vec![Event::MachineAdded {
+            machine: host.to_string(),
         }])
     }
 
-    /// Forgets a remote: its projects, its agent records and its table of ids go. Answers the
-    /// panes of the copy, whose runtimes the server drops. Nothing on the remote changes.
-    pub fn remove_remote(&mut self, host: &str) -> Result<(Vec<PaneId>, Vec<Event>), ApiError> {
+    /// Forgets a machine: its projects, its agent records and its table of ids go. Answers the
+    /// panes of the copy, whose runtimes the server drops. Nothing on the machine changes.
+    pub fn remove_machine(&mut self, host: &str) -> Result<(Vec<PaneId>, Vec<Event>), ApiError> {
         let index = self
-            .remotes
+            .machines
             .iter()
             .position(|r| r.host == host)
-            .ok_or_else(|| not_a_remote(host))?;
+            .ok_or_else(|| not_a_machine(host))?;
         let panes = self.copy_pane_ids(host);
-        let remote = self.remotes.remove(index);
-        self.projects.retain(|p| p.remote.as_deref() != Some(host));
-        self.agents.retain(|a| a.remote.as_deref() != Some(host));
+        let machine = self.machines.remove(index);
+        self.projects.retain(|p| p.machine.as_deref() != Some(host));
+        self.agents.retain(|a| a.machine.as_deref() != Some(host));
         // Every object of the copy is in the table, so this retires them all.
-        for local in remote.ids.into_values() {
+        for local in machine.ids.into_values() {
             self.retire(local);
         }
         self.reseat_last_workspace();
         Ok((
             panes,
-            vec![Event::RemoteRemoved {
-                remote: host.to_string(),
+            vec![Event::MachineRemoved {
+                machine: host.to_string(),
             }],
         ))
     }
 
-    pub fn remote(&self, host: &str) -> Option<&Remote> {
-        self.remotes.iter().find(|r| r.host == host)
+    pub fn machine(&self, host: &str) -> Option<&Machine> {
+        self.machines.iter().find(|r| r.host == host)
     }
 
-    fn remote_mut(&mut self, host: &str) -> Option<&mut Remote> {
-        self.remotes.iter_mut().find(|r| r.host == host)
+    fn machine_mut(&mut self, host: &str) -> Option<&mut Machine> {
+        self.machines.iter_mut().find(|r| r.host == host)
     }
 
-    pub fn remote_of_project(&self, id: &ProjectId) -> Option<&str> {
-        self.project(id)?.remote.as_deref()
+    pub fn machine_of_project(&self, id: &ProjectId) -> Option<&str> {
+        self.project(id)?.machine.as_deref()
     }
 
-    pub fn remote_of_workspace(&self, id: &WorkspaceId) -> Option<&str> {
-        self.project_of_workspace(id)?.remote.as_deref()
+    pub fn machine_of_workspace(&self, id: &WorkspaceId) -> Option<&str> {
+        self.project_of_workspace(id)?.machine.as_deref()
     }
 
-    pub fn remote_of_tab(&self, id: &TabId) -> Option<&str> {
+    pub fn machine_of_tab(&self, id: &TabId) -> Option<&str> {
         let ws = self.workspace_of_tab(id)?;
-        self.remote_of_workspace(&ws.id)
+        self.machine_of_workspace(&ws.id)
     }
 
-    pub fn remote_of_pane(&self, id: &PaneId) -> Option<&str> {
+    pub fn machine_of_pane(&self, id: &PaneId) -> Option<&str> {
         let at = self.pane_location(id)?;
-        self.remote_of_project(&at.project)
+        self.machine_of_project(&at.project)
     }
 
-    pub fn remote_of_agent(&self, id: &AgentId) -> Option<&str> {
-        self.agent(id)?.remote.as_deref()
+    pub fn machine_of_agent(&self, id: &AgentId) -> Option<&str> {
+        self.agent(id)?.machine.as_deref()
     }
 
-    /// The panes this machine runs: those of every project with no remote.
+    /// The panes this machine runs: those of every project with no machine.
     pub fn local_pane_ids(&self) -> Vec<PaneId> {
-        self.pane_ids_where(|p| p.remote.is_none())
+        self.pane_ids_where(|p| p.machine.is_none())
     }
 
     fn copy_pane_ids(&self, host: &str) -> Vec<PaneId> {
-        self.pane_ids_where(|p| p.remote.as_deref() == Some(host))
+        self.pane_ids_where(|p| p.machine.as_deref() == Some(host))
     }
 
     fn pane_ids_where(&self, keep: impl Fn(&Project) -> bool) -> Vec<PaneId> {
@@ -240,8 +240,8 @@ impl Model {
     /// id before anything changes, so a tree that is refused leaves the copy as it was.
     pub fn apply_tree(&mut self, host: &str, tree: &Tree) -> Result<TreeApplied, ApiError> {
         let old = self
-            .remote(host)
-            .ok_or_else(|| not_a_remote(host))?
+            .machine(host)
+            .ok_or_else(|| not_a_machine(host))?
             .ids
             .clone();
         let mut pass = IdPass {
@@ -281,7 +281,7 @@ impl Model {
         let copy_mode: HashMap<PaneId, bool> = self
             .projects
             .iter()
-            .filter(|p| p.remote.as_deref() == Some(host))
+            .filter(|p| p.machine.as_deref() == Some(host))
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| w.tabs.iter())
             .flat_map(|t| t.layout.panes())
@@ -316,7 +316,7 @@ impl Model {
                             .map(|id| TabId(pass.get(id))),
                     })
                     .collect(),
-                remote: Some(host.to_string()),
+                machine: Some(host.to_string()),
             })
             .collect();
         let agents: Vec<Agent> = placed
@@ -334,7 +334,7 @@ impl Model {
                     session_id: a.session_id.clone(),
                     cwd: a.cwd.clone(),
                     pane: pane.clone(),
-                    // The process and the transcript are on the remote, and its own server
+                    // The process and the transcript are on the machine, and its own server
                     // reads them.
                     pid: None,
                     state: a.state,
@@ -347,9 +347,9 @@ impl Model {
                     workspace: WorkspaceId(pass.get(&a.workspace)),
                     last_pane: pane,
                     transcript_path: None,
-                    // The tree does not say who made the record on the remote.
+                    // The tree does not say who made the record on the machine.
                     source: AgentSource::Hook,
-                    remote: Some(host.to_string()),
+                    machine: Some(host.to_string()),
                 }
             })
             .collect();
@@ -369,7 +369,7 @@ impl Model {
         for p in self
             .projects
             .iter()
-            .filter(|p| p.remote.as_deref() == Some(host))
+            .filter(|p| p.machine.as_deref() == Some(host))
         {
             for w in p.workspaces.iter().filter(|w| !kept.contains(&w.id.0)) {
                 facts.push((FactKey::workspace(&w.id, FACT_BRANCH), None));
@@ -379,7 +379,7 @@ impl Model {
         for a in self
             .agents
             .iter()
-            .filter(|a| a.remote.as_deref() == Some(host))
+            .filter(|a| a.machine.as_deref() == Some(host))
         {
             if !kept.contains(&a.id.0) {
                 facts.push((FactKey::agent(&a.id, FACT_BRANCH), None));
@@ -390,12 +390,12 @@ impl Model {
         let same_projects = self
             .projects
             .iter()
-            .filter(|p| p.remote.as_deref() == Some(host))
+            .filter(|p| p.machine.as_deref() == Some(host))
             .eq(projects.iter());
         let same_agents = self
             .agents
             .iter()
-            .filter(|a| a.remote.as_deref() == Some(host))
+            .filter(|a| a.machine.as_deref() == Some(host))
             .eq(agents.iter());
         if same_projects && same_agents {
             return Ok(TreeApplied {
@@ -420,22 +420,22 @@ impl Model {
         let at = self
             .projects
             .iter()
-            .take_while(|p| p.remote.as_deref() != Some(host))
+            .take_while(|p| p.machine.as_deref() != Some(host))
             .count();
-        self.projects.retain(|p| p.remote.as_deref() != Some(host));
+        self.projects.retain(|p| p.machine.as_deref() != Some(host));
         self.projects.splice(at..at, projects);
         let at = self
             .agents
             .iter()
-            .take_while(|a| a.remote.as_deref() != Some(host))
+            .take_while(|a| a.machine.as_deref() != Some(host))
             .count();
-        self.agents.retain(|a| a.remote.as_deref() != Some(host));
+        self.agents.retain(|a| a.machine.as_deref() != Some(host));
         self.agents.splice(at..at, agents);
-        self.remote_mut(host).expect("checked above").ids = new;
+        self.machine_mut(host).expect("checked above").ids = new;
         self.reseat_last_workspace();
         Ok(TreeApplied {
-            events: vec![Event::RemoteUpdated {
-                remote: host.to_string(),
+            events: vec![Event::MachineUpdated {
+                machine: host.to_string(),
             }],
             facts,
             gone_panes,
@@ -443,7 +443,7 @@ impl Model {
         })
     }
 
-    /// Gives one remote id its local id: the one the table holds, or a fresh one. Refuses an id
+    /// Gives one id of a machine its local id: the one the table holds, or a fresh one. Refuses an id
     /// of the wrong shape and an id the tree names twice.
     fn give_id(&mut self, pass: &mut IdPass, theirs: &str, prefix: &str) -> Result<(), ApiError> {
         if id_prefix(theirs) != Some(prefix) {
@@ -476,16 +476,16 @@ impl Model {
             }
         }
         Err(ApiError::internal(
-            "no free id for an object of a remote: every draw hit an id already in use",
+            "no free id for an object of a machine: every draw hit an id already in use",
         ))
     }
 
-    /// Rewrites the local ids in a call's params as the remote's. A local id that is no object
-    /// of this remote is refused, so a call never reaches a remote naming an object it does not
+    /// Rewrites the local ids in a call's params as the machine's. A local id that is no object
+    /// of this machine is refused, so a call never reaches a machine naming an object it does not
     /// hold.
-    pub fn ids_to_remote(&self, host: &str, value: &mut Value) -> Result<(), ApiError> {
-        let remote = self.remote(host).ok_or_else(|| not_a_remote(host))?;
-        let theirs: HashMap<&str, &str> = remote
+    pub fn ids_to_machine(&self, host: &str, value: &mut Value) -> Result<(), ApiError> {
+        let machine = self.machine(host).ok_or_else(|| not_a_machine(host))?;
+        let theirs: HashMap<&str, &str> = machine
             .ids
             .iter()
             .map(|(theirs, local)| (local.as_str(), theirs.as_str()))
@@ -499,13 +499,13 @@ impl Model {
         })
     }
 
-    /// Rewrites the remote's ids in a call's result as local ones. An object the table does not
+    /// Rewrites the machine's ids in a call's result as local ones. An object the table does not
     /// hold yet, such as a pane the call just made, gets its local id now, and the next tree
     /// finds it there.
     pub fn ids_to_local(&mut self, host: &str, value: &mut Value) -> Result<(), ApiError> {
         let known = self
-            .remote(host)
-            .ok_or_else(|| not_a_remote(host))?
+            .machine(host)
+            .ok_or_else(|| not_a_machine(host))?
             .ids
             .clone();
         let mut missing: Vec<String> = Vec::new();
@@ -523,7 +523,7 @@ impl Model {
             taken.insert(local.clone());
             fresh.insert(theirs, local);
         }
-        let ids = &mut self.remote_mut(host).expect("checked above").ids;
+        let ids = &mut self.machine_mut(host).expect("checked above").ids;
         ids.extend(fresh);
         each_id(value, &mut |id| {
             *id = ids[id.as_str()].clone();
@@ -531,26 +531,26 @@ impl Model {
         })
     }
 
-    /// The remote's id of a local object of `host`.
-    pub fn remote_id(&self, host: &str, local: &str) -> Option<String> {
-        self.remote(host)?
+    /// The machine's id of a local object of `host`.
+    pub fn machine_id(&self, host: &str, local: &str) -> Option<String> {
+        self.machine(host)?
             .ids
             .iter()
             .find(|(_, l)| l.as_str() == local)
             .map(|(theirs, _)| theirs.clone())
     }
 
-    /// The local id of the object `host` calls `theirs`, for a message from the remote that
-    /// names it in the remote's own ids.
+    /// The local id of the object `host` calls `theirs`, for a message from the machine that
+    /// names it in the machine's own ids.
     pub fn local_id(&self, host: &str, theirs: &str) -> Option<String> {
-        self.remote(host)?.ids.get(theirs).cloned()
+        self.machine(host)?.ids.get(theirs).cloned()
     }
 }
 
 /// One tab of the tree as the copy holds it: local ids, the facts the tree gives each pane,
 /// and the copy mode this machine set, which is this machine's own.
 fn copy_tab(
-    t: &crate::remote::tree::TreeTab,
+    t: &crate::machine::tree::TreeTab,
     pass: &IdPass,
     copy_mode: &HashMap<PaneId, bool>,
 ) -> Tab {
@@ -615,12 +615,12 @@ mod tests {
 
     const HOST: &str = "devbox";
 
-    /// A model with one local project, holding one tab, and the remote `devbox` recorded.
+    /// A model with one local project, holding one tab, and the machine `devbox` recorded.
     fn model() -> Model {
         let mut m = Model::new(11);
         let (_, ws, _) = m.add_folder_project(PathBuf::from("/here")).unwrap();
         m.create_tab(&ws, PathBuf::from("/here")).unwrap();
-        m.add_remote(HOST, "domux").unwrap();
+        m.add_machine(HOST, "domux").unwrap();
         m
     }
 
@@ -632,7 +632,7 @@ mod tests {
         json!({"text": text, "state": "OPEN", "fetched_at": "2026-12-08T09:00:00Z", "ttl": 600})
     }
 
-    /// The remote's tree: one git project with two workspaces, a tab of two panes in `main`,
+    /// The machine's tree: one git project with two workspaces, a tab of two panes in `main`,
     /// no tab in `workspace-1`, and one agent working in the second pane.
     fn tree_value() -> Value {
         json!({
@@ -694,12 +694,12 @@ mod tests {
     fn copy(m: &Model) -> Vec<&Project> {
         m.projects
             .iter()
-            .filter(|p| p.remote.as_deref() == Some(HOST))
+            .filter(|p| p.machine.as_deref() == Some(HOST))
             .collect()
     }
 
     fn local(m: &Model, theirs: &str) -> String {
-        m.remote(HOST).unwrap().ids[theirs].clone()
+        m.machine(HOST).unwrap().ids[theirs].clone()
     }
 
     /// Every id the model holds, local and copied, so a test can ask whether two collide.
@@ -720,7 +720,7 @@ mod tests {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let first = every_id(&m);
-        let table = m.remote(HOST).unwrap().ids.clone();
+        let table = m.machine(HOST).unwrap().ids.clone();
         assert_eq!(
             table.len(),
             7,
@@ -734,19 +734,19 @@ mod tests {
             .unwrap();
         assert!(applied.changed, "the tab's name changed");
         assert_eq!(every_id(&m), first, "and no id moved");
-        assert_eq!(m.remote(HOST).unwrap().ids, table);
+        assert_eq!(m.machine(HOST).unwrap().ids, table);
         let tab = TabId(local(&m, "t_0001"));
         assert_eq!(m.tab(&tab).unwrap().name.as_deref(), Some("logs"));
     }
 
     #[test]
-    fn a_remote_id_equal_to_a_local_id_gets_a_different_local_id() {
+    fn a_machine_id_equal_to_a_local_id_gets_a_different_local_id() {
         let mut m = model();
         let here = m.projects[0].clone();
         let tab = &here.workspaces[0].tabs[0];
         let pane = tab.focused.to_string();
         let mut value = tree_value();
-        // The remote happens to have drawn the very ids this machine holds.
+        // The machine happens to have drawn the very ids this machine holds.
         value["projects"][0]["id"] = json!(here.id.to_string());
         value["projects"][0]["workspaces"][0]["id"] = json!(here.workspaces[0].id.to_string());
         value["projects"][0]["workspaces"][0]["tabs"][0]["id"] = json!(tab.id.to_string());
@@ -802,7 +802,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied.gone_panes, vec![PaneId(second.clone())]);
-        let table = &m.remote(HOST).unwrap().ids;
+        let table = &m.machine(HOST).unwrap().ids;
         for theirs in ["p_0002", "w_0002", "a_0001"] {
             assert!(!table.contains_key(theirs), "{theirs} left the table");
         }
@@ -828,12 +828,12 @@ mod tests {
     }
 
     #[test]
-    fn ids_in_params_go_to_the_remote_and_ids_in_results_come_back() {
+    fn ids_in_params_go_to_the_machine_and_ids_in_results_come_back() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let (pane, tab) = (local(&m, "p_0002"), local(&m, "t_0001"));
         let mut params = json!({"pane": pane, "tab": tab, "text": "hi"});
-        m.ids_to_remote(HOST, &mut params).unwrap();
+        m.ids_to_machine(HOST, &mut params).unwrap();
         assert_eq!(
             params,
             json!({"pane": "p_0002", "tab": "t_0001", "text": "hi"})
@@ -852,7 +852,7 @@ mod tests {
             result,
             json!({"tab": tab, "pane": fresh, "panes": [pane, fresh]})
         );
-        assert_eq!(m.remote_id(HOST, &fresh).as_deref(), Some("p_0003"));
+        assert_eq!(m.machine_id(HOST, &fresh).as_deref(), Some("p_0003"));
         assert!(
             !every_id(&m).contains(&fresh),
             "a fresh local id is no local object's"
@@ -860,23 +860,23 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_s_id_reads_back_as_its_local_id() {
+    fn a_machine_s_id_reads_back_as_its_local_id() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let here = local(&m, "p_0002");
         assert_eq!(m.local_id(HOST, "p_0002").as_deref(), Some(here.as_str()));
-        assert_eq!(m.remote_id(HOST, &here).as_deref(), Some("p_0002"));
-        assert_eq!(m.local_id(HOST, "p_beef"), None, "no object of the remote");
-        assert_eq!(m.local_id("elsewhere", "p_0002"), None, "no such remote");
+        assert_eq!(m.machine_id(HOST, &here).as_deref(), Some("p_0002"));
+        assert_eq!(m.local_id(HOST, "p_beef"), None, "no object of the machine");
+        assert_eq!(m.local_id("elsewhere", "p_0002"), None, "no such machine");
     }
 
     #[test]
-    fn an_id_of_a_local_object_is_not_sent_to_a_remote() {
+    fn an_id_of_a_local_object_is_not_sent_to_a_machine() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let here = m.projects[0].workspaces[0].tabs[0].focused.to_string();
         let mut params = json!({"pane": here});
-        let err = m.ids_to_remote(HOST, &mut params).unwrap_err();
+        let err = m.ids_to_machine(HOST, &mut params).unwrap_err();
         assert_eq!(err.code, crate::api::ErrorCode::NotFound);
         assert_eq!(err.message, format!("{here} is not on devbox"));
     }
@@ -887,58 +887,58 @@ mod tests {
         m.apply_tree(HOST, &tree()).unwrap();
         let pane = local(&m, "p_0001");
         let mut params = json!({"pane": pane, "text": pane, "name": "t_0001"});
-        m.ids_to_remote(HOST, &mut params).unwrap();
+        m.ids_to_machine(HOST, &mut params).unwrap();
         assert_eq!(
             params,
             json!({"pane": "p_0001", "text": pane, "name": "t_0001"})
         );
 
-        let table = m.remote(HOST).unwrap().ids.clone();
+        let table = m.machine(HOST).unwrap().ids.clone();
         let mut result =
             json!({"lines": ["p_beef", "pr_0001"], "content": "a_0001", "name": "w_0009"});
         let before = result.clone();
         m.ids_to_local(HOST, &mut result).unwrap();
         assert_eq!(result, before);
         assert_eq!(
-            m.remote(HOST).unwrap().ids,
+            m.machine(HOST).unwrap().ids,
             table,
             "nothing was added to the table"
         );
     }
 
     #[test]
-    fn removing_a_remote_takes_its_projects_agents_and_ids_with_it() {
+    fn removing_a_machine_takes_its_projects_agents_and_ids_with_it() {
         let mut m = model();
         let here = m.projects[0].clone();
         m.apply_tree(HOST, &tree()).unwrap();
         let panes = vec![PaneId(local(&m, "p_0001")), PaneId(local(&m, "p_0002"))];
 
-        let (gone, events) = m.remove_remote(HOST).unwrap();
+        let (gone, events) = m.remove_machine(HOST).unwrap();
 
         assert_eq!(gone, panes);
         assert_eq!(
             events,
-            vec![Event::RemoteRemoved {
-                remote: HOST.into()
+            vec![Event::MachineRemoved {
+                machine: HOST.into()
             }]
         );
         assert_eq!(m.projects, vec![here]);
         assert!(m.agents.is_empty());
-        assert!(m.remote(HOST).is_none());
+        assert!(m.machine(HOST).is_none());
         assert_eq!(
-            m.remove_remote(HOST).unwrap_err().code,
+            m.remove_machine(HOST).unwrap_err().code,
             crate::api::ErrorCode::NotFound
         );
     }
 
     #[test]
-    fn remote_records_keep_their_place_and_carry_no_process_or_transcript() {
+    fn machine_records_keep_their_place_and_carry_no_process_or_transcript() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let a = &m.agents[0];
         let pane = PaneId(local(&m, "p_0002"));
         assert_eq!(a.id, AgentId(local(&m, "a_0001")));
-        assert_eq!(a.remote.as_deref(), Some(HOST));
+        assert_eq!(a.machine.as_deref(), Some(HOST));
         assert_eq!(a.kind, AgentKind::Claude);
         assert_eq!(a.state, AgentState::Working);
         assert_eq!(a.workspace, WorkspaceId(local(&m, "w_0001")));
@@ -960,8 +960,8 @@ mod tests {
         assert!(applied.changed);
         assert_eq!(
             applied.events,
-            vec![Event::RemoteUpdated {
-                remote: HOST.into()
+            vec![Event::MachineUpdated {
+                machine: HOST.into()
             }]
         );
         let before = m.clone();
@@ -998,7 +998,7 @@ mod tests {
         assert!(!first.holds_keys);
         assert_eq!(second.command.as_deref(), Some("nvim"));
         assert!(second.holds_keys);
-        assert_eq!(second.pid, None, "the process is on the remote");
+        assert_eq!(second.pid, None, "the process is on the machine");
         assert_eq!(second.cwd, PathBuf::from("/home/me/api"));
 
         let mut value = tree_value();
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_keeps_the_tree_s_structure_and_names_its_remote() {
+    fn the_copy_keeps_the_tree_s_structure_and_names_its_machine() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let p = copy(&m)[0];
@@ -1031,13 +1031,13 @@ mod tests {
         assert_eq!(tab.focused, PaneId(local(&m, "p_0002")));
         assert_eq!(tab.last_focused, Some(PaneId(local(&m, "p_0001"))));
 
-        assert_eq!(m.remote_of_project(&p.id), Some(HOST));
-        assert_eq!(m.remote_of_workspace(&slot.id), Some(HOST));
-        assert_eq!(m.remote_of_tab(&tab.id), Some(HOST));
-        assert_eq!(m.remote_of_pane(&tab.focused), Some(HOST));
-        assert_eq!(m.remote_of_agent(&m.agents[0].id), Some(HOST));
+        assert_eq!(m.machine_of_project(&p.id), Some(HOST));
+        assert_eq!(m.machine_of_workspace(&slot.id), Some(HOST));
+        assert_eq!(m.machine_of_tab(&tab.id), Some(HOST));
+        assert_eq!(m.machine_of_pane(&tab.focused), Some(HOST));
+        assert_eq!(m.machine_of_agent(&m.agents[0].id), Some(HOST));
         let here = &m.projects[0];
-        assert_eq!(m.remote_of_project(&here.id), None);
+        assert_eq!(m.machine_of_project(&here.id), None);
         assert_eq!(
             m.local_pane_ids(),
             here.workspaces[0].tabs[0].layout.pane_ids(),
@@ -1059,10 +1059,10 @@ mod tests {
         assert_eq!(m, before);
     }
 
-    /// `project.add` asks `project_at` whether a path is registered: a remote's project at the
+    /// `project.add` asks `project_at` whether a path is registered: a machine's project at the
     /// same path is on another machine, so it is not the answer.
     #[test]
-    fn a_remote_project_at_a_local_path_is_not_registered_here() {
+    fn a_machine_project_at_a_local_path_is_not_registered_here() {
         let mut m = model();
         m.apply_tree(HOST, &tree()).unwrap();
         let root = PathBuf::from("/home/me/api");
@@ -1074,29 +1074,29 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_remote_twice_is_a_conflict() {
+    fn adding_a_machine_twice_is_a_conflict() {
         let mut m = model();
-        let err = m.add_remote(HOST, "domux").unwrap_err();
+        let err = m.add_machine(HOST, "domux").unwrap_err();
         assert_eq!(err.code, crate::api::ErrorCode::Conflict);
-        assert_eq!(err.message, "devbox is already a remote");
+        assert_eq!(err.message, "devbox is already a machine");
         assert_eq!(
-            m.add_remote("-oProxyCommand=x", "domux").unwrap_err().code,
+            m.add_machine("-oProxyCommand=x", "domux").unwrap_err().code,
             crate::api::ErrorCode::InvalidParams
         );
         assert_eq!(
-            m.add_remote("other", "-oProxyCommand=x").unwrap_err().code,
+            m.add_machine("other", "-oProxyCommand=x").unwrap_err().code,
             crate::api::ErrorCode::InvalidParams
         );
         assert_eq!(
-            m.add_remote("other", "domux\u{7}").unwrap_err().code,
+            m.add_machine("other", "domux\u{7}").unwrap_err().code,
             crate::api::ErrorCode::InvalidParams
         );
         assert_eq!(
-            m.add_remote("other", "domux").unwrap(),
-            vec![Event::RemoteAdded {
-                remote: "other".into()
+            m.add_machine("other", "domux").unwrap(),
+            vec![Event::MachineAdded {
+                machine: "other".into()
             }]
         );
-        assert_eq!(m.remotes.len(), 2);
+        assert_eq!(m.machines.len(), 2);
     }
 }

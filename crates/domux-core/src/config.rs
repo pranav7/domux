@@ -245,6 +245,9 @@ impl Default for KeysConfig {
                 ("/", "list.filter"),
                 ("?", "help"),
                 ("n", "workspace.rename"),
+                // The project of the row under the cursor, shifted the way `X` is: `n` names
+                // a workspace and `N` the project it is in (decision 0072).
+                ("N", "project.rename"),
                 // Neither names a target, so each acts on the row under the cursor, the way
                 // `n` and `X` do. Unshifted for the one that makes a workspace and shifted
                 // for the one that takes it away, which is the rule `n` and `X` already
@@ -718,6 +721,11 @@ mod tests {
             c.keys.list.get("X").map(String::as_str),
             Some("project.remove"),
             "with no project named, so the key acts on the row under the cursor"
+        );
+        assert_eq!(
+            c.keys.list.get("N").map(String::as_str),
+            Some("project.rename"),
+            "with no project named, so the key names the project of the row under the cursor"
         );
         assert_eq!(
             c.keys.list.get("Tab").map(String::as_str),

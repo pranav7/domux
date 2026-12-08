@@ -500,8 +500,9 @@ async fn the_keys_overlay_lists_the_box_keys_from_the_configured_table() {
     // below that nothing is truncated is only worth making on a screen that fits everything.
     // 57 since MUX-60, whose `M-1-9 tab.select <n>` row joined the leader's digit row, and 58
     // since `D-1-9 agent.focus #<n>` joined both (decision record 0065). Decision record 0068
-    // took `M-1-9` out, so 57 is enough again.
-    let mut h = Harness::start(cfg, 80, 57).await;
+    // took `M-1-9` out, so 57 is enough again, and 58 since decision record 0072 added `N`
+    // for `project.rename`.
+    let mut h = Harness::start(cfg, 80, 58).await;
     h.api("help", json!({})).await.unwrap();
     let f = h
         .wait_for(
