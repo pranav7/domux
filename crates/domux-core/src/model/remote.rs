@@ -538,6 +538,12 @@ impl Model {
             .find(|(_, l)| l.as_str() == local)
             .map(|(theirs, _)| theirs.clone())
     }
+
+    /// The local id of the object `host` calls `theirs`, for a message from the remote that
+    /// names it in the remote's own ids.
+    pub fn local_id(&self, host: &str, theirs: &str) -> Option<String> {
+        self.remote(host)?.ids.get(theirs).cloned()
+    }
 }
 
 /// One tab of the tree as the copy holds it: local ids, the facts the tree gives each pane,
@@ -850,6 +856,17 @@ mod tests {
             !every_id(&m).contains(&fresh),
             "a fresh local id is no local object's"
         );
+    }
+
+    #[test]
+    fn a_remote_s_id_reads_back_as_its_local_id() {
+        let mut m = model();
+        m.apply_tree(HOST, &tree()).unwrap();
+        let here = local(&m, "p_0002");
+        assert_eq!(m.local_id(HOST, "p_0002").as_deref(), Some(here.as_str()));
+        assert_eq!(m.remote_id(HOST, &here).as_deref(), Some("p_0002"));
+        assert_eq!(m.local_id(HOST, "p_beef"), None, "no object of the remote");
+        assert_eq!(m.local_id("elsewhere", "p_0002"), None, "no such remote");
     }
 
     #[test]

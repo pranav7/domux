@@ -236,12 +236,16 @@ pub fn last(ctx: &mut Ctx, p: FocusStepParams) -> Result<Value, ApiError> {
 /// A move out of a pane that a served link watches: the view the program means is on the other
 /// machine, so the move goes to that link as a focus request and the other side decides it
 /// (decision 0069). The answer is the pane, because nothing moved here. `None` for a move
-/// that names no such pane.
+/// that names no such pane, and for a move that came over a link: that is the other machine
+/// moving its own view, and sending it back would ask it to move again.
 fn ask_the_link(
     ctx: &mut Ctx,
     pane: Option<&str>,
     dir: FocusDir,
 ) -> Option<Result<Value, ApiError>> {
+    if ctx.from_link {
+        return None;
+    }
     let pane = ctx.model.resolve_pane(pane?).ok()?;
     if !ctx.link_watched.contains(&pane) {
         return None;

@@ -611,6 +611,33 @@ async fn colours_over_a_link_answer_a_colour_query_when_no_client_is_attached() 
     .await;
 }
 
+/// A focus move that comes over a link is the other machine moving its own view, so it is
+/// never sent back to that machine as a focus request.
+#[tokio::test]
+async fn a_focus_move_over_a_link_is_never_sent_back_as_a_focus_request() {
+    let h = Harness::start(Config::default(), 80, 24).await;
+    let pane = h.focused_pane(h.client.clone());
+    let (mut link, _) = Link::live(&h).await;
+    link.watch(&pane, 40, 10).await;
+    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+        panic!("no screen");
+    };
+
+    link.call(1, "focus.left", json!({"pane": pane.0})).await;
+
+    let FromRemote::Reply(reply) = link.next_not_tree().await else {
+        panic!("the call was answered with something other than its reply");
+    };
+    assert_eq!(reply.seq, 1);
+    loop {
+        match link.within(Duration::from_millis(300)).await {
+            None => break,
+            Some(FromRemote::Tree(_)) => continue,
+            Some(other) => panic!("the move came back: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_focus_request_goes_to_the_link_that_watches_the_pane() {
     let mut h = Harness::start(Config::default(), 80, 24).await;

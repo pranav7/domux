@@ -174,10 +174,16 @@ pub(crate) fn leave_copy_mode(core: &mut Core, pane: &PaneId) {
 
 fn forward_to_pane(core: &mut Core, client: &ClientId, key: &KeyEvent) {
     if let Some(pane) = core.focused_pane(client) {
-        if let Some(rt) = core.panes.get_mut(&pane) {
-            let mut out = Vec::new();
-            rt.emulator.encode_key(key, &mut out);
-            core.type_into(&pane, &out);
+        match core.panes.get_mut(&pane) {
+            Some(rt) => {
+                let mut out = Vec::new();
+                rt.emulator.encode_key(key, &mut out);
+                core.type_into(&pane, &out);
+            }
+            // A remote pane with no screen to encode against, whose link is down.
+            None => {
+                core.refuses_remote_input(&pane);
+            }
         }
     }
 }

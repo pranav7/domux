@@ -7,7 +7,7 @@ use crate::remote::{Connect, Links};
 use domux_core::api::{Ack, ApiError, RemoteAddParams, RemoteInfo, RemoteTargetParams};
 use domux_core::model::remote::not_a_remote;
 use domux_core::model::Model;
-use domux_core::remote::DEFAULT_COMMAND;
+use domux_core::remote::{LinkState, DEFAULT_COMMAND};
 use serde_json::Value;
 
 /// One remote as `remote.list` reports it, or `None` for a host that is no remote.
@@ -78,6 +78,23 @@ pub fn remove(ctx: &mut Ctx, p: RemoteTargetParams) -> Result<Value, ApiError> {
     ctx.pending_kills.extend(panes);
     ctx.view_dirty = true;
     ok(Ack { ok: true })
+}
+
+/// Connects to `remote` in the foreground when its link is not live, for a row the user
+/// selected (decision 0069): a remote that is down comes back while the user watches, rather
+/// than at the next background retry. A row of this machine connects nothing.
+pub fn connect_if_down(ctx: &mut Ctx, remote: Option<&str>) {
+    let Some(host) = remote else {
+        return;
+    };
+    if ctx.links.state(host) == LinkState::Live {
+        return;
+    }
+    ctx.connects.push(Connect {
+        host: host.to_string(),
+        foreground: true,
+        carries_reply: false,
+    });
 }
 
 /// Asks the core for a foreground connect that carries the answer. The value returned here is

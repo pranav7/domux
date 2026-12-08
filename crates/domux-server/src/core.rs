@@ -23,7 +23,9 @@ use domux_core::model::{
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
-use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkHello, LinkReply, Watch};
+use domux_core::remote::wire::{
+    FocusDir, FocusRequest, FromLocal, FromRemote, LinkCall, LinkHello, LinkReply, TabArea, Watch,
+};
 use domux_core::remote::LinkState;
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
@@ -1226,7 +1228,8 @@ impl Core {
             }
             let mut waiting = HashSet::new();
             for (id, rt) in self.panes.iter_mut() {
-                if rt.exited.is_none() {
+                // A remote pane's reader is the link, which the upgrade drops.
+                if rt.exited.is_none() && self.model.remote_of_pane(id).is_none() {
                     rt.pty.pause_reader();
                     waiting.insert(id.clone());
                 }
@@ -1298,7 +1301,8 @@ impl Core {
         // file.
         let mut screens = Vec::new();
         for (id, rt) in &self.panes {
-            if rt.exited.is_some() {
+            // A remote pane is the remote's, and the new server watches it again.
+            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
                 continue;
             }
             match rt.emulator.encode_snapshot() {
@@ -1327,7 +1331,7 @@ impl Core {
         let agents = serde_json::to_value(&self.model.agents).unwrap_or_default();
         let mut panes = Vec::new();
         for (id, rt) in self.panes.iter_mut() {
-            if rt.exited.is_some() {
+            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
                 continue;
             }
             let size = rt.size();
@@ -1805,10 +1809,15 @@ impl Core {
             }
             ClientMsg::Paste(text) => {
                 if let Some(pane) = self.focused_pane(&client) {
-                    if let Some(p) = self.panes.get_mut(&pane) {
-                        let mut out = Vec::new();
-                        p.emulator.encode_paste(&text, &mut out);
-                        self.type_into(&pane, &out);
+                    match self.panes.get_mut(&pane) {
+                        Some(p) => {
+                            let mut out = Vec::new();
+                            p.emulator.encode_paste(&text, &mut out);
+                            self.type_into(&pane, &out);
+                        }
+                        None => {
+                            self.refuses_remote_input(&pane);
+                        }
                     }
                     self.seen_by_input(&pane);
                 }
@@ -1877,6 +1886,11 @@ impl Core {
         if bytes.is_empty() {
             return;
         }
+        // Before the runtime: a remote pane nobody has watched since its link went down has
+        // none, and a key typed into it is refused just the same.
+        if self.refuses_remote_input(pane) {
+            return;
+        }
         let Some(rt) = self.panes.get_mut(pane) else {
             return;
         };
@@ -1888,6 +1902,25 @@ impl Core {
                 .with_timezone(&chrono::Utc)
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         );
+    }
+
+    /// Whether input to `pane` is refused because the pane is a remote's and its link is not
+    /// live. A toast says so, with the last line ssh printed under it (decision 0069).
+    pub(crate) fn refuses_remote_input(&mut self, pane: &PaneId) -> bool {
+        let Some(host) = self.model.remote_of_pane(pane) else {
+            return false;
+        };
+        if self.links.state(host) == LinkState::Live {
+            return false;
+        }
+        let mut toast =
+            crate::toast::Toast::new(format!("{host} is not connected"), self.deps.clock.now());
+        if let Some(line) = self.links.last_line(host) {
+            toast = toast.and(line);
+        }
+        self.toast = Some(toast);
+        self.view_dirty = true;
+        true
     }
 
     /// Input reached `pane`, so the agent there has been seen (interface spec 6.5). The one
@@ -2100,6 +2133,10 @@ impl Core {
     /// the key press rather than read from the once-a-second observation, so the key after a
     /// `C-z` is already domux's. A pane nobody claimed costs one map lookup.
     pub fn claim_holds(&self, pane: &PaneId) -> bool {
+        // A remote pane's claims are the remote's, and its tree says whether one holds.
+        if self.model.remote_of_pane(pane).is_some() {
+            return self.model.pane(pane).is_some_and(|p| p.holds_keys);
+        }
         let Some(runtime) = self.panes.get(pane) else {
             return false;
         };
@@ -2535,13 +2572,96 @@ impl Core {
                 self.apply_remote_tree(host, &tree);
                 self.answer_waiters(host, attempt);
             }
-            // A second hello says nothing new. Screens, output and focus requests answer a
-            // watch, and replies answer a call, and this server sends neither yet.
-            FromRemote::Hello(_)
-            | FromRemote::Screen { .. }
-            | FromRemote::Output { .. }
-            | FromRemote::FocusRequest(_)
-            | FromRemote::Reply(_) => {}
+            FromRemote::Screen { pane, bytes } => self.remote_screen(host, &pane, &bytes),
+            FromRemote::Output { pane, bytes } => self.remote_output(host, &pane, &bytes),
+            FromRemote::FocusRequest(request) => self.remote_focus_request(host, &request),
+            // A second hello says nothing new. Replies answer a call, and this server sends
+            // none yet.
+            FromRemote::Hello(_) | FromRemote::Reply(_) => {}
+        }
+    }
+
+    /// The local id of the pane `host` calls `theirs`, while this server's link to `host`
+    /// watches it. A message about any other pane is late, and is dropped.
+    fn watched_remote_pane(&self, host: &str, theirs: &str) -> Option<PaneId> {
+        let pane = PaneId(self.model.local_id(host, theirs)?);
+        let runtime = self.links.runtimes.get(host)?;
+        runtime.watched.contains_key(&pane).then_some(pane)
+    }
+
+    /// A watched pane's screen: it replaces whatever this server drew for the pane, in a fresh
+    /// emulator at the pane's size, and the output that follows is fed on top of it.
+    fn remote_screen(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
+        let Some(pane) = self.watched_remote_pane(host, theirs) else {
+            return;
+        };
+        let (fg, bg) = self.default_colors();
+        let scrollback = self.config.config.terminal.scrollback;
+        let Some(rt) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        match new_pane_emulator(rt.size(), scrollback, fg, bg) {
+            Ok(emulator) => rt.emulator = emulator,
+            Err(e) => {
+                tracing::error!(pane = %pane, "emulator: {e}");
+                return;
+            }
+        }
+        rt.feed(bytes);
+        // A screen is a state, not an event: a bell in it rang before the watch.
+        rt.emulator.take_bell();
+        rt.awaiting_screen = false;
+    }
+
+    /// A watched pane's output, fed to this server's emulator as a local pane's is. Output that
+    /// arrives before the pane's screen is dropped, because the screen holds it.
+    fn remote_output(&mut self, host: &str, theirs: &str, bytes: &[u8]) {
+        let Some(pane) = self.watched_remote_pane(host, theirs) else {
+            return;
+        };
+        let bell = match self.panes.get_mut(&pane) {
+            Some(rt) if !rt.awaiting_screen => {
+                rt.feed(bytes);
+                rt.emulator.take_bell()
+            }
+            _ => false,
+        };
+        if bell {
+            self.bell(&pane);
+        }
+    }
+
+    /// A program in a watched pane asked to move the focus out of itself. The view is here, so
+    /// the move is made here: the client used last among those whose focused pane it is runs
+    /// `focus.<dir>` with the pane named, through the one handler, so decision 0054's rule
+    /// holds for it as for a program in a local pane.
+    fn remote_focus_request(&mut self, host: &str, request: &FocusRequest) {
+        let Some(pane) = self.watched_remote_pane(host, &request.pane) else {
+            return;
+        };
+        let Some(client) = self
+            .model
+            .clients
+            .iter()
+            .filter(|view| self.focused_pane(&view.id).as_ref() == Some(&pane))
+            .max_by_key(|view| view.last_active_seq)
+            .map(|view| view.id.clone())
+        else {
+            return;
+        };
+        let params = domux_core::api::FocusStepParams {
+            pane: Some(pane.to_string()),
+            client: Some(client.clone()),
+        };
+        let method = match request.dir {
+            FocusDir::Left => Method::FocusLeft(params),
+            FocusDir::Right => Method::FocusRight(params),
+            FocusDir::Up => Method::FocusUp(params),
+            FocusDir::Down => Method::FocusDown(params),
+            FocusDir::Last => Method::FocusLast(params),
+        };
+        if let Err(e) = self.dispatch(method, Some(client)) {
+            tracing::debug!(pane = %pane, "a focus request from {host} moved nothing: {}", e.message);
         }
     }
 
@@ -2621,6 +2741,10 @@ impl Core {
         runtime.state = LinkState::Down;
         runtime.tx = None;
         runtime.child_task = None;
+        // The remote forgets what this link watched. A pane on screen keeps the last screen it
+        // was sent, and the next live link watches it again from a fresh one.
+        runtime.watched.clear();
+        runtime.areas.clear();
         if reason.is_some() {
             runtime.last_line = reason;
         }
@@ -3693,6 +3817,7 @@ impl Core {
         self.reset_respawn_guards_for_surviving_panes();
         self.close_exited_panes();
         self.publish_events();
+        self.sync_remote_watches();
         self.sync_pane_sizes();
         // Before the frames, not after: `render` does not touch the model, and publishing
         // first means a reader that has seen a frame is reading a model at least as new as
@@ -3948,29 +4073,10 @@ impl Core {
     /// Every pane viewed by a client that draws panes takes the size the one of those used last
     /// gives it (decision 0062). Panes without a drawing client keep their size.
     fn sync_pane_sizes(&mut self) {
-        // One entry per tab with a client that draws panes, carrying the first such client's
-        // size. A below-minimum client draws only the size notice, so it must not resize a PTY
-        // nobody can see. When every client is below the minimum, leave the existing pane size
-        // alone: a resize would churn its program for no visible result. `tab_workpanel` still
-        // raises an absent current size to the minimum, rather than adopting a tiny screen. The
-        // rectangle itself comes from `render::tab_workpanel`, the same function the
-        // renderer lays the boxes out with, so a pane's program and every client agree on
-        // its size. The recorded size is only the fallback for a tab without another drawing
-        // client, which cannot happen here: each entry was made from a drawing client.
-        let mut viewed: Vec<(TabId, Size)> = Vec::new();
-        for view in
-            self.model.clients.iter().filter(|view| {
-                view.size.cols >= render::MIN_COLS && view.size.rows >= render::MIN_ROWS
-            })
-        {
-            if !viewed.iter().any(|(t, _)| t == &view.tab) {
-                viewed.push((view.tab.clone(), view.size));
-            }
-        }
         // A pane a link watches has the size the other machine gives it (decision 0069).
         let watched = self.served.watched();
         let mut events = Vec::new();
-        for (tab_id, fallback) in viewed {
+        for (tab_id, fallback) in self.viewed_tabs() {
             let area = render::tab_workpanel(&self.model, &tab_id, fallback);
             let Some(tab) = self.model.tab(&tab_id) else {
                 continue;
@@ -4002,6 +4108,170 @@ impl Core {
             self.view_dirty = true;
             self.pending_events.extend(events);
             self.publish_events();
+        }
+    }
+
+    /// One entry per tab with a client that draws panes, carrying the first such client's size.
+    /// A below-minimum client draws only the size notice, so it must not resize a PTY nobody
+    /// can see. When every client is below the minimum, the existing pane size is left alone:
+    /// a resize would churn its program for no visible result. `tab_workpanel` still raises an
+    /// absent current size to the minimum, rather than adopting a tiny screen. The rectangle
+    /// itself comes from `render::tab_workpanel`, the same function the renderer lays the boxes
+    /// out with, so a pane's program and every client agree on its size. The recorded size is
+    /// only the fallback for a tab without another drawing client, which cannot happen here:
+    /// each entry was made from a drawing client.
+    fn viewed_tabs(&self) -> Vec<(TabId, Size)> {
+        let mut viewed: Vec<(TabId, Size)> = Vec::new();
+        for view in
+            self.model.clients.iter().filter(|view| {
+                view.size.cols >= render::MIN_COLS && view.size.rows >= render::MIN_ROWS
+            })
+        {
+            if !viewed.iter().any(|(t, _)| t == &view.tab) {
+                viewed.push((view.tab.clone(), view.size));
+            }
+        }
+        viewed
+    }
+
+    /// Watches every remote pane a client here shows, over its remote's live link, and stops
+    /// watching the rest (decision 0069). The panes are those `sync_pane_sizes` sizes, at the
+    /// sizes it gives them, so the remote's program gets the screen it is drawn in.
+    ///
+    /// A pane that is shown and not yet watched gets a runtime whose PTY is the link, and the
+    /// link is told to watch it; output waits for its screen. A pane that is no longer shown
+    /// loses its runtime, and the link stops watching it. A pane of a remote whose link is not
+    /// live keeps the runtime it has while it is shown, so its last screen stays on screen,
+    /// dimmed, until a live link watches it again.
+    fn sync_remote_watches(&mut self) {
+        if self.model.remotes.is_empty() {
+            return;
+        }
+        let mut shown: HashMap<PaneId, (String, Size)> = HashMap::new();
+        let mut areas: HashMap<String, HashMap<TabId, Size>> = HashMap::new();
+        for (tab_id, fallback) in self.viewed_tabs() {
+            let Some(host) = self.model.remote_of_tab(&tab_id).map(str::to_string) else {
+                continue;
+            };
+            let Some(tab) = self.model.tab(&tab_id) else {
+                continue;
+            };
+            let area = render::tab_workpanel(&self.model, &tab_id, fallback);
+            for (pane, rect) in
+                domux_core::model::layout::solve(&tab.layout, area, tab.zoomed.as_ref())
+            {
+                shown.insert(pane, (host.clone(), render::pane_screen(rect)));
+            }
+            areas.entry(host).or_default().insert(
+                tab_id,
+                Size {
+                    cols: area.width,
+                    rows: area.height,
+                },
+            );
+        }
+        let unshown: Vec<PaneId> = self
+            .panes
+            .keys()
+            .filter(|pane| !shown.contains_key(*pane) && self.model.remote_of_pane(pane).is_some())
+            .cloned()
+            .collect();
+        for pane in unshown {
+            self.panes.remove(&pane);
+            self.view_dirty = true;
+        }
+        let (fg, bg) = self.default_colors();
+        let scrollback = self.config.config.terminal.scrollback;
+        let hosts: Vec<String> = self.model.remotes.iter().map(|r| r.host.clone()).collect();
+        for host in hosts {
+            let Some(link) = self.links.runtimes.get_mut(&host) else {
+                continue;
+            };
+            let Some(tx) = link.tx.clone().filter(|_| link.state == LinkState::Live) else {
+                continue;
+            };
+            let send = |msg: FromLocal| match tx.try_send(msg) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("a message to {host} could not be queued: {e}");
+                    false
+                }
+            };
+            let theirs = |local: &str| self.model.remote_id(&host, local);
+            let gone: Vec<PaneId> = link
+                .watched
+                .keys()
+                .filter(|pane| !shown.get(*pane).is_some_and(|(h, _)| *h == host))
+                .cloned()
+                .collect();
+            for pane in gone {
+                link.watched.remove(&pane);
+                // A pane the remote has since closed has no id there any more, and nothing to
+                // stop watching.
+                if let Some(pane) = theirs(pane.as_str()) {
+                    send(FromLocal::Unwatch { pane });
+                }
+            }
+            let wanted = areas.remove(&host).unwrap_or_default();
+            link.areas.retain(|tab, _| wanted.contains_key(tab));
+            for (tab, size) in wanted {
+                if link.areas.get(&tab) == Some(&size) {
+                    continue;
+                }
+                let sent = theirs(tab.as_str()).is_some_and(|id| {
+                    send(FromLocal::Area(TabArea {
+                        tab: id,
+                        cols: size.cols,
+                        rows: size.rows,
+                    }))
+                });
+                if sent {
+                    link.areas.insert(tab, size);
+                }
+            }
+            for (pane, (_, size)) in shown.iter().filter(|(_, (h, _))| *h == host) {
+                if let Some(watched) = link.watched.get_mut(pane) {
+                    *watched = *size;
+                    continue;
+                }
+                let Some(id) = theirs(pane.as_str()) else {
+                    continue;
+                };
+                let pty = Box::new(crate::remote::pty::RemotePty::new(
+                    host.clone(),
+                    id.clone(),
+                    tx.downgrade(),
+                ));
+                let rt = match self.panes.entry(pane.clone()) {
+                    // The pane kept its last screen while the link was down.
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let rt = entry.into_mut();
+                        rt.pty = pty;
+                        rt
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        match new_pane_emulator(*size, scrollback, fg, bg) {
+                            Ok(emulator) => {
+                                entry.insert(PaneRuntime::new(pane.clone(), emulator, pty))
+                            }
+                            Err(e) => {
+                                tracing::error!(pane = %pane, "emulator: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                };
+                rt.awaiting_screen = true;
+                self.view_dirty = true;
+                // A watch the queue could not take is asked for again on the next batch.
+                if send(FromLocal::Watch(Watch {
+                    pane: id,
+                    cols: size.cols,
+                    rows: size.rows,
+                })) {
+                    link.watched.insert(pane.clone(), *size);
+                }
+            }
         }
     }
 

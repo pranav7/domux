@@ -604,6 +604,67 @@ async fn agent_list_on_the_laptop_names_the_remote_and_on_the_remote_does_not() 
     );
 }
 
+/// Selecting a row of a remote whose link is down connects to it while the user watches: ssh
+/// runs without the background variable, and what it prints shows as a toast.
+#[tokio::test]
+async fn selecting_a_down_remote_s_row_connects_in_the_foreground() {
+    let (mut local, mut remote) = linked().await;
+    let pane = remote.focused_pane(remote.client.clone());
+    remote
+        .report(
+            pane,
+            AgentKind::Claude,
+            r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#,
+        )
+        .await;
+    let model = wait_for_model(&mut local, "the remote's agent", |m| !m.agents.is_empty()).await;
+    let workspace = copy(&model)[0].workspaces[0].clone();
+    let tab = workspace.tabs[0].id.clone();
+    let agent = model.agents[0].id.clone();
+    local.links.refuse(HOST, &["devbox is asleep"]);
+    // An upgrade ends every link the remote serves, and the retry is refused.
+    remote.upgrade().await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while local.links.attempts().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the link was not tried again"
+        );
+        local.tick().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_for_remote(&mut local, "the link down", |r| r.state == LinkState::Down).await;
+
+    let selections = [
+        ("workspace.focus", json!({"workspace": workspace.id})),
+        ("tab.select", json!({"tab": tab})),
+        ("agent.focus", json!({"agent": agent})),
+    ];
+    for (method, params) in selections {
+        let before = local.links.attempts().len();
+        local.api(method, params).await.unwrap();
+        let attempts = local.links.attempts();
+        assert_eq!(attempts.len(), before + 1, "{method} connected nothing");
+        assert_eq!(
+            attempts.last(),
+            Some(&(HOST.to_string(), false)),
+            "{method} did not connect in the foreground"
+        );
+        wait_for_remote(&mut local, "the attempt failing", |r| {
+            r.state == LinkState::Down
+        })
+        .await;
+    }
+    let client = local.client.clone();
+    local
+        .wait_for(
+            client,
+            |f| f.contains("could not be reached: devbox is asleep"),
+            DEADLINE,
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn project_list_names_the_remote_of_a_remote_project() {
     let (mut local, _remote) = linked().await;

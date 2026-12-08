@@ -202,6 +202,8 @@ pub fn focus(ctx: &mut Ctx, p: WorkspaceFocusParams) -> Result<Value, ApiError> 
         ))
     })?;
     ctx.model.last_workspace = Some(target.clone());
+    let remote = ctx.model.remote_of_workspace(&target).map(str::to_string);
+    super::remote::connect_if_down(ctx, remote.as_deref());
     // Everything above this line is the whole operation when nobody is attached: the
     // workspace is recorded and the client that attaches next seats there. No event, because
     // `workspace.switched` names the client it switched and there is none, and no dirty view

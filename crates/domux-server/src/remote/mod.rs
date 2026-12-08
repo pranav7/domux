@@ -3,19 +3,23 @@
 //!
 //! `serve` is the remote side of a link. The local side is here: `Links` is what the core
 //! knows about each remote's link, and `run` is the task that carries one attempt's frames
-//! between ssh and the core. `spawn` starts the attempts.
+//! between ssh and the core. `spawn` starts the attempts, and `pty` is the PTY of a remote
+//! pane, whose writes and resizes go over the link.
 
+pub mod pty;
 pub mod serve;
 pub mod spawn;
 
 use crate::core::{CoreMsg, JobReply};
 use chrono::{DateTime, Local};
 use domux_core::api::ApiError;
+use domux_core::ids::{PaneId, TabId};
 use domux_core::names::{BIN_NAME, PRODUCT_NAME};
 use domux_core::remote::wire::{
     encode, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder, LinkHello,
 };
 use domux_core::remote::{version_mismatch, LinkState};
+use domux_term::Size;
 use spawn::LinkTransport;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -71,6 +75,12 @@ pub struct LinkRuntime {
     /// Calls answered once the attempt is live and has sent its first tree, or with the reason
     /// it could not be reached.
     pub waiters: Vec<JobReply>,
+    /// The panes this link watches, by local id, at the size each was last given. Empty while
+    /// the link is not live: the remote forgets its watches when the link ends.
+    pub watched: HashMap<PaneId, Size>,
+    /// The size of the area each shown tab is laid out in, by local id, as the remote was last
+    /// told it.
+    pub areas: HashMap<TabId, Size>,
 }
 
 impl LinkRuntime {
@@ -87,6 +97,8 @@ impl LinkRuntime {
             seq: 0,
             first_tree: FirstTree::Waiting,
             waiters: Vec::new(),
+            watched: HashMap::new(),
+            areas: HashMap::new(),
         }
     }
 

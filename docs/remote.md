@@ -65,14 +65,31 @@ login profile, so `~/.local/bin`, where the installer puts domux, is often not o
 When `domux` is not found, `remote add` tries `~/.local/bin/domux` and records the one that
 answered. `remote list --json` shows it as `command`.
 
+## Remote panes
+
+A remote pane is a pane. Its program runs on the remote, and this machine draws it from what
+the program prints, so copy mode, a drag that selects, a click on a link, the wheel and your
+theme work on it as on one of yours. Every key you type in it crosses the link, so typing has
+the link's round trip. A program there that holds the passthrough keys, by name or by a claim,
+gets them here too.
+
+A remote pane's screen and output cross the link only while a client shows it. A pane that
+nobody looks at costs nothing on the link, and when you show it again it starts from a fresh
+copy of the remote's screen.
+
 ## When a link drops
 
 A link is `connecting`, `live` or `down`. When it is down, the remote's rows stay where they
 were, with the states they had last, and are drawn dimmed one step more than the rest of the
-Navigator. When the link is live again, they are drawn at full strength.
+Navigator. A remote pane on screen keeps the last screen it was sent, dimmed the same step. A
+key you type in it is refused with a toast that says the remote is not connected, with the last
+line `ssh` printed under it. When the link is live again, they are drawn at full strength, and
+each pane on screen starts again from a fresh copy of the remote's screen.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
-minutes. A live link that ends is tried again at once.
+minutes. A live link that ends is tried again at once. Select a row of a remote that is down,
+in the Navigator, the switcher or the agents overlay, and domux connects to it now, while you
+watch: what `ssh` prints shows in a toast.
 
 ### Do not wake a stopped machine
 

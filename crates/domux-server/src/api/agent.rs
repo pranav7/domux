@@ -270,6 +270,8 @@ pub fn focus(ctx: &mut Ctx, p: AgentTargetParams) -> Result<Value, ApiError> {
     let events = ctx.model.focus_pane(&pane)?;
     ctx.events.extend(events);
     ctx.view_dirty = true;
+    let remote = ctx.model.remote_of_pane(&pane).map(str::to_string);
+    super::remote::connect_if_down(ctx, remote.as_deref());
     let focus = ctx
         .model
         .client(&client)
