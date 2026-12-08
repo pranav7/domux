@@ -7,7 +7,7 @@ use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
 use crate::remote::serve::{self, Served, ServedId};
-use crate::remote::{Connect, Links};
+use crate::remote::{unreadable_tree, Connect, FirstTree, Links};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -135,6 +135,11 @@ pub enum CoreMsg {
         host: String,
         attempt: u64,
         msg: FromRemote,
+    },
+    /// The remote's first tree after its hello could not be read. The link stays up.
+    LinkTreeUnreadable {
+        host: String,
+        attempt: u64,
     },
     /// The attempt ended. `reason` is the sentence when this side ended it, and `None` when
     /// the remote or ssh did, which leaves the last line ssh printed as the reason.
@@ -1625,6 +1630,9 @@ impl Core {
                 hello,
             } => self.link_opened(&host, attempt, &hello),
             CoreMsg::LinkIn { host, attempt, msg } => self.link_in(&host, attempt, msg),
+            CoreMsg::LinkTreeUnreadable { host, attempt } => {
+                self.link_tree_unreadable(&host, attempt)
+            }
             CoreMsg::LinkEnded {
                 host,
                 attempt,
@@ -2390,14 +2398,18 @@ impl Core {
         match runtime.state {
             // Before its first tree a live link has nothing to count yet, so the caller waits
             // with the others for it.
-            LinkState::Live if runtime.copied => {
-                if let Some(waiter) = waiter {
-                    self.answer_with_remote(waiter, host);
-                }
-                return;
-            }
             LinkState::Live => {
-                runtime.waiters.extend(waiter);
+                match runtime.first_tree {
+                    FirstTree::Waiting => runtime.waiters.extend(waiter),
+                    FirstTree::Read => {
+                        if let Some(waiter) = waiter {
+                            self.answer_with_remote(waiter, host);
+                        }
+                    }
+                    FirstTree::Unreadable => {
+                        refuse(waiter, ApiError::unavailable(unreadable_tree(host)));
+                    }
+                }
                 return;
             }
             LinkState::Connecting if runtime.foreground || !foreground => {
@@ -2412,7 +2424,7 @@ impl Core {
         let runtime = self.links.runtime(host);
         runtime.attempt = attempt;
         runtime.state = LinkState::Connecting;
-        runtime.copied = false;
+        runtime.first_tree = FirstTree::Waiting;
         runtime.foreground = foreground;
         runtime.next_at = None;
         runtime.waiters.extend(waiter);
@@ -2538,10 +2550,24 @@ impl Core {
         let Some(runtime) = self.links.current(host, attempt) else {
             return;
         };
-        runtime.copied = true;
+        runtime.first_tree = FirstTree::Read;
         for waiter in std::mem::take(&mut runtime.waiters) {
             self.answer_with_remote(waiter, host);
         }
+    }
+
+    /// The first tree of a live link could not be read: every caller waiting on the connect is
+    /// refused, rather than left waiting for a tree that comes only after the next change on the
+    /// remote. The link stays up.
+    fn link_tree_unreadable(&mut self, host: &str, attempt: u64) {
+        let Some(runtime) = self.links.current(host, attempt) else {
+            return;
+        };
+        if runtime.state != LinkState::Live || runtime.first_tree != FirstTree::Waiting {
+            return;
+        }
+        runtime.first_tree = FirstTree::Unreadable;
+        runtime.refuse_waiters(&ApiError::unavailable(unreadable_tree(host)));
     }
 
     /// Swaps the copy of `host` for `tree`. A tree the model refuses leaves the copy as it was
@@ -7437,6 +7463,36 @@ mod tests {
 
         assert_eq!(copied_names(&core), ["api"]);
         assert_eq!(core.links.state("devbox"), LinkState::Live);
+    }
+
+    /// A first tree the model refuses still answers the callers waiting on the connect, with
+    /// the copy as it was, rather than leaving them waiting on a tree that may not come.
+    #[test]
+    fn a_first_tree_the_model_refuses_still_answers_the_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+        let (tx, mut rx) = oneshot::channel();
+        core.links.runtime("devbox").waiters.push(JobReply {
+            id: serde_json::json!(7),
+            tx,
+        });
+
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: remote_tree(serde_json::json!([
+                remote_project("pr_0001", "web"),
+                remote_project("pr_0001", "web"),
+            ])),
+        });
+
+        let answer = rx.try_recv().expect("the waiter was answered");
+        assert_eq!(answer.error, None);
+        let info: domux_core::api::RemoteInfo =
+            serde_json::from_value(answer.result.unwrap()).unwrap();
+        assert_eq!(info.projects, 0);
+        assert!(copied_names(&core).is_empty());
+        assert_eq!(core.links.runtime("devbox").first_tree, FirstTree::Read);
     }
 
     #[test]

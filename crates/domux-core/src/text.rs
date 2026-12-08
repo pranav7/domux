@@ -1,7 +1,16 @@
-//! Display width in terminal cells, by grapheme, and the two helpers every row uses.
+//! Display width in terminal cells, by grapheme, and the two helpers every row uses. Also the
+//! count of projects as words, which the server and the CLI both write.
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// `1 project` or `3 projects`.
+pub fn projects_phrase(count: usize) -> String {
+    match count {
+        1 => "1 project".to_string(),
+        n => format!("{n} projects"),
+    }
+}
 
 /// The number of terminal cells `s` occupies. Measured per grapheme cluster so a combining
 /// mark adds nothing and an emoji with modifiers counts once.
@@ -143,6 +152,13 @@ pub fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_phrase_is_singular_only_for_one() {
+        assert_eq!(projects_phrase(0), "0 projects");
+        assert_eq!(projects_phrase(1), "1 project");
+        assert_eq!(projects_phrase(3), "3 projects");
+    }
 
     #[test]
     fn display_width_counts_cells_not_bytes() {

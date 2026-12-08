@@ -7,6 +7,7 @@ use domux_core::api::{
 };
 use domux_core::ids::{AgentId, ProjectId, WorkspaceId};
 use domux_core::model::{ConfirmKind, Focus, Overlay, Project, ProjectKind, RegionKind};
+use domux_core::text::projects_phrase;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -247,14 +248,6 @@ fn removes_everything(names: &[String]) -> String {
         projects_phrase(names.len()),
         names.join(", ")
     )
-}
-
-/// `1 project` or `3 projects`.
-fn projects_phrase(count: usize) -> String {
-    match count {
-        1 => "1 project".to_string(),
-        n => format!("{n} projects"),
-    }
 }
 
 /// Lets every project go at once: the way back to an empty domux without deleting the state

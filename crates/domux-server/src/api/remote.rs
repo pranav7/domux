@@ -27,8 +27,9 @@ pub fn info(model: &Model, links: &Links, host: &str) -> Option<RemoteInfo> {
 }
 
 /// Records the remote and connects to it in the foreground. The answer comes once the link is
-/// live and the copy holds the remote's projects, or with the reason it could not be reached; a remote that could not be reached stays
-/// recorded, and the server tries it again in the background.
+/// live and the copy holds the remote's projects, or with the reason it could not be reached; a
+/// remote that could not be reached stays recorded, and the server tries it again in the
+/// background.
 pub fn add(ctx: &mut Ctx, p: RemoteAddParams) -> Result<Value, ApiError> {
     let command = p.command.unwrap_or_else(|| DEFAULT_COMMAND.to_string());
     if command.trim().is_empty() {

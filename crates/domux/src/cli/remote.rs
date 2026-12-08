@@ -18,6 +18,7 @@ use domux_core::remote::wire::{LinkHello, LINK_VERSION};
 use domux_core::remote::{
     install_line, validate_host, version_mismatch, LinkState, DEFAULT_COMMAND, FALLBACK_COMMAND,
 };
+use domux_core::text::projects_phrase;
 use domux_server::remote::spawn::SshSpawner;
 use serde_json::json;
 use std::io::{IsTerminal, Write};
@@ -206,7 +207,10 @@ async fn add(host: &str) -> anyhow::Result<()> {
     validate_host(host).map_err(|e| anyhow::anyhow!(e))?;
     // Asked first, so a server that is not running is said before ssh runs.
     let remotes: Vec<RemoteInfo> = call_as("remote.list", json!({})).await?;
-    let recorded = remotes.iter().any(|r| r.host == host);
+    let recorded = remotes
+        .iter()
+        .find(|r| r.host == host)
+        .map(|r| r.command.clone());
 
     let (command, found) = match check_both(host).await? {
         (_, Diagnosis::NoDomux | Diagnosis::TooOld(_)) => {
@@ -220,15 +224,23 @@ async fn add(host: &str) -> anyhow::Result<()> {
         Diagnosis::SshFailed => {
             anyhow::bail!("ssh could not reach {host}; its own lines above say why")
         }
-        Diagnosis::TooNew(theirs) => {
-            anyhow::bail!(version_mismatch(host, &theirs).unwrap_or_default())
-        }
+        Diagnosis::TooNew(theirs) => anyhow::bail!(version_mismatch(host, &theirs)
+            .unwrap_or_else(|| format!(
+                "{host} runs a newer {PRODUCT_NAME} than this one; upgrade {PRODUCT_NAME} on this machine"
+            ))),
         Diagnosis::NoDomux | Diagnosis::TooOld(_) => anyhow::bail!(
             "{host} still has no {PRODUCT_NAME} this build can link to after the install"
         ),
     }
 
-    if recorded {
+    if let Some(recorded) = recorded {
+        // The link runs the recorded command, and nothing changes it but adding the remote
+        // again.
+        if recorded != command {
+            anyhow::bail!(
+                "{host} is recorded with {recorded}, and {command} is the one that answers there now; run {BIN_NAME} remote remove {host} and then {BIN_NAME} remote add {host}"
+            );
+        }
         call("remote.connect", json!({ "host": host })).await?;
         eprintln!("{host} is live");
         return Ok(());
@@ -326,14 +338,6 @@ fn state_word(state: LinkState) -> &'static str {
     }
 }
 
-/// `1 project` or `3 projects`.
-fn projects_phrase(n: usize) -> String {
-    match n {
-        1 => "1 project".to_string(),
-        n => format!("{n} projects"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +348,26 @@ mod tests {
             link,
             capabilities: Vec::new(),
         }
+    }
+
+    /// `domux link` from a build that knows the link, against a server there from before it,
+    /// which answers `link.open` with a control API error line.
+    #[tokio::test]
+    async fn a_json_error_line_is_a_server_from_before_the_link() {
+        let line =
+            br#"{"id":1,"error":{"code":"invalid_params","message":"unknown method link.open"}}"#;
+        let mut stdout = std::io::Cursor::new(line.to_vec());
+        let err = read_hello("devbox", &mut stdout).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "devbox runs a domux server from before the link; run domux server upgrade on devbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stdout_that_ends_before_a_frame_is_no_hello() {
+        let mut stdout = std::io::Cursor::new(Vec::new());
+        assert_eq!(read_hello("devbox", &mut stdout).await.unwrap(), None);
     }
 
     #[test]

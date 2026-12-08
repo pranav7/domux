@@ -108,6 +108,8 @@ enum Route {
     Hang(Vec<String>),
     /// Answers with this hello, and the link ends after it.
     Hello(LinkHello),
+    /// Sends these bytes, and the link stays open with nothing more read.
+    Frames(Vec<u8>),
 }
 
 /// A spawner for tests: no ssh runs. Each host does what the test said, and every attempt is
@@ -143,6 +145,11 @@ impl FakeLinkSpawner {
     /// `host` answers with `hello` and ends the link.
     pub fn answer_hello(&self, host: &str, hello: LinkHello) {
         self.set(host, Route::Hello(hello));
+    }
+
+    /// `host` sends `bytes` and then nothing more, and the link stays open.
+    pub fn answer_frames(&self, host: &str, bytes: Vec<u8>) {
+        self.set(host, Route::Frames(bytes));
     }
 
     /// Every attempt, in order: the host and whether the attempt was in the background.
@@ -205,6 +212,10 @@ impl LinkSpawner for FakeLinkSpawner {
             Some(Route::Hello(hello)) => {
                 let frame = encode(&FromRemote::Hello(hello)).map_err(std::io::Error::other)?;
                 Ok(ends(Box::pin(std::io::Cursor::new(frame)), None))
+            }
+            Some(Route::Frames(bytes)) => {
+                let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(bytes), Silent);
+                Ok(ends(Box::pin(reader), None))
             }
             None => Ok(ends(Box::pin(tokio::io::empty()), None)),
         }

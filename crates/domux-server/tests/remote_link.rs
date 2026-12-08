@@ -5,7 +5,7 @@
 use domux_core::api::{ErrorCode, RemoteInfo};
 use domux_core::config::Config;
 use domux_core::model::{Model, Project};
-use domux_core::remote::wire::{LinkHello, LINK_VERSION};
+use domux_core::remote::wire::{encode, FromRemote, LinkHello, LINK_VERSION};
 use domux_core::remote::{version_mismatch, LinkState};
 use domux_server::testing::Harness;
 use serde_json::json;
@@ -144,6 +144,36 @@ async fn remote_add_answers_once_the_copy_holds_the_remote_s_projects() {
     )
     .unwrap();
     assert_eq!(again.projects, info.projects);
+}
+
+/// A remote that sends a tree this build cannot read sends the next one only after a change, so
+/// a caller waiting for the first tree is refused rather than left waiting. The link stays up.
+#[tokio::test]
+async fn a_first_tree_that_cannot_be_read_refuses_the_connect_and_keeps_the_link() {
+    let mut local = harness().await;
+    let mut bytes = encode(&FromRemote::Hello(LinkHello::ours())).unwrap();
+    let body = b"not a tree";
+    bytes.extend_from_slice(&u32::try_from(body.len() + 1).unwrap().to_be_bytes());
+    bytes.push(FromRemote::TREE_KIND);
+    bytes.extend_from_slice(body);
+    local.links.answer_frames(HOST, bytes);
+    let sentence = "devbox sent its projects in a form this domux cannot read; run the same domux version on both machines";
+
+    // The harness gives up on a call that is not answered within 5 s.
+    let err = local
+        .api("remote.add", json!({"host": HOST}))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, sentence);
+    assert_eq!(remote_info(&mut local).await.state, LinkState::Live);
+    // A connect to the same link is refused at once, with the same sentence.
+    let err = local
+        .api("remote.connect", json!({"host": HOST}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, sentence);
 }
 
 #[tokio::test]

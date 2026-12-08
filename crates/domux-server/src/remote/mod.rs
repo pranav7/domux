@@ -66,8 +66,8 @@ pub struct LinkRuntime {
     pub child_task: Option<JoinHandle<()>>,
     /// The sequence number of the last call or seen sent on this link.
     pub seq: u64,
-    /// Whether the current attempt has sent its first tree since it went live.
-    pub copied: bool,
+    /// What the current attempt's first tree did for the callers waiting on it.
+    pub first_tree: FirstTree,
     /// Calls answered once the attempt is live and has sent its first tree, or with the reason
     /// it could not be reached.
     pub waiters: Vec<JobReply>,
@@ -85,7 +85,7 @@ impl LinkRuntime {
             tx: None,
             child_task: None,
             seq: 0,
-            copied: false,
+            first_tree: FirstTree::Waiting,
             waiters: Vec::new(),
         }
     }
@@ -172,6 +172,25 @@ pub fn knows_no_link(host: &str) -> String {
     format!(
         "{host} has a {PRODUCT_NAME} that does not know the link; run {BIN_NAME} remote add {host} to install {PRODUCT_NAME} {ours} there"
     )
+}
+
+/// The sentence that refuses a caller when a remote's first tree could not be read. The link
+/// stays up, and the next tree this build can read replaces the copy.
+pub fn unreadable_tree(host: &str) -> String {
+    format!(
+        "{host} sent its projects in a form this {PRODUCT_NAME} cannot read; run the same {PRODUCT_NAME} version on both machines"
+    )
+}
+
+/// What an attempt's first tree did for the callers waiting on the connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstTree {
+    /// No tree yet, so a caller waits for one.
+    Waiting,
+    /// A tree arrived, so the copy holds the remote's projects and a caller is answered at once.
+    Read,
+    /// The first tree could not be read, so a caller is refused with `unreadable_tree`.
+    Unreadable,
 }
 
 /// How one attempt ended, as the link task sees it.
@@ -386,6 +405,9 @@ async fn read_frames(
     let mut buf = vec![0u8; 64 * 1024];
     let mut opened = false;
     let mut first = true;
+    // Whether a tree has come since the hello, read or not. Only the first one that cannot be
+    // read is reported, because only the callers waiting on the connect need to hear of it.
+    let mut tree_came = false;
     loop {
         loop {
             let (kind, body) = match decoder.next_frame() {
@@ -406,6 +428,16 @@ async fn read_frames(
                     tracing::warn!(
                         "a tree from {host} could not be read, so the copy is kept: {e}"
                     );
+                    if opened && !tree_came {
+                        tree_came = true;
+                        let unreadable = CoreMsg::LinkTreeUnreadable {
+                            host: host.to_string(),
+                            attempt,
+                        };
+                        if core_tx.send(unreadable).await.is_err() {
+                            return None;
+                        }
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -414,6 +446,9 @@ async fn read_frames(
                     ))
                 }
             };
+            if matches!(msg, FromRemote::Tree(_)) {
+                tree_came = true;
+            }
             let to_core = match (opened, msg) {
                 (false, FromRemote::Hello(hello)) => {
                     if let Some(sentence) = version_mismatch(host, &hello) {
@@ -571,16 +606,22 @@ mod tests {
         );
     }
 
+    /// The first tree that does not read is reported, so the callers waiting on the connect
+    /// hear of it; one after a tree that read is only skipped.
     #[tokio::test]
     async fn a_tree_that_does_not_read_is_skipped_and_the_link_goes_on() {
         let good = Tree {
             through: 2,
             ..Tree::default()
         };
+        let bad = |stdout: &mut Vec<u8>| {
+            stdout.extend_from_slice(&3u32.to_be_bytes());
+            stdout.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
+        };
         let mut stdout = frame(&FromRemote::Hello(LinkHello::ours()));
-        stdout.extend_from_slice(&3u32.to_be_bytes());
-        stdout.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
+        bad(&mut stdout);
         stdout.extend(frame(&FromRemote::Tree(good.clone())));
+        bad(&mut stdout);
         let (transport, _far) = transport(stdout, "");
 
         let msgs = messages(transport).await;
@@ -589,10 +630,14 @@ mod tests {
             matches!(&msgs[0], CoreMsg::LinkOpened { hello, .. } if hello.link == LINK_VERSION)
         );
         assert!(
-            matches!(&msgs[1], CoreMsg::LinkIn { msg: FromRemote::Tree(tree), .. } if *tree == good),
+            matches!(&msgs[1], CoreMsg::LinkTreeUnreadable { host, attempt: 3 } if host == "devbox"),
+            "the first tree did not read, and the core heard of it"
+        );
+        assert!(
+            matches!(&msgs[2], CoreMsg::LinkIn { msg: FromRemote::Tree(tree), .. } if *tree == good),
             "the good tree after the bad one reached the core"
         );
-        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.len(), 4, "the second bad tree was only skipped");
         assert_eq!(ended(&msgs), None);
     }
 

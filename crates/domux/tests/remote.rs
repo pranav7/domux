@@ -6,6 +6,7 @@
 
 use domux_core::remote::install_line;
 use domux_core::remote::wire::{encode, Decoded, FromLocal, FromRemote, LinkDecoder, LinkHello};
+use domux_core::text::projects_phrase;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -236,11 +237,18 @@ echo "domux installed"
 
     /// Runs `domux` on the local machine with the fake's settings.
     async fn domux(&self, args: &[&str]) -> std::process::Output {
-        let env: Vec<(&str, &str)> = self
+        self.domux_with(args, &[]).await
+    }
+
+    /// `domux` on the local machine with `extra` added to the fake's settings, which the
+    /// local server does not see.
+    async fn domux_with(&self, args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
+        let mut env: Vec<(&str, &str)> = self
             .env
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        env.extend_from_slice(extra);
         self.local.run_with(args, &env).await
     }
 
@@ -268,14 +276,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// `1 project` or `3 projects`.
-fn projects(n: usize) -> String {
-    match n {
-        1 => "1 project".to_string(),
-        n => format!("{n} projects"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_add_records_a_remote_and_lists_it_live() {
     let r = Remotes::start(&[]).await;
@@ -286,14 +286,14 @@ async fn remote_add_records_a_remote_and_lists_it_live() {
     let n = r.remote_projects().await;
     assert!(n > 0, "the remote server holds its own project");
     assert!(
-        text(&added.stderr).contains(&format!("Added devbox: {}", projects(n))),
+        text(&added.stderr).contains(&format!("Added devbox: {}", projects_phrase(n))),
         "{}",
         text(&added.stderr)
     );
     let rows = r.domux(&["remote", "list"]).await;
     assert_eq!(
         text(&rows.stdout),
-        format!("devbox  live  {}\n", projects(n))
+        format!("devbox  live  {}\n", projects_phrase(n))
     );
     let listed = r.list().await;
     assert_eq!(listed.len(), 1, "{listed:?}");
@@ -454,6 +454,29 @@ async fn remote_add_on_a_recorded_host_connects_to_it() {
     assert_eq!(r.list().await.len(), 1);
 }
 
+/// The link runs the recorded command and nothing changes it, so a recorded host that now
+/// answers only to the other command is not connected with a command that no longer works.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_on_a_recorded_host_that_answers_to_another_command_says_to_add_it_again() {
+    let r = Remotes::start(&[]).await;
+    let first = r.domux(&["remote", "add", HOST]).await;
+    assert!(first.status.success(), "{}", text(&first.stderr));
+
+    let again = r
+        .domux_with(&["remote", "add", HOST], &[("FAKE_SSH_MISSING", "domux")])
+        .await;
+
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
+    assert_eq!(
+        text(&again.stderr),
+        "sh: domux: command not found\n\
+         devbox is recorded with domux, and ~/.local/bin/domux is the one that answers there now; \
+         run domux remote remove devbox and then domux remote add devbox\n"
+    );
+    let listed = r.list().await;
+    assert_eq!(listed[0]["command"], "domux", "the record is unchanged");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_connect_says_the_remote_is_live() {
     let r = Remotes::start(&[]).await;
@@ -484,7 +507,7 @@ async fn remote_list_shows_the_last_line_under_a_down_remote() {
     let stopped = r.remote.run(&["server", "stop"]).await;
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
 
-    let want = format!("devbox  down  {}\n  {SSH_REFUSED}\n", projects(n));
+    let want = format!("devbox  down  {}\n  {SSH_REFUSED}\n", projects_phrase(n));
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let rows = r.domux(&["remote", "list"]).await;
