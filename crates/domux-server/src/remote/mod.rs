@@ -276,13 +276,60 @@ async fn forward_lines(
 /// One line of ssh's as a toast shows it, or `None` for a blank one.
 fn clean_line(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
-    let line: String = text
+    let line: String = without_escapes(&text)
         .trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(LINE_LIMIT)
         .collect();
     (!line.is_empty()).then_some(line)
+}
+
+/// `text` with every escape sequence taken out whole: a CSI sequence up to its final byte, an
+/// OSC sequence up to its BEL or string terminator, and any other escape up to its final
+/// byte. A ProxyCommand that colours its output must not leave `[1m` in a
+/// toast.
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameter and intermediate bytes, then one final byte in @ to ~.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL, or ESC \\.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Any other escape: intermediate bytes, then one final byte.
+            Some(c) if (' '..='/').contains(&c) => {
+                for c in chars.by_ref() {
+                    if !(' '..='/').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Writes and reads frames until either side ends the link.
@@ -483,7 +530,9 @@ mod tests {
     #[tokio::test]
     async fn the_lines_ssh_prints_reach_the_core_trimmed_and_cut() {
         let long = "x".repeat(LINE_LIMIT + 50);
-        let stderr = format!("  Starting devbox\r\n\n   \nwaiting \u{1b}[1mnow\n{long}\n");
+        let stderr = format!(
+            "  Starting devbox\r\n\n   \nwaiting \u{1b}[1;32mnow\u{1b}[0m\n\u{1b}]0;title\u{7}ready \u{1b}]8;;https://x\u{1b}\\link\u{1b}(B\n{long}\n"
+        );
         let (transport, _far) = transport(Vec::new(), &stderr);
         let msgs = messages(transport).await;
         let lines: Vec<&str> = msgs
@@ -497,7 +546,8 @@ mod tests {
             lines,
             [
                 "Starting devbox",
-                "waiting [1mnow",
+                "waiting now",
+                "ready link",
                 "x".repeat(LINE_LIMIT).as_str()
             ]
         );

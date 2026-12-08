@@ -4,8 +4,7 @@
 
 use super::{ok, Ctx};
 use crate::remote::{Connect, Links};
-use domux_core::api::{Ack, ApiError, Event, RemoteAddParams, RemoteInfo, RemoteTargetParams};
-use domux_core::ids::{ClientId, TabId};
+use domux_core::api::{Ack, ApiError, RemoteAddParams, RemoteInfo, RemoteTargetParams};
 use domux_core::model::remote::not_a_remote;
 use domux_core::model::Model;
 use domux_core::remote::DEFAULT_COMMAND;
@@ -73,7 +72,8 @@ pub fn remove(ctx: &mut Ctx, p: RemoteTargetParams) -> Result<Value, ApiError> {
         &ApiError::not_found(format!("{} was removed", p.host)),
     ));
     ctx.events.extend(events);
-    ctx.events.extend(reseat_clients(ctx.model));
+    ctx.events
+        .extend(super::project::reseat_stranded_clients(ctx.model));
     ctx.pending_kills.extend(panes);
     ctx.view_dirty = true;
     ok(Ack { ok: true })
@@ -89,43 +89,4 @@ fn connect_in_the_foreground(ctx: &mut Ctx, host: String) -> Result<Value, ApiEr
     });
     ctx.defer_reply = true;
     ok(Ack { ok: true })
-}
-
-/// Moves every client off what a remote's copy no longer holds. A client whose workspace went
-/// moves as `project.remove` moves one. A client whose tab went from a workspace that stands
-/// moves to that workspace's remembered tab or its first, and to the first tab anywhere when
-/// the workspace has none.
-pub fn reseat_clients(model: &mut Model) -> Vec<Event> {
-    let mut events = super::project::reseat_stranded_clients(model);
-    let landing = model
-        .projects
-        .iter()
-        .flat_map(|p| p.workspaces.iter())
-        .flat_map(|w| w.tabs.first())
-        .map(|t| t.id.clone())
-        .next();
-    let moves: Vec<(ClientId, TabId)> = model
-        .clients
-        .iter()
-        .filter(|view| model.tab(&view.tab).is_none())
-        .filter_map(|view| {
-            let ws = model.workspace(&view.workspace);
-            let tab = ws
-                .and_then(|w| {
-                    w.last_tab
-                        .clone()
-                        .filter(|t| w.tabs.iter().any(|x| &x.id == t))
-                        .or_else(|| w.tabs.first().map(|t| t.id.clone()))
-                })
-                .or_else(|| landing.clone())?;
-            Some((view.id.clone(), tab))
-        })
-        .collect();
-    for (client, tab) in moves {
-        match model.select_tab(&client, &tab) {
-            Ok(more) => events.extend(more),
-            Err(e) => tracing::error!("could not seat client {client} on tab {tab}: {}", e.message),
-        }
-    }
-    events
 }

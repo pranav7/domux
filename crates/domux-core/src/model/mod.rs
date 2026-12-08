@@ -637,6 +637,16 @@ impl Model {
             .map(|w| w.id.clone())
     }
 
+    /// `last_workspace` names a workspace the model holds, or the first one when it named one
+    /// that went.
+    pub(crate) fn reseat_last_workspace(&mut self) {
+        if let Some(ws) = &self.last_workspace {
+            if self.workspace(ws).is_none() {
+                self.last_workspace = self.first_workspace();
+            }
+        }
+    }
+
     pub fn workspace(&self, id: &WorkspaceId) -> Option<&Workspace> {
         self.projects
             .iter()
@@ -1509,13 +1519,7 @@ impl Model {
             doomed.extend(Self::ids_under_workspace(w));
         }
         self.projects.retain(|p| &p.id != id);
-        if self
-            .last_workspace
-            .as_ref()
-            .is_some_and(|w| gone.contains(w))
-        {
-            self.last_workspace = self.first_workspace();
-        }
+        self.reseat_last_workspace();
         for doomed_id in doomed {
             self.retire(doomed_id);
         }

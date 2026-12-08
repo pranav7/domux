@@ -335,6 +335,10 @@ fn remove_all(ctx: &mut Ctx, yes: bool) -> Result<Value, ApiError> {
 /// on the workspace the client is in, which is what the box shows when nobody has moved the
 /// cursor (domain model, section 3.3).
 ///
+/// A tree from a remote can also take a tab from a workspace that stands (decision 0069). A
+/// client on such a tab moves to that workspace's remembered tab, or its first, and to the
+/// first tab anywhere when the workspace has none.
+///
 /// Over the model rather than over a `Ctx`, because `workspace.delete` strands a client the
 /// same way and answers from the core's `Deleted` arm, where there is no `Ctx`. One rule,
 /// one implementation.
@@ -365,17 +369,25 @@ pub fn reseat_stranded_clients(
         .flat_map(|w| w.tabs.first())
         .map(|t| t.id.clone())
         .next();
-    let Some(tab) = landing else {
-        return Vec::new();
-    };
-    let stranded: Vec<domux_core::ids::ClientId> = model
+    let stranded: Vec<(domux_core::ids::ClientId, domux_core::ids::TabId)> = model
         .clients
         .iter()
-        .filter(|view| model.workspace(&view.workspace).is_none())
-        .map(|view| view.id.clone())
+        .filter(|view| model.tab(&view.tab).is_none())
+        .filter_map(|view| {
+            let tab = model
+                .workspace(&view.workspace)
+                .and_then(|w| {
+                    w.last_tab
+                        .clone()
+                        .filter(|t| w.tabs.iter().any(|x| &x.id == t))
+                        .or_else(|| w.tabs.first().map(|t| t.id.clone()))
+                })
+                .or_else(|| landing.clone())?;
+            Some((view.id.clone(), tab))
+        })
         .collect();
     let mut events = Vec::new();
-    for client in stranded {
+    for (client, tab) in stranded {
         match model.select_tab(&client, &tab) {
             Ok(more) => events.extend(more),
             Err(e) => tracing::error!("could not seat client {client} on tab {tab}: {}", e.message),

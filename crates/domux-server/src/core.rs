@@ -1371,9 +1371,13 @@ impl Core {
         let ending = self.links.drop_all(&ApiError::unavailable(
             "the server is upgrading; try again once it has",
         ));
-        for task in ending {
-            let _ = tokio::time::timeout(WRITER_WAIT, task).await;
-        }
+        // The tasks run side by side, so this is one wait for all of them.
+        let _ = tokio::time::timeout(WRITER_WAIT, async {
+            for task in ending {
+                let _ = task.await;
+            }
+        })
+        .await;
         if let Some(acceptor) = &self.acceptor {
             let deadline = Instant::now() + WRITER_WAIT;
             while acceptor
@@ -2163,7 +2167,9 @@ impl Core {
         if let Some(tx) = reply {
             let _ = tx.send(Response::err(
                 id,
-                ApiError::internal("the handler deferred its answer and queued no job"),
+                ApiError::internal(
+                    "the handler deferred its answer and queued neither a job nor a connect",
+                ),
             ));
         }
     }
@@ -2549,7 +2555,7 @@ impl Core {
         }
         self.pending_events.extend(applied.events);
         if applied.changed {
-            let moved = api::remote::reseat_clients(&mut self.model);
+            let moved = api::project::reseat_stranded_clients(&mut self.model);
             self.pending_events.extend(moved);
             self.view_dirty = true;
         }

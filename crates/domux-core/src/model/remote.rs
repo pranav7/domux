@@ -235,16 +235,6 @@ impl Model {
             .collect()
     }
 
-    /// `last_workspace` names a workspace the model holds, or the first one when it named one
-    /// that went.
-    pub(crate) fn reseat_last_workspace(&mut self) {
-        if let Some(ws) = &self.last_workspace {
-            if self.workspace(ws).is_none() {
-                self.last_workspace = self.first_workspace();
-            }
-        }
-    }
-
     /// Swaps the copy of `host` for what `tree` says. Every id is checked and given its local
     /// id before anything changes, so a tree that is refused leaves the copy as it was.
     pub fn apply_tree(&mut self, host: &str, tree: &Tree) -> Result<TreeApplied, ApiError> {
