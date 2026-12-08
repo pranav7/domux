@@ -65,7 +65,7 @@ fn a_screen_fed_to_a_fresh_emulator_draws_the_same_grid() {
     e.feed(b"\x1b[38;2;10;200;30;48;2;1;2;3mtrue\x1b[0m \x1b[4m\x1b[58;2;250;0;0munder\x1b[0m\r\n");
     // A soft wrap: 40 characters in 30 columns.
     e.feed(b"0123456789012345678901234567890123456789\r\n");
-    e.feed(b"after the wrap\r\n");
+    e.feed(b"\x1b]8;;https://example.com/x\x1b\\after\x1b]8;;\x1b\\ the wrap\r\n");
     // A cell with only a background survives at the end of a row.
     e.feed(b"end\x1b[44m   \x1b[0m");
     e.feed(b"\x1b[4;8H");
@@ -76,6 +76,16 @@ fn a_screen_fed_to_a_fresh_emulator_draws_the_same_grid() {
     assert_eq!(back.logical_line(1), (1, 2));
     assert_eq!(back.logical_line(1), e.logical_line(1));
     assert_eq!(back.logical_line(3), (3, 3));
+    // The text under an OSC 8 link crosses and the link does not: this Ghostty's VT formatter
+    // writes hyperlinks for HTML only. When a bump makes this fail, the link crosses, and the
+    // doc comment on `encode_screen` stops listing it.
+    let on_link = ScrollbackPos { row: 3, col: 1 };
+    assert_eq!(row_text(&grid(&mut back), 3), "after the wrap");
+    assert_eq!(
+        e.hyperlink_at(on_link).as_deref(),
+        Some("https://example.com/x")
+    );
+    assert_eq!(back.hyperlink_at(on_link), None);
 }
 
 #[test]
@@ -167,4 +177,45 @@ fn a_screen_carries_the_scrollback() {
         back.text_in_range(start, end).as_deref().map(str::trim_end),
         Some("line 5")
     );
+}
+
+#[test]
+fn a_screen_keeps_its_rows_with_a_scrolling_region_set() {
+    let size = Size { cols: 20, rows: 6 };
+    let mut e = fresh(size);
+    // The region is set after the text, and the cursor is moved inside it, with blank rows
+    // below the last line of text.
+    for n in 0..30 {
+        e.feed(format!("line {n}\r\n").as_bytes());
+    }
+    e.feed(b"\x1b[1;5r\x1b[3;5H");
+    let mut back = replayed(&e, size);
+    assert_eq!(back.scrollback_len(), e.scrollback_len());
+    assert_eq!(grid(&mut back), grid(&mut e), "every cell");
+    assert_eq!(back.cursor(), e.cursor());
+    // The region crossed: a line feed at its bottom row scrolls only inside it.
+    for screen in [&mut e, &mut back] {
+        screen.feed(b"\x1b[5;1H\nmore");
+    }
+    assert_eq!(
+        grid(&mut back),
+        grid(&mut e),
+        "after a scroll inside the region"
+    );
+}
+
+#[test]
+fn a_screen_keeps_a_wrapped_line_when_the_program_turned_autowrap_off() {
+    let size = Size { cols: 30, rows: 6 };
+    let mut e = fresh(size);
+    e.feed(b"0123456789012345678901234567890123456789\r\nnext");
+    e.feed(b"\x1b[?7l");
+    let mut back = replayed(&e, size);
+    assert_eq!(grid(&mut back), grid(&mut e), "every cell");
+    assert_eq!(back.cursor(), e.cursor());
+    // Autowrap is still off on the receiver: a long line overwrites the last column.
+    for screen in [&mut e, &mut back] {
+        screen.feed(b"\r\n0123456789012345678901234567890123456789");
+    }
+    assert_eq!(grid(&mut back), grid(&mut e), "after more text");
 }

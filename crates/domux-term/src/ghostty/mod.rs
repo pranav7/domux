@@ -27,6 +27,7 @@ const MODE_APP_CURSOR: ffi::GhosttyMode = mode(1, false);
 const MODE_FOCUS_EVENT: ffi::GhosttyMode = mode(1004, false);
 const MODE_BRACKETED_PASTE: ffi::GhosttyMode = mode(2004, false);
 const MODE_ALTERNATE_SCROLL: ffi::GhosttyMode = mode(1007, false);
+const MODE_WRAPAROUND: ffi::GhosttyMode = mode(7, false);
 
 /// State the C callbacks write into. Lives in a Box so its address is stable.
 struct Callbacks {
@@ -227,11 +228,13 @@ impl GhosttyEmulator {
         // The formatter leaves out the blank rows below the last row with content. A screen
         // taller than the output would then land that row on the bottom row, so the rows
         // below it are written as line feeds: each scrolls one row up into the history, which
-        // puts the content where it was. The line feeds go before the screen extras (cursor
-        // position, style) so those still apply last.
+        // puts the content where it was. The line feeds go before everything the formatter
+        // writes after the content (scrolling region, cursor position, style, working
+        // directory), so those still apply last: a scrolling region would move the cursor and
+        // scroll inside itself.
         let content = self.format_screen(false)?;
         if !whole.starts_with(&content) {
-            return Err("the screen extras do not follow the screen's content".into());
+            return Err("what follows the screen's content does not start with it".into());
         }
         let extras = &whole[content.len()..];
         let mut out = content;
@@ -241,34 +244,39 @@ impl GhosttyEmulator {
         Ok(out)
     }
 
-    /// One run of the VT formatter over the active screen: `extras` says whether the screen
-    /// extras (cursor position, style, hyperlink, protection, keyboard flags, charsets) follow
-    /// the content.
-    fn format_screen(&self, extras: bool) -> Result<Vec<u8>, String> {
+    /// One run of the VT formatter over the active screen: `tail` says whether what the
+    /// formatter writes after the content follows it (scrolling region, keyboard modes,
+    /// working directory, cursor position, style, hyperlink, protection, charsets). The modes
+    /// and tab stops come before the content and are always there.
+    ///
+    /// Soft-wrapped rows are written as one line, which the receiver wraps again, but only
+    /// while autowrap is on: with it off, the receiver would overwrite the last column
+    /// instead, so each row is written on its own.
+    fn format_screen(&self, tail: bool) -> Result<Vec<u8>, String> {
         fn sized<T>() -> usize {
             std::mem::size_of::<T>()
         }
         let options = ffi::GhosttyFormatterTerminalOptions {
             size: sized::<ffi::GhosttyFormatterTerminalOptions>(),
             emit: ffi::GhosttyFormatterFormat_GHOSTTY_FORMATTER_FORMAT_VT,
-            unwrap: true,
+            unwrap: self.mode_enabled(MODE_WRAPAROUND),
             trim: false,
             extra: ffi::GhosttyFormatterTerminalExtra {
                 size: sized::<ffi::GhosttyFormatterTerminalExtra>(),
                 palette: false,
                 modes: true,
-                scrolling_region: true,
+                scrolling_region: tail,
                 tabstops: true,
-                pwd: true,
-                keyboard: true,
+                pwd: tail,
+                keyboard: tail,
                 screen: ffi::GhosttyFormatterScreenExtra {
                     size: sized::<ffi::GhosttyFormatterScreenExtra>(),
-                    cursor: extras,
-                    style: extras,
-                    hyperlink: extras,
-                    protection: extras,
-                    kitty_keyboard: extras,
-                    charsets: extras,
+                    cursor: tail,
+                    style: tail,
+                    hyperlink: tail,
+                    protection: tail,
+                    kitty_keyboard: tail,
+                    charsets: tail,
                 },
             },
             selection: ptr::null(),
