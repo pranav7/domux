@@ -1736,6 +1736,9 @@ impl Core {
         if self.config.themes.reads_terminal(hello.desktop) {
             let _ = tx.try_send(ServerMsg::FollowColors(true));
         }
+        // The newest client's terminal is the one a program on a remote is most likely shown
+        // on, so its colours answer that program's colour query from now on.
+        self.colours_to_links(&hello.caps.colors);
         self.clients.insert(
             id.clone(),
             ClientConn::new(id.clone(), tx, hello.caps, hello.cols, hello.rows),
@@ -1773,6 +1776,7 @@ impl Core {
             if let Some(conn) = self.clients.get_mut(&client) {
                 conn.caps.colors = colors.clone();
             }
+            self.colours_to_links(&colors);
             self.model.set_client_colors(&client, colors);
             self.view_dirty = true;
             return;
@@ -2648,6 +2652,23 @@ impl Core {
             ));
         }
         self.view_dirty = true;
+    }
+
+    /// Tells every live link the colours a client's terminal answered with, so a program on a
+    /// remote that asks for them gets this machine's (decision 0069). A client whose terminal
+    /// has not answered yet has nothing to say.
+    fn colours_to_links(&self, colours: &domux_core::theme::TerminalColors) {
+        if *colours == domux_core::theme::TerminalColors::default() {
+            return;
+        }
+        for runtime in self.links.runtimes.values() {
+            if runtime.state != LinkState::Live {
+                continue;
+            }
+            if let Some(tx) = &runtime.tx {
+                let _ = tx.try_send(FromLocal::Colours(colours.clone()));
+            }
+        }
     }
 
     /// A message from a live link.
@@ -8608,6 +8629,55 @@ mod tests {
     /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
     /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
     /// pane of this machine.
+    /// A program on a remote that asks for the terminal's colours gets the colours of the
+    /// terminal here, so every live link is told them again when a client attaches with them and
+    /// when a client's terminal answers with new ones. A client with no answers says nothing.
+    #[test]
+    fn the_links_are_told_the_colours_when_a_client_attaches_and_when_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+        let (tx, mut rx) = mpsc::channel(64);
+        core.links.runtime("devbox").tx = Some(tx);
+        let colours = |r| domux_core::theme::TerminalColors {
+            bg: Some(domux_term::Rgb { r, g: 2, b: 3 }),
+            ..Default::default()
+        };
+        let colours_sent = |rx: &mut mpsc::Receiver<FromLocal>| -> Vec<_> {
+            sent(rx)
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    FromLocal::Colours(c) => Some(c),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let quiet = attached(&mut core);
+        assert!(colours_sent(&mut rx).is_empty(), "a client with no answers");
+
+        let (client_tx, _client_rx) = mpsc::channel(8);
+        let caps = domux_core::proto::Capabilities {
+            colors: colours(1),
+            ..Default::default()
+        };
+        core.attach(
+            domux_core::proto::Hello {
+                version: domux_core::VERSION.into(),
+                protocol: domux_core::proto::PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                caps,
+                desktop: Default::default(),
+            },
+            client_tx,
+        )
+        .expect("attach");
+        assert_eq!(colours_sent(&mut rx), [colours(1)]);
+
+        core.client_input(quiet, ClientMsg::Colors(colours(9)));
+        assert_eq!(colours_sent(&mut rx), [colours(9)]);
+    }
+
     /// A field the caller left out is not sent as `null`: an older remote whose params deny a
     /// field this build added would refuse the call over it.
     #[test]
