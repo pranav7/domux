@@ -11,8 +11,37 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-08
+
+Remotes over ssh, clipboard from panes, fixes
+
+```sh
+curl -fsSL https://domux.dev/install.sh | sh
+```
+
+After upgrading, run `domux server upgrade`: every pane keeps running, and until you do, a
+server and a client from different versions refuse each other. To use a remote, install this
+version on both machines.
+
 ### Added
 
+- Remotes. `domux remote add <host>` connects to the domux server on another machine through your
+  own `ssh` and `~/.ssh/config`, and that machine's projects, workspaces, tabs, panes and agents
+  show up in your Navigator, switcher, agents overlay and `domux peek`. A remote project is marked
+  with a globe and the host after its name. Its panes are drawn here, so scrollback, selection,
+  links and copy mode work as in your own panes, and splits, new tabs, closing, focus and zoom run
+  on the remote. If the remote has no domux, or one too old, `remote add` offers to install this
+  version there, and installs nothing unless you say yes. `domux remote list`, `domux remote
+  connect` and `domux remote remove` do the rest. See `docs/remote.md`.
+- A dropped link dims the remote's rows and panes and says what `ssh` printed last. domux tries
+  again in the background, from 2 seconds up to 2 minutes, with `DOMUX_BACKGROUND_RECONNECT=1` set
+  so a ProxyCommand can choose not to start a stopped machine. Selecting a dimmed row connects at
+  once.
+- `domux server status --json` prints the server's information, with `last_input_at`: when a
+  key, paste or mouse report last reached a pane, from a client or a remote.
+- A program in a pane can write your clipboard with OSC 52, including a program in an ssh session
+  or in a remote's pane. The write goes to the screen that shows the pane, and only by OSC 52, so
+  your terminal still decides whether programs may write the clipboard.
 - The Navigator numbers the first nine agents, and cmd and a number (`D-1` to `D-9`) opens that
   agent.
 - `domux install ghostty` hands cmd and a number from Ghostty's tabs to domux. It shows the lines
@@ -268,7 +297,8 @@ branch; `domux import v1` reads what it saved.
 - Release builds for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64), and a curl
   installer that verifies the checksum and sets up the hooks.
 
-[Unreleased]: https://github.com/pranav7/domux/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/pranav7/domux/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/pranav7/domux/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/pranav7/domux/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/pranav7/domux/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/pranav7/domux/compare/v0.1.0...v0.1.1
