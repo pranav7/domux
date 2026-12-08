@@ -5,6 +5,7 @@ use crate::ids::{AgentId, ClientId, PaneId, ProjectId, TabId, WorkspaceId};
 use crate::keymap::Action;
 use crate::model::{AgentKind, AgentSource, AgentState, Direction, Focus, RegionKind, SwapDir};
 use crate::names::BIN_NAME;
+use crate::remote::LinkState;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -217,6 +218,16 @@ pub enum Event {
     StayAwakeChanged { on: bool },
     #[serde(rename = "agent.unseen_changed")]
     AgentUnseenChanged { agent: AgentId, unseen: bool },
+    // The remote events of decision 0069. `remote` is the host.
+    #[serde(rename = "remote.added")]
+    RemoteAdded { remote: String },
+    #[serde(rename = "remote.removed")]
+    RemoteRemoved { remote: String },
+    /// A tree from the remote changed the copy. Sent once per tree, not once per object.
+    #[serde(rename = "remote.updated")]
+    RemoteUpdated { remote: String },
+    #[serde(rename = "remote.state")]
+    RemoteState { remote: String, state: LinkState },
 }
 
 /// Builds `Event::NAMES` and `Event::name` from one list, so a variant cannot exist
@@ -271,6 +282,10 @@ event_names! {
     Event::AgentExited { .. } => "agent.exited",
     Event::AgentUnseenChanged { .. } => "agent.unseen_changed",
     Event::StayAwakeChanged { .. } => "stay_awake.changed",
+    Event::RemoteAdded { .. } => "remote.added",
+    Event::RemoteRemoved { .. } => "remote.removed",
+    Event::RemoteUpdated { .. } => "remote.updated",
+    Event::RemoteState { .. } => "remote.state",
 }
 
 impl Event {
@@ -1102,6 +1117,9 @@ pub struct ProjectInfo {
     pub kind: String,
     pub default_branch: Option<String>,
     pub workspaces: usize,
+    /// The host of the remote the project is on, absent for a project on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// `adopted` lists the handles of the worktrees `project.add` found on disk, so the CLI's
@@ -2006,6 +2024,19 @@ mod tests {
                 unseen: true,
             },
             Event::StayAwakeChanged { on: true },
+            Event::RemoteAdded {
+                remote: "devbox".into(),
+            },
+            Event::RemoteRemoved {
+                remote: "devbox".into(),
+            },
+            Event::RemoteUpdated {
+                remote: "devbox".into(),
+            },
+            Event::RemoteState {
+                remote: "devbox".into(),
+                state: LinkState::Live,
+            },
         ];
         assert_eq!(
             samples.len(),
@@ -2138,6 +2169,7 @@ mod tests {
             kind: "git".into(),
             default_branch: Some("main".into()),
             workspaces: 2,
+            remote: None,
         };
         assert_eq!(
             serde_json::to_string(&project).unwrap(),

@@ -64,6 +64,16 @@ pub fn scope_lives(key: &FactKey, model: &Model) -> bool {
     }
 }
 
+/// True when the key is about an object of a remote's copy.
+fn scope_is_remote(key: &FactKey, model: &Model) -> bool {
+    match &key.scope {
+        FactScope::Workspace(id) => model.remote_of_workspace(id).is_some(),
+        FactScope::Project(id) => model.remote_of_project(id).is_some(),
+        FactScope::Agent(id) => model.remote_of_agent(id).is_some(),
+        FactScope::Server => false,
+    }
+}
+
 /// The providers a real server runs. One list, in one file, so adding a provider is one
 /// edit and no call site changes. The branch provider goes first because the pull request
 /// provider reads its answer off the target rather than running git again.
@@ -235,11 +245,14 @@ impl FactRegistry {
     /// request seen an hour ago would be drawn exactly like one seen a second ago (principle
     /// 4). The provider whose answer stopped arriving is the case this covers: one that
     /// answers, even with an error, clears or replaces its fact by itself.
-    pub fn expire(&mut self, now: DateTime<Local>) -> Vec<FactKey> {
+    ///
+    /// A fact about a remote's copy is kept whatever its age: this machine did not observe it,
+    /// and the remote's next tree replaces or removes it (decision 0069).
+    pub fn expire(&mut self, model: &Model, now: DateTime<Local>) -> Vec<FactKey> {
         let stale: Vec<FactKey> = self
             .facts
             .iter()
-            .filter(|(_, f)| !is_fresh_at(f, now))
+            .filter(|(k, f)| !is_fresh_at(f, now) && !scope_is_remote(k, model))
             .map(|(k, _)| k.clone())
             .collect();
         for key in &stale {
@@ -374,7 +387,8 @@ fn targets(
         }];
     }
     let mut out = Vec::new();
-    for project in &model.projects {
+    // A remote project's facts come in the remote's tree, and its paths are the remote's.
+    for project in model.projects.iter().filter(|p| p.remote.is_none()) {
         let default_branch = match &project.kind {
             domux_core::model::ProjectKind::Git { default_branch } => Some(default_branch.clone()),
             // A plain folder has no branch and no pull request.
@@ -431,6 +445,7 @@ fn agent_targets(
     model
         .agents
         .iter()
+        .filter(|a| a.remote.is_none())
         .filter_map(|a| {
             let project = model.project_of_workspace(&a.workspace)?;
             let w = model.workspace(&a.workspace)?;
@@ -992,10 +1007,10 @@ mod tests {
         let key = FactKey::workspace(&w, FACT_PR);
         let mut r = FactRegistry::new();
         r.set(key.clone(), Some(a_pull_request()));
-        assert!(r.expire(at(5)).is_empty(), "inside its ten minutes");
+        assert!(r.expire(&m, at(5)).is_empty(), "inside its ten minutes");
         assert!(r.get(&key).is_some());
         assert_eq!(
-            r.expire(at(20)),
+            r.expire(&m, at(20)),
             vec![key.clone()],
             "the sweep says what it dropped, so the screen can be told"
         );
@@ -1004,6 +1019,31 @@ mod tests {
             None,
             "an hour old open pull request is not handed back as if it had just arrived"
         );
+    }
+
+    /// A remote's copy has its facts from the remote's tree, so the age this machine reads on
+    /// them says nothing: the next tree replaces or removes them.
+    #[test]
+    fn a_fact_about_a_remote_s_copy_outlives_its_time_to_live() {
+        let mut m = model_with_two_workspaces();
+        m.add_remote("devbox", "domux").unwrap();
+        let tree = serde_json::from_value(serde_json::json!({
+            "projects": [{"id": "pr_0001", "workspaces": [{"id": "w_0001", "handle": "main"}]}],
+        }))
+        .unwrap();
+        m.apply_tree("devbox", &tree).unwrap();
+        let copy = WorkspaceId(m.remote("devbox").unwrap().ids["w_0001"].clone());
+        let here = m.projects[0].workspaces[0].id.clone();
+        let mut r = FactRegistry::new();
+        r.set(FactKey::workspace(&copy, FACT_PR), Some(a_pull_request()));
+        r.set(FactKey::workspace(&here, FACT_PR), Some(a_pull_request()));
+
+        assert_eq!(
+            r.expire(&m, at(20)),
+            vec![FactKey::workspace(&here, FACT_PR)],
+            "only the local workspace's pull request is dropped"
+        );
+        assert!(r.get(&FactKey::workspace(&copy, FACT_PR)).is_some());
     }
 
     #[test]
@@ -1025,7 +1065,7 @@ mod tests {
             )),
         );
         assert_eq!(
-            r.expire(at(5)).len(),
+            r.expire(&m, at(5)).len(),
             2,
             "an unknown age is not a fresh one, on the read path as on the load path"
         );

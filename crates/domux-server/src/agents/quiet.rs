@@ -38,6 +38,8 @@ pub fn poll(model: &mut Model, now: SystemTime) -> Vec<Event> {
     let quiet: Vec<AgentId> = model
         .agents
         .iter()
+        // A remote's record goes quiet on the remote, whose tree says so (decision 0069).
+        .filter(|a| a.remote.is_none())
         .filter(|a| matches!(a.state, AgentState::Working | AgentState::Compacting))
         .filter(|a| {
             a.transcript_path

@@ -163,6 +163,7 @@ mod tests {
             name: "proj".into(),
             root: "/p".into(),
             kind: ProjectKind::Folder,
+            remote: None,
             workspaces: vec![
                 workspace(WorkspaceHandle::Main, "w_main", None),
                 workspace(WorkspaceHandle::Slot(1), "w_1", name),

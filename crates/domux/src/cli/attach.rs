@@ -837,6 +837,7 @@ mod tests {
             kind: kind.into(),
             default_branch: None,
             workspaces: 1,
+            remote: None,
         };
         let workspace = |project: &str, path: &str| WorkspaceInfo {
             id: WorkspaceId("w_0001".into()),

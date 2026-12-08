@@ -659,7 +659,8 @@ impl Core {
         match handoff {
             Some((handoff, dir)) => core.take_over(handoff, &dir),
             None => {
-                for pane in core.model.all_pane_ids() {
+                // A remote pane's program runs on the remote, so nothing starts here for it.
+                for pane in core.model.local_pane_ids() {
                     core.spawn_pane(&pane, Size { cols: 80, rows: 24 });
                 }
             }
@@ -790,11 +791,13 @@ impl Core {
         // writer is the persistence task and `publish_events` does not run until the batch
         // loop, after this returns.
         let mut kept = false;
+        // A remote project's paths are on the remote, so this machine's disk says nothing
+        // about them (decision 0069).
         let gone_projects: Vec<_> = self
             .model
             .projects
             .iter()
-            .filter(|p| is_missing(&p.root))
+            .filter(|p| p.remote.is_none() && is_missing(&p.root))
             .map(|p| (p.id.clone(), p.name.clone(), p.root.clone()))
             .collect();
         if !gone_projects.is_empty() {
@@ -815,6 +818,7 @@ impl Core {
             .model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| is_missing(&w.path))
             .map(|w| (w.id.clone(), w.display_name(), w.path.clone()))
@@ -832,11 +836,14 @@ impl Core {
         notes
     }
 
+    /// A remote workspace is left as the remote has it: a tab made here would be one the remote
+    /// does not hold (decision 0069).
     fn ensure_every_workspace_has_a_tab(&mut self) {
         let empty: Vec<(domux_core::ids::WorkspaceId, PathBuf)> = self
             .model
             .projects
             .iter()
+            .filter(|p| p.remote.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| w.tabs.is_empty())
             .map(|w| (w.id.clone(), w.path.clone()))
@@ -994,7 +1001,7 @@ impl Core {
             .map(|p| (p.pane.clone(), p))
             .collect();
         let mut lost = 0;
-        for pane in self.model.all_pane_ids() {
+        for pane in self.model.local_pane_ids() {
             match handed.remove(&pane) {
                 Some(h) => {
                     if !self.adopt_pane(&pane, &h, dir) {
@@ -3125,6 +3132,11 @@ impl Core {
         let mut changed = false;
         let mut seen: Vec<PaneProcess> = Vec::with_capacity(self.panes.len());
         for (id, pane) in &self.panes {
+            // A remote pane's process is on the remote, and its facts come in the tree
+            // (decision 0069).
+            if self.model.remote_of_pane(id).is_some() {
+                continue;
+            }
             let (facts, foreground) = self.observe_pane(pane);
             if let Some(current) = self.model.pane(id) {
                 if (facts.command.is_some() && facts.command != current.command)
@@ -3231,7 +3243,7 @@ impl Core {
         // What domux observed an hour ago is not what is true now. A fact past its time to
         // live goes, and the screen is told, rather than an old pull request state being
         // drawn like a current one.
-        for key in self.facts.expire(now) {
+        for key in self.facts.expire(&self.model, now) {
             self.pending_events.push(Event::FactUpdated {
                 key,
                 present: false,
@@ -3516,6 +3528,7 @@ impl Core {
                     | Event::ClientDetached { .. }
                     | Event::ServerStarted { .. }
                     | Event::TabSelected { .. }
+                    | Event::RemoteState { .. }
             )
         });
         self.subscribers.retain(|(filter, tx)| {
@@ -4219,6 +4232,21 @@ mod tests {
         providers: Vec<Arc<dyn crate::facts::FactProvider>>,
         state_file: &Path,
     ) -> (Core, mpsc::Receiver<CoreMsg>) {
+        core_from(
+            dir,
+            providers,
+            state_file,
+            Arc::new(FakeInspector::default()),
+        )
+    }
+
+    /// The same, with an inspector the test holds, for a test about what the tick reads.
+    fn core_from(
+        dir: &Path,
+        providers: Vec<Arc<dyn crate::facts::FactProvider>>,
+        state_file: &Path,
+        inspector: Arc<FakeInspector>,
+    ) -> (Core, mpsc::Receiver<CoreMsg>) {
         let project = dir.join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let (core_tx, core_rx) = mpsc::channel(8);
@@ -4233,7 +4261,7 @@ mod tests {
             handoff: None,
             deps: CoreDeps {
                 spawner: Arc::new(FakeSpawner::default()),
-                inspector: Arc::new(FakeInspector::default()),
+                inspector,
                 clock: Arc::new(FixedClock::at("2026-09-04T14:32:00")),
                 opener: Arc::new(crate::testing::RecordingOpener::default()),
                 runner: Arc::new(crate::command::FakeRunner::default()),
@@ -6381,6 +6409,82 @@ mod tests {
     }
 
     /// A core and the pane its implicit workspace starts with, for a hook to report from.
+    /// The tick asks nothing about a remote's copy: the inspector's answer for a pane is about a
+    /// local process, and the copy's facts and records come in the remote's tree (decision
+    /// 0069). The copy's pane has a runtime here, as a remote pane has once a link watches it,
+    /// and the inspector puts an agent in front of every pane, so a tick that walked the copy
+    /// would write that agent's name over the tree's command and bind a local process to the
+    /// remote's record. The record's transcript is eleven minutes still, so a quiet check that
+    /// read it would take the row to `unknown`.
+    #[test]
+    fn the_tick_leaves_a_remote_record_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let inspector = Arc::new(FakeInspector::default());
+        let (mut core, _rx) = core_from(
+            dir.path(),
+            Vec::new(),
+            &dir.path().join("missing.json"),
+            inspector.clone(),
+        );
+        core.model.add_remote("devbox", "domux").unwrap();
+        let tree = serde_json::from_value(serde_json::json!({
+            "projects": [{
+                "id": "pr_0001", "name": "api", "root": "/home/me/api",
+                "workspaces": [{
+                    "id": "w_0001", "handle": "main", "path": "/home/me/api",
+                    "tabs": [{
+                        "id": "t_0001",
+                        "layout": {"node": "leaf", "kind": "terminal", "id": "p_0001", "cwd": "/home/me/api"},
+                        "focused": "p_0001",
+                        "panes": [{"id": "p_0001", "command": "nvim"}],
+                    }],
+                }],
+            }],
+            "agents": [{"id": "a_0001", "kind": "claude", "state": "working", "workspace": "w_0001", "pane": "p_0001"}],
+        }))
+        .unwrap();
+        core.model.apply_tree("devbox", &tree).unwrap();
+        let ids = core.model.remote("devbox").unwrap().ids.clone();
+        let (pane, agent) = (
+            PaneId(ids["p_0001"].clone()),
+            AgentId(ids["a_0001"].clone()),
+        );
+        core.spawn_pane(&pane, Size { cols: 80, rows: 24 });
+        inspector.set(
+            Some(crate::process::ForegroundProcess {
+                pid: 4242,
+                name: "claude".into(),
+            }),
+            None,
+        );
+        let transcript = dir.path().join("transcript.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+        core.model.agent_mut(&agent).unwrap().transcript_path = Some(transcript);
+
+        core.handle(CoreMsg::Tick);
+        core.handle(CoreMsg::Tick);
+
+        let record = core.model.agent(&agent).expect("the record is still there");
+        assert_eq!(record.state, AgentState::Working);
+        assert_eq!(record.pid, None, "no local process is bound to it");
+        assert_eq!(
+            core.model.pane(&pane).unwrap().command.as_deref(),
+            Some("nvim"),
+            "the pane's command is the tree's"
+        );
+        let local = core.model.local_pane_ids()[0].clone();
+        assert!(
+            core.model.agent_on_pane(&local).is_some(),
+            "while the same tick did see the agent in front of the local pane"
+        );
+    }
+
     fn core_with_a_pane(dir: &Path) -> (Core, PaneId) {
         let core = core(dir);
         let pane = core

@@ -377,6 +377,7 @@ mod tests {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         })
     }
 

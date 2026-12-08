@@ -228,6 +228,11 @@ pub struct Agent {
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
     pub source: AgentSource,
+    /// The host of the remote whose record this is a copy of, or `None` for a record of this
+    /// machine (decision 0069). Absent from a local record's JSON, so a remote's own
+    /// `agent list --json` keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 impl Agent {
@@ -260,6 +265,7 @@ impl Agent {
             last_pane: Some(pane),
             transcript_path: None,
             source,
+            remote: None,
         }
     }
 

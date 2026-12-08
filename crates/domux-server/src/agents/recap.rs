@@ -78,6 +78,8 @@ pub fn poll(model: &mut Model, reader: &mut RecapReader, manifests: &Registry) -
     let reading: Vec<(AgentId, PathBuf, bool, bool)> = model
         .agents
         .iter()
+        // A remote's record has its recap and name from the remote's tree (decision 0069).
+        .filter(|a| a.remote.is_none())
         .filter_map(|a| {
             let m = manifests.for_kind(a.kind)?;
             let recap = m.recap == RecapSource::ClaudeTranscript;

@@ -126,6 +126,7 @@ mod tests {
             name: "proj".into(),
             root: "/p".into(),
             kind: ProjectKind::Folder,
+            remote: None,
             workspaces,
         });
         model

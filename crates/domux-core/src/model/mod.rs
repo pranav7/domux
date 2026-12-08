@@ -4,10 +4,12 @@
 pub mod agent;
 pub mod focus;
 pub mod layout;
+pub mod remote;
 
 pub use agent::{transition, Agent, AgentEvent, AgentKind, AgentReport, AgentSource, AgentState};
 pub use focus::{ConfirmKind, Focus, Overlay, PromptKind, RegionKind, RowTarget, TextInput};
 pub use layout::{Direction, LayoutNode, Pane, PaneContent, Rect, SplitDir, SwapDir};
+pub use remote::{Remote, TreeApplied};
 
 use crate::api::{ApiError, Event};
 use crate::ids::{AgentId, ClientId, IdGen, PaneId, ProjectId, TabId, WorkspaceId};
@@ -43,6 +45,10 @@ pub struct Model {
     /// should be one, and the server keeps the two in step (decision 0029).
     #[serde(default)]
     pub stay_awake: bool,
+    /// The machines this server reaches over ssh, each with its table of ids (decision 0069).
+    /// Their projects are in `projects`, marked with the host.
+    #[serde(default)]
+    pub remotes: Vec<Remote>,
     #[serde(skip, default = "default_idgen")]
     idgen: IdGen,
     /// Counts client inputs so `most_recent_client` has an order. Not persisted.
@@ -94,6 +100,7 @@ impl PartialEq for Model {
             last_workspace,
             sidebar_open,
             stay_awake,
+            remotes,
             idgen: _,
             activity_seq: _,
             retired: _,
@@ -104,6 +111,7 @@ impl PartialEq for Model {
             && *last_workspace == other.last_workspace
             && *sidebar_open == other.sidebar_open
             && *stay_awake == other.stay_awake
+            && *remotes == other.remotes
     }
 }
 
@@ -150,6 +158,10 @@ pub struct Project {
     pub root: PathBuf,
     pub kind: ProjectKind,
     pub workspaces: Vec<Workspace>,
+    /// The host of the remote this project is a copy of, or `None` for a project on this
+    /// machine (decision 0069).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// The refusal `main` earns, in one spelling. `Model::remove_workspace` is the last guard
@@ -477,6 +489,7 @@ impl Model {
             last_workspace: None,
             sidebar_open: false,
             stay_awake: false,
+            remotes: Vec::new(),
             idgen: IdGen::from_seed(seed),
             activity_seq: 0,
             retired: VecDeque::new(),
@@ -557,6 +570,13 @@ impl Model {
                 })
         }) || self.clients.iter().any(|c| c.id.as_str() == id)
             || self.agents.iter().any(|a| a.id.as_str() == id)
+            // A remote's table holds the local id of every object it has named, including
+            // agents, which the state file does not keep. An id waiting for its record to come
+            // back in the next tree is still taken.
+            || self
+                .remotes
+                .iter()
+                .any(|r| r.ids.values().any(|local| local == id))
     }
 
     /// Registers a project at `root` with its `main` workspace and no tabs. The project's
@@ -592,6 +612,7 @@ impl Model {
                 tabs: Vec::new(),
                 last_tab: None,
             }],
+            remote: None,
         });
         if self.last_workspace.is_none() {
             self.last_workspace = Some(wid.clone());
@@ -775,6 +796,7 @@ impl Model {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         };
         w.tabs.push(Tab {
             id: tid.clone(),
@@ -938,6 +960,7 @@ impl Model {
             title: None,
             pid: None,
             copy_mode: false,
+            holds_keys: false,
         };
         let t = self.tab_mut(&loc.tab).expect("tab exists");
         // `pane_location` already found `pane` in this tab's layout, so the split cannot

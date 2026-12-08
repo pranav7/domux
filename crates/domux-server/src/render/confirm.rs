@@ -316,6 +316,7 @@ mod tests {
             name: "audrey-app".into(),
             root: "/Users/pranav/projects/audrey-app".into(),
             kind: ProjectKind::Folder,
+            remote: None,
             workspaces: vec![Workspace {
                 id: id.clone(),
                 handle: WorkspaceHandle::Slot(1),

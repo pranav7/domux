@@ -39,6 +39,7 @@ pub fn list(ctx: &mut Ctx, _p: domux_core::api::NoParams) -> Result<Value, ApiEr
             kind: kind_word(&p.kind).to_string(),
             default_branch: default_branch_of(&p.kind),
             workspaces: p.workspaces.len(),
+            remote: p.remote.clone(),
         })
         .collect();
     ok(projects)
