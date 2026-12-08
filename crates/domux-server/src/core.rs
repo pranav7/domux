@@ -1429,15 +1429,18 @@ impl Core {
     fn handle(&mut self, msg: CoreMsg) {
         match msg {
             CoreMsg::PaneOutput { pane, bytes } => {
-                let bell = match self.panes.get_mut(&pane) {
+                let (bell, clipboard) = match self.panes.get_mut(&pane) {
                     Some(p) => {
                         p.feed(&bytes);
-                        p.emulator.take_bell()
+                        (p.emulator.take_bell(), p.emulator.take_clipboard())
                     }
-                    None => false,
+                    None => (false, Vec::new()),
                 };
                 if bell {
                     self.bell(&pane);
+                }
+                for text in clipboard {
+                    self.clipboard_from_pane(&pane, text);
                 }
             }
             CoreMsg::PaneExited { pane, status } => {
@@ -3001,6 +3004,38 @@ impl Core {
                 if let Some(conn) = self.clients.get(&view.id) {
                     let _ = conn.tx.try_send(ServerMsg::Bell);
                 }
+            }
+        }
+    }
+
+    /// Passes a clipboard write from a program in `pane` to the clients that should get it
+    /// (decision 0070): every client whose screen shows the pane, or, when none does, the client
+    /// with the latest input. A pane shows on a client whose tab holds it, unless the tab is
+    /// zoomed on another pane.
+    fn clipboard_from_pane(&mut self, pane: &PaneId, text: String) {
+        let Some(loc) = self.model.pane_location(pane) else {
+            return;
+        };
+        let shown = self
+            .model
+            .tab(&loc.tab)
+            .is_some_and(|t| t.zoomed.as_ref().is_none_or(|z| z == pane));
+        let mut targets: Vec<ClientId> = if shown {
+            self.model
+                .clients
+                .iter()
+                .filter(|view| view.tab == loc.tab)
+                .map(|view| view.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() {
+            targets.extend(self.model.most_recent_client());
+        }
+        for id in targets {
+            if let Some(conn) = self.clients.get(&id) {
+                let _ = conn.tx.try_send(ServerMsg::Clipboard(text.clone()));
             }
         }
     }

@@ -287,6 +287,46 @@ fn cwd_follows_osc_7() {
 }
 
 #[test]
+fn clipboard_write_yields_decoded_text_with_bel_and_st() {
+    let mut e = make(20, 4);
+    assert!(e.take_clipboard().is_empty());
+    e.feed(b"\x1b]52;c;aGVsbG8=\x07");
+    e.feed(b"\x1b]52;c;bmHDr3ZlIOKckw==\x1b\\");
+    assert_eq!(
+        e.take_clipboard(),
+        vec!["hello".to_string(), "naïve ✓".to_string()]
+    );
+    assert!(e.take_clipboard().is_empty(), "each write is taken once");
+    assert!(responses(&mut e).is_empty(), "OSC 52 has no answer");
+}
+
+#[test]
+fn clipboard_write_is_kept_whole_across_chunks() {
+    let mut e = make(20, 4);
+    for byte in b"\x1b]52;c;aGVsbG8=\x07" {
+        e.feed(&[*byte]);
+    }
+    assert_eq!(e.take_clipboard(), vec!["hello".to_string()]);
+}
+
+#[test]
+fn clipboard_read_query_yields_nothing() {
+    let mut e = make(20, 4);
+    e.feed(b"\x1b]52;c;?\x07");
+    e.feed(b"\x1b]52;c;?\x1b\\");
+    assert!(e.take_clipboard().is_empty());
+    assert!(responses(&mut e).is_empty(), "a read is never answered");
+}
+
+#[test]
+fn clipboard_write_to_primary_or_clear_is_dropped() {
+    let mut e = make(20, 4);
+    e.feed(b"\x1b]52;p;aGVsbG8=\x07");
+    e.feed(b"\x1b]52;c;\x07");
+    assert!(e.take_clipboard().is_empty());
+}
+
+#[test]
 fn bell_is_reported_once() {
     let mut e = make(20, 4);
     assert!(!e.take_bell());

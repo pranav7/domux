@@ -132,6 +132,11 @@ pub trait Emulator: Send {
     /// True once if a BEL arrived since the last call.
     fn take_bell(&mut self) -> bool;
 
+    /// The texts the program wrote to the standard clipboard since the last call, oldest
+    /// first: OSC 52 and the protocols the emulator reads as the same write. Reads of the
+    /// clipboard are never answered.
+    fn take_clipboard(&mut self) -> Vec<String>;
+
     fn mode_active(&self, mode: Mode) -> bool;
 
     /// Appends the focus in or out report when the program enabled mode 1004; nothing otherwise.

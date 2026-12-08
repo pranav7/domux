@@ -32,6 +32,7 @@ const MODE_ALTERNATE_SCROLL: ffi::GhosttyMode = mode(1007, false);
 struct Callbacks {
     responses: Vec<u8>,
     bell: bool,
+    clipboard: Vec<String>,
 }
 
 /// A libghostty handle paired with its destructor, so dropping it frees it. A failure part
@@ -101,6 +102,55 @@ unsafe extern "C" fn bell(_terminal: ffi::GhosttyTerminal, userdata: *mut c_void
     cb.bell = true;
 }
 
+/// Takes a clipboard write from the program: OSC 52, and the other protocols libghostty
+/// normalizes to the same request. Only the standard clipboard's plain text is kept, which is
+/// what the client can pass on with its own OSC 52 (decision 0070). The write is answered as a
+/// success either way, because OSC 52 discards the answer and a refusal would only change what
+/// a Kitty clipboard program is told. A request that clears the clipboard, a selection or
+/// primary location, and text that is not UTF-8 are dropped. Reads have no callback, so a read
+/// query is answered with nothing.
+unsafe extern "C" fn clipboard_write(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    write: *const ffi::GhosttyClipboardWrite,
+) {
+    let cb = unsafe { &mut *(userdata as *mut Callbacks) };
+    let write = unsafe { &*write };
+    if write.location == ffi::GhosttyClipboardLocation_GHOSTTY_CLIPBOARD_LOCATION_STANDARD
+        && !write.contents.is_null()
+    {
+        let contents = unsafe { std::slice::from_raw_parts(write.contents, write.contents_len) };
+        let text = contents.iter().find_map(|content| {
+            let mime = unsafe { borrowed_bytes(content.mime) };
+            if !mime.starts_with(b"text/plain") {
+                return None;
+            }
+            std::str::from_utf8(unsafe { borrowed_bytes(content.data) })
+                .ok()
+                .map(str::to_string)
+        });
+        if let Some(text) = text {
+            cb.clipboard.push(text);
+        }
+    }
+    if let Some(reply) = write.reply {
+        let answer = ffi::GhosttyClipboardWriteReply {
+            size: std::mem::size_of::<ffi::GhosttyClipboardWriteReply>(),
+            result: ffi::GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+            remember: false,
+        };
+        unsafe { reply(write, &answer) };
+    }
+}
+
+/// The bytes of a string libghostty lends for the length of a callback.
+unsafe fn borrowed_bytes<'a>(s: ffi::GhosttyString) -> &'a [u8] {
+    if s.ptr.is_null() || s.len == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
+}
+
 /// Answers device attributes queries. Without this callback libghostty-vt drops them, and
 /// programs that wait for a DA1 reply (neovim, Claude Code) stall at start. The values match
 /// what Ghostty itself reports: a VT220 with 132 columns, printer, selective erase, and
@@ -127,6 +177,7 @@ unsafe extern "C" fn device_attributes(
 const _: ffi::GhosttyTerminalWritePtyFn = Some(write_pty);
 const _: ffi::GhosttyTerminalBellFn = Some(bell);
 const _: ffi::GhosttyTerminalDeviceAttributesFn = Some(device_attributes);
+const _: ffi::GhosttyTerminalClipboardWriteFn = Some(clipboard_write);
 
 fn rgb(c: Rgb) -> ffi::GhosttyColorRgb {
     ffi::GhosttyColorRgb {
@@ -285,11 +336,12 @@ impl GhosttyEmulator {
         let mut callbacks = Box::new(Callbacks {
             responses: Vec::new(),
             bell: false,
+            clipboard: Vec::new(),
         });
         let userdata = &mut *callbacks as *mut Callbacks as *mut c_void;
         let scrollback = scrollback_lines;
         // Userdata first: every callback below receives it.
-        let options: [(ffi::GhosttyTerminalOption, *const c_void); 5] = [
+        let options: [(ffi::GhosttyTerminalOption, *const c_void); 6] = [
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_USERDATA,
                 userdata,
@@ -305,6 +357,10 @@ impl GhosttyEmulator {
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
                 device_attributes as *const c_void,
+            ),
+            (
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                clipboard_write as *const c_void,
             ),
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
@@ -973,6 +1029,10 @@ impl Emulator for GhosttyEmulator {
 
     fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.callbacks.bell)
+    }
+
+    fn take_clipboard(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.callbacks.clipboard)
     }
 
     fn mode_active(&self, mode: Mode) -> bool {
