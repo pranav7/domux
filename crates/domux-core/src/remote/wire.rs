@@ -22,6 +22,15 @@ pub const LINK_CAPABILITIES: &[&str] = &[];
 
 pub const MAX_LINK_FRAME: u32 = 64 * 1024 * 1024;
 
+/// How often the local side sends `FromLocal::Keepalive`, so the remote can tell a link whose
+/// other end is gone from one that has nothing to say.
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long the remote waits for a frame, on a link that has sent a keepalive, before it closes
+/// the link: three keepalives missed. A link from a build that sends none is never timed out,
+/// because nothing tells its silence from a vanished peer.
+pub const KEEPALIVE_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
+
 const _: () = assert!(
     MAX_LINK_FRAME == MAX_FRAME,
     "the error a too large link frame raises names MAX_FRAME, so the two limits stay equal"
@@ -133,12 +142,20 @@ pub enum FromLocal {
     Hello(LinkHello),
     Call(LinkCall),
     Watch(Watch),
-    Unwatch { pane: String },
-    Input { pane: String, bytes: Vec<u8> },
+    Unwatch {
+        pane: String,
+    },
+    Input {
+        pane: String,
+        bytes: Vec<u8>,
+    },
     Resize(PaneSize),
     Area(TabArea),
     Seen(Seen),
     Colours(TerminalColors),
+    /// Nothing but that the local side is still there, every `KEEPALIVE_INTERVAL`. An older
+    /// remote skips it as a type it does not know, so it needs no new link version.
+    Keepalive,
 }
 
 /// A message that is a frame: its type byte, its body, and the way back.
@@ -244,6 +261,7 @@ impl Frame for FromLocal {
             FromLocal::Area(_) => 0x25,
             FromLocal::Seen(_) => 0x26,
             FromLocal::Colours(_) => 0x27,
+            FromLocal::Keepalive => 0x28,
         }
     }
 
@@ -258,6 +276,7 @@ impl Frame for FromLocal {
             FromLocal::Area(m) => json(m),
             FromLocal::Seen(m) => json(m),
             FromLocal::Colours(m) => json(m),
+            FromLocal::Keepalive => Ok(Vec::new()),
         }
     }
 
@@ -277,6 +296,7 @@ impl Frame for FromLocal {
             0x25 => FromLocal::Area(from_json(body)?),
             0x26 => FromLocal::Seen(from_json(body)?),
             0x27 => FromLocal::Colours(from_json(body)?),
+            0x28 => FromLocal::Keepalive,
             _ => return Ok(None),
         }))
     }
@@ -537,6 +557,7 @@ mod tests {
                 pane: "p_0001".to_string(),
             }),
             FromLocal::Colours(colours),
+            FromLocal::Keepalive,
         ]
     }
 

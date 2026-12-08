@@ -655,3 +655,44 @@ async fn a_focus_request_goes_to_the_link_that_watches_the_pane() {
         })
     );
 }
+
+/// A program asks to move the focus out of a pane both this machine and a link show. The
+/// person who typed last is the one using the program: here, after the link's last input, so
+/// the move is made here and the link is not asked.
+#[tokio::test]
+async fn a_focus_request_moves_the_focus_here_when_a_client_here_acted_after_the_link() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let client = h.client.clone();
+    let left = h.focused_pane(client.clone());
+    h.api("pane.split", json!({"dir": "right"})).await.unwrap();
+    let right = h.focused_pane(client.clone());
+    assert_ne!(left, right);
+    let (mut link, _) = Link::live(&h).await;
+    link.watch(&right, 40, 10).await;
+    let FromRemote::Screen { .. } = link.next_not_tree().await else {
+        panic!("no screen");
+    };
+    link.send(FromLocal::Input {
+        pane: right.0.clone(),
+        bytes: b"x".to_vec(),
+    })
+    .await;
+    eventually("the link's input reached the pane", || {
+        h.pane_input(&right).ends_with(b"x")
+    })
+    .await;
+
+    h.type_text(client.clone(), "y").await;
+    let answer = h.api("focus.left", json!({"pane": right.0})).await.unwrap();
+
+    let answer: FocusResult = serde_json::from_value(answer).unwrap();
+    assert_eq!(answer.focus, Focus::Pane(left.clone()));
+    assert_eq!(h.focused_pane(client), left);
+    loop {
+        match link.within(Duration::from_millis(300)).await {
+            None => break,
+            Some(FromRemote::Tree(_)) => continue,
+            Some(other) => panic!("the link was asked to move: {other:?}"),
+        }
+    }
+}

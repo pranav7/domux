@@ -2316,6 +2316,13 @@ impl Core {
             }
             return;
         }
+        if matches!(
+            msg,
+            FromLocal::Call(_) | FromLocal::Watch(_) | FromLocal::Input { .. } | FromLocal::Seen(_)
+        ) {
+            let seq = self.model.next_activity();
+            self.served.active(link, seq);
+        }
         match msg {
             // A second hello says nothing new.
             FromLocal::Hello(_) => {}
@@ -2364,6 +2371,8 @@ impl Core {
                     served.colours = Some(colours);
                 }
             }
+            // The link task takes these; one that reaches the core says nothing.
+            FromLocal::Keepalive => {}
         }
     }
 
@@ -3370,7 +3379,7 @@ impl Core {
         from_link: bool,
     ) -> Dispatched {
         let link_areas = self.served.areas();
-        let link_watched = self.served.watched();
+        let link_watched = self.served.watched_since();
         let mut ctx = Ctx {
             model: &mut self.model,
             panes: &mut self.panes,

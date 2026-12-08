@@ -12,12 +12,12 @@ use domux_core::model::{Model, Rect};
 use domux_core::remote::tree::{Tree, TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
 use domux_core::remote::wire::{
     encode, Decoded, FocusDir, FocusRequest, FromLocal, FromRemote, LinkDecoder, LinkHello,
-    LinkReply, LINK_VERSION,
+    LinkReply, KEEPALIVE_SILENCE, LINK_VERSION,
 };
 use domux_core::theme::TerminalColors;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -75,6 +75,9 @@ pub struct ServedLink {
     pub colours: Option<TerminalColors>,
     /// The area each tab is laid out in on the other side.
     pub areas: HashMap<TabId, Rect>,
+    /// When a person on the other side last acted on this link (input, a seen, a watch or a
+    /// call), as `Model::next_activity` numbers it, so it orders against the clients here.
+    pub active_seq: u64,
 }
 
 /// A link's writer is gone or too far behind, so the link is closed.
@@ -93,6 +96,7 @@ impl ServedLink {
             stale: HashSet::new(),
             colours: None,
             areas: HashMap::new(),
+            active_seq: 0,
         }
     }
 
@@ -251,6 +255,25 @@ impl Served {
             .values()
             .flat_map(|link| link.watched.iter().cloned())
             .collect()
+    }
+
+    /// Every pane some link watches, with the newest `active_seq` among the links that watch it.
+    pub fn watched_since(&self) -> HashMap<PaneId, u64> {
+        let mut watched: HashMap<PaneId, u64> = HashMap::new();
+        for link in self.links.values() {
+            for pane in &link.watched {
+                let seq = watched.entry(pane.clone()).or_default();
+                *seq = (*seq).max(link.active_seq);
+            }
+        }
+        watched
+    }
+
+    /// A person on the other side of `id` acted, as the `seq` the model gave it.
+    pub fn active(&mut self, id: ServedId, seq: u64) {
+        if let Some(link) = self.links.get_mut(&id) {
+            link.active_seq = seq;
+        }
     }
 
     /// The area each tab is laid out in on the other side, the newest link's where two send
@@ -474,26 +497,49 @@ pub async fn run(
         }
         anyhow::Ok(())
     };
-    let read = async {
-        let mut decoder = LinkDecoder::default();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            while let Some(decoded) = decoder.next::<FromLocal>()? {
-                // A message of a type this build does not know is skipped (`wire`).
-                if let Decoded::Message(msg) = decoded {
-                    core_tx.send(CoreMsg::ServedIn { link, msg }).await?;
-                }
-            }
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                return anyhow::Ok(());
-            }
-            decoder.push(&buf[..n]);
-        }
-    };
     tokio::select! {
         written = write => written,
-        read = read => read,
+        read = read_link(&mut reader, link, &core_tx) => read,
+    }
+}
+
+/// Reads the other side's frames and hands each to the core, until the other side ends the
+/// link, or, once it has sent a keepalive, goes `KEEPALIVE_SILENCE` without a frame: an ssh
+/// whose laptop slept or vanished can leave the connection open here for good.
+async fn read_link(
+    reader: &mut (impl AsyncRead + Unpin),
+    link: ServedId,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) -> anyhow::Result<()> {
+    let mut decoder = LinkDecoder::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut keeps_alive = false;
+    loop {
+        while let Some(decoded) = decoder.next::<FromLocal>()? {
+            match decoded {
+                Decoded::Message(FromLocal::Keepalive) => keeps_alive = true,
+                Decoded::Message(msg) => core_tx.send(CoreMsg::ServedIn { link, msg }).await?,
+                // A message of a type this build does not know is skipped (`wire`).
+                Decoded::Unknown(_) => {}
+            }
+        }
+        let n = match keeps_alive {
+            true => match tokio::time::timeout(KEEPALIVE_SILENCE, reader.read(&mut buf)).await {
+                Ok(read) => read?,
+                Err(_) => {
+                    tracing::info!(
+                        "a link sent nothing for {} seconds, so it is closed",
+                        KEEPALIVE_SILENCE.as_secs()
+                    );
+                    return Ok(());
+                }
+            },
+            false => reader.read(&mut buf).await?,
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        decoder.push(&buf[..n]);
     }
 }
 
@@ -547,6 +593,50 @@ mod tests {
         served.slot(&tree_with(1), at);
         assert_eq!(kinds(&sent(&mut rx)), ["hello", "tree"]);
         (id, rx)
+    }
+
+    /// A link that has sent a keepalive and then nothing for `KEEPALIVE_SILENCE` has lost its
+    /// other end: the reader ends, and the link with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_keeps_alive_and_then_goes_quiet_is_closed() {
+        let (mut reader, mut far) = tokio::io::duplex(1024);
+        let (core_tx, _core_rx) = mpsc::channel(8);
+        far.write_all(&encode(&FromLocal::Keepalive).unwrap())
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+
+        read_link(&mut reader, ServedId(0), &core_tx).await.unwrap();
+
+        assert_eq!(started.elapsed(), KEEPALIVE_SILENCE);
+        drop(far);
+    }
+
+    /// A link from a build that sends no keepalive is never timed out: its silence says
+    /// nothing about its other end.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_never_kept_alive_is_not_timed_out() {
+        let (mut reader, mut far) = tokio::io::duplex(1024);
+        let (core_tx, mut core_rx) = mpsc::channel(8);
+        far.write_all(&encode(&FromLocal::Hello(LinkHello::ours())).unwrap())
+            .await
+            .unwrap();
+
+        let read = tokio::time::timeout(
+            KEEPALIVE_SILENCE * 3,
+            read_link(&mut reader, ServedId(0), &core_tx),
+        )
+        .await;
+
+        assert!(read.is_err(), "the link was closed");
+        assert!(matches!(
+            core_rx.try_recv(),
+            Ok(CoreMsg::ServedIn {
+                msg: FromLocal::Hello(_),
+                ..
+            })
+        ));
+        drop(far);
     }
 
     #[test]

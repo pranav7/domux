@@ -762,11 +762,18 @@ impl Model {
     }
 
     pub fn touch_client(&mut self, id: &ClientId) {
-        self.activity_seq += 1;
-        let seq = self.activity_seq;
+        let seq = self.next_activity();
         if let Some(c) = self.client_mut(id) {
             c.last_active_seq = seq;
         }
+    }
+
+    /// The next number in the order clients were last active in, for an actor that is not a
+    /// client here, such as a person typing over a served link (decision 0069), to be ordered
+    /// against them.
+    pub fn next_activity(&mut self) -> u64 {
+        self.activity_seq += 1;
+        self.activity_seq
     }
 
     pub fn attach_client(&mut self, view: ClientView) -> Vec<Event> {

@@ -113,9 +113,10 @@ pub struct Ctx<'a> {
     /// The area each tab is laid out in on the other side of a served link (decision 0069),
     /// which `tab_area` answers for a tab no client here shows.
     pub link_areas: &'a HashMap<TabId, Rect>,
-    /// The panes some served link watches. A focus move out of one belongs to the view on the
-    /// other machine.
-    pub link_watched: &'a HashSet<PaneId>,
+    /// The panes some served link watches, each with when a person on a link that watches it
+    /// last acted (`ServedLink::active_seq`). A focus move out of one belongs to the view on
+    /// the other machine, unless a client here that shows it acted more recently.
+    pub link_watched: &'a HashMap<PaneId, u64>,
     /// Focus moves a program in a watched pane asked for, which the core sends to each link
     /// that watches the pane.
     pub focus_requests: Vec<(PaneId, FocusDir)>,

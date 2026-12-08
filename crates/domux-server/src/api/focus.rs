@@ -237,7 +237,9 @@ pub fn last(ctx: &mut Ctx, p: FocusStepParams) -> Result<Value, ApiError> {
 /// machine, so the move goes to that link as a focus request and the other side decides it
 /// (decision 0069). The answer is the pane, because nothing moved here. `None` for a move
 /// that names no such pane, and for a move that came over a link: that is the other machine
-/// moving its own view, and sending it back would ask it to move again.
+/// moving its own view, and sending it back would ask it to move again. `None` too when a
+/// client here has the pane focused and acted after anyone on the link: the person using the
+/// program is at this machine, so the move is made here.
 fn ask_the_link(
     ctx: &mut Ctx,
     pane: Option<&str>,
@@ -247,7 +249,16 @@ fn ask_the_link(
         return None;
     }
     let pane = ctx.model.resolve_pane(pane?).ok()?;
-    if !ctx.link_watched.contains(&pane) {
+    let link_active = *ctx.link_watched.get(&pane)?;
+    let here_later = ctx.model.clients.iter().any(|view| {
+        view.last_active_seq > link_active
+            && matches!(view.focus, Focus::Pane(_))
+            && ctx
+                .model
+                .tab(&view.tab)
+                .is_some_and(|tab| tab.focused == pane)
+    });
+    if here_later {
         return None;
     }
     ctx.focus_requests.push((pane.clone(), dir));

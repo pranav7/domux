@@ -121,6 +121,8 @@ What the remote sends:
   directory, then the pane's raw output from that point on.
 - **A focus request**, when a program in a watched pane asks to move the focus out of itself
   (the Neovim plugin's `focus.<dir>`, 0054). The view is on the laptop, so the laptop moves it.
+  When a client attached to the remote itself shows the pane and acted after anyone on the
+  link, the person using the program is at the remote, and the remote moves its own focus.
 - **Replies** to calls.
 
 What the local server sends:
@@ -130,6 +132,11 @@ What the local server sends:
   pane; **seen** for a pane the local view focused.
 - **The terminal's colours** that the attached client read, so the remote's answers to a
   program's colour query match the laptop's terminal.
+- **A keepalive** every 15 seconds. ssh's own keepalive ends ssh on the laptop when the remote
+  stops answering, but not the remote's `domux link` when the laptop vanishes, so the remote
+  closes a link that has sent a keepalive and then nothing for 45 seconds. An older remote skips
+  the frame as a type it does not know, and a link from an older laptop, which sends none, is
+  never timed out, so the frame needs no new link version.
 
 ### The copy in the local server
 

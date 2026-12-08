@@ -20,6 +20,7 @@ use domux_core::proto::ClientMsg;
 use domux_core::remote::tree::Tree;
 use domux_core::remote::wire::{
     encode, json_error_head, Frame, FromLocal, FromRemote, LinkCall, LinkDecoder, LinkHello, Seen,
+    KEEPALIVE_INTERVAL,
 };
 use domux_core::remote::{version_mismatch, LinkState};
 use domux_term::Size;
@@ -572,7 +573,18 @@ async fn carry(
         let hello = encode(&FromLocal::Hello(LinkHello::ours())).map_err(std::io::Error::other)?;
         writer.write_all(&hello).await?;
         writer.flush().await?;
-        while let Some(msg) = rx.recv().await {
+        // The remote closes a link that has gone quiet for `KEEPALIVE_SILENCE`, so a link
+        // whose laptop vanished does not stay open there.
+        let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+        let mut keepalive = tokio::time::interval_at(start, KEEPALIVE_INTERVAL);
+        loop {
+            let msg = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                _ = keepalive.tick() => FromLocal::Keepalive,
+            };
             match encode(&msg) {
                 Ok(frame) => {
                     writer.write_all(&frame).await?;
@@ -763,6 +775,41 @@ mod tests {
         assert_eq!(first, Decoded::Message(FromLocal::Hello(LinkHello::ours())));
         drop(stdout);
         task.await.unwrap();
+    }
+
+    /// The remote closes a link that has gone quiet, so the link task speaks every
+    /// `KEEPALIVE_INTERVAL` even when the core has nothing to send.
+    #[tokio::test(start_paused = true)]
+    async fn the_link_task_sends_a_keepalive_while_the_core_says_nothing() {
+        let (writer, mut far) = tokio::io::duplex(64 * 1024);
+        let (reader, _stdout) = tokio::io::duplex(64);
+        let transport = LinkTransport {
+            reader: Box::pin(reader),
+            writer: Box::pin(writer),
+            stderr: None,
+            child: None,
+        };
+        let (core_tx, _core_rx) = mpsc::channel(64);
+        let (_tx, rx) = mpsc::channel(8);
+        let _task = tokio::spawn(run("devbox".to_string(), 3, transport, rx, core_tx));
+
+        let mut decoder = LinkDecoder::default();
+        let mut buf = vec![0u8; 1024];
+        let mut read = Vec::new();
+        let started = tokio::time::Instant::now();
+        while read.len() < 2 {
+            if let Some(Decoded::Message(msg)) = decoder.next::<FromLocal>().unwrap() {
+                read.push((msg, started.elapsed()));
+                continue;
+            }
+            let n = far.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the task ended");
+            decoder.push(&buf[..n]);
+        }
+
+        assert_eq!(read[0].0, FromLocal::Hello(LinkHello::ours()));
+        assert_eq!(read[1].0, FromLocal::Keepalive);
+        assert_eq!(read[1].1, KEEPALIVE_INTERVAL);
     }
 
     #[tokio::test]
