@@ -51,6 +51,7 @@ async fn start_with_config(config: &str) -> (domux_server::ServerHandle, tempfil
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     (Server::start(opts).await.unwrap(), dir)
@@ -379,6 +380,7 @@ async fn a_broken_config_is_reported_and_the_server_still_starts() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -445,6 +447,7 @@ async fn a_shell_that_exits_immediately_has_bounded_respawns_and_keeps_the_serve
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -544,6 +547,7 @@ async fn a_workspace_whose_shell_survives_gets_its_full_respawn_allowance_back()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -633,6 +637,7 @@ async fn a_client_attached_when_the_guard_trips_is_told_which_shell_failed() {
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -730,6 +735,7 @@ async fn enter_on_a_retained_pane_starts_no_shell_until_the_config_is_reloaded()
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();
@@ -887,6 +893,7 @@ async fn a_pane_that_is_not_the_workspaces_last_does_not_spend_the_respawn_allow
             exec: Arc::new(domux_server::testing::FakeExec::default()),
             id_seed: 7,
             platform: "macos".into(),
+            links: Arc::new(domux_server::remote::spawn::FakeLinkSpawner::default()),
         },
     };
     let server = Server::start(opts).await.unwrap();

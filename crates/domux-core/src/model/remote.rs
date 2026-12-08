@@ -122,7 +122,8 @@ fn each_id(
     Ok(())
 }
 
-fn not_a_remote(host: &str) -> ApiError {
+/// The refusal for a host that is no remote of this server.
+pub fn not_a_remote(host: &str) -> ApiError {
     ApiError::not_found(format!(
         "{host} is not a remote; add it with domux remote add {host}"
     ))

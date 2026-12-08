@@ -1,4 +1,582 @@
 //! The server's half of decision 0069: a machine reached over ssh joins the Navigator. The pure
 //! half, the wire format and the tree, is `domux_core::remote`.
+//!
+//! `serve` is the remote side of a link. The local side is here: `Links` is what the core
+//! knows about each remote's link, and `run` is the task that carries one attempt's frames
+//! between ssh and the core. `spawn` starts the attempts.
 
 pub mod serve;
+pub mod spawn;
+
+use crate::core::{CoreMsg, JobReply};
+use chrono::{DateTime, Local};
+use domux_core::api::ApiError;
+use domux_core::names::{BIN_NAME, PRODUCT_NAME};
+use domux_core::remote::wire::{
+    encode, json_error_head, Frame, FromLocal, FromRemote, LinkDecoder, LinkHello,
+};
+use domux_core::remote::{version_mismatch, LinkState};
+use spawn::LinkTransport;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// How many messages the core may queue for one link's writer.
+pub const LINK_QUEUE: usize = 1024;
+
+/// The longest line of ssh's that a toast or `remote list` shows, in characters.
+pub const LINE_LIMIT: usize = 300;
+
+/// How long the end of a link waits for ssh to exit once the link has ended, before it kills
+/// ssh, and then for ssh's last lines once it has exited. A ProxyCommand that outlives ssh can
+/// hold its stderr open, and a link that waited on it would never say it had ended.
+const END_WAIT: Duration = Duration::from_secs(2);
+
+/// A connect a handler asked for. The core runs it once the handler returns, because the link
+/// task, the spawner and the deferred reply are the core's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connect {
+    pub host: String,
+    /// An attempt the user asked for, which shows ssh's lines as toasts and leaves
+    /// `BACKGROUND_ENV` out of ssh's environment.
+    pub foreground: bool,
+    /// The call is answered when this connect is live, or with the reason it is not.
+    pub carries_reply: bool,
+}
+
+/// What the core knows about one remote's link.
+pub struct LinkRuntime {
+    pub state: LinkState,
+    /// Whether the current attempt is one the user asked for.
+    pub foreground: bool,
+    /// The current attempt. A message from any other attempt is dropped.
+    pub attempt: u64,
+    /// Attempts that failed one after another since the link was last live.
+    pub failures: u32,
+    /// When the tick tries again, for a link that is down.
+    pub next_at: Option<DateTime<Local>>,
+    /// The last line ssh printed, or the reason the link ended.
+    pub last_line: Option<String>,
+    /// What the link task writes to ssh. Dropping it ends the attempt: the task kills ssh.
+    pub tx: Option<mpsc::Sender<FromLocal>>,
+    /// The link task, which owns ssh.
+    pub child_task: Option<JoinHandle<()>>,
+    /// The sequence number of the last call or seen sent on this link.
+    pub seq: u64,
+    /// Calls answered when the attempt is live, or with the reason it is not.
+    pub waiters: Vec<JobReply>,
+}
+
+impl LinkRuntime {
+    fn new() -> LinkRuntime {
+        LinkRuntime {
+            state: LinkState::Down,
+            foreground: false,
+            attempt: 0,
+            failures: 0,
+            next_at: None,
+            last_line: None,
+            tx: None,
+            child_task: None,
+            seq: 0,
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Ends the attempt in flight, if there is one: the task sees its queue close, kills ssh
+    /// and waits for it. Answers the link task, so a caller that has to know ssh is gone can
+    /// wait for it.
+    pub fn end_attempt(&mut self) -> Option<JoinHandle<()>> {
+        self.tx = None;
+        self.child_task.take()
+    }
+
+    /// Answers every waiter with `error`.
+    pub fn refuse_waiters(&mut self, error: &ApiError) {
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter
+                .tx
+                .send(domux_core::api::Response::err(waiter.id, error.clone()));
+        }
+    }
+}
+
+/// Every remote's link, by host. A remote with no entry has not been tried since this server
+/// started, and reads as down.
+#[derive(Default)]
+pub struct Links {
+    pub runtimes: HashMap<String, LinkRuntime>,
+    next_attempt: u64,
+}
+
+impl Links {
+    pub fn state(&self, host: &str) -> LinkState {
+        self.runtimes
+            .get(host)
+            .map_or(LinkState::Down, |runtime| runtime.state)
+    }
+
+    pub fn last_line(&self, host: &str) -> Option<&str> {
+        self.runtimes.get(host)?.last_line.as_deref()
+    }
+
+    /// The runtime of `host`, made when there is none.
+    pub fn runtime(&mut self, host: &str) -> &mut LinkRuntime {
+        self.runtimes
+            .entry(host.to_string())
+            .or_insert_with(LinkRuntime::new)
+    }
+
+    /// The runtime of `host` while `attempt` is its current attempt.
+    pub fn current(&mut self, host: &str, attempt: u64) -> Option<&mut LinkRuntime> {
+        self.runtimes
+            .get_mut(host)
+            .filter(|runtime| runtime.attempt == attempt)
+    }
+
+    /// A number no attempt has had.
+    pub fn next_attempt(&mut self) -> u64 {
+        self.next_attempt += 1;
+        self.next_attempt
+    }
+
+    /// Forgets the link of `host`: the attempt in flight ends, ssh is killed, and every
+    /// waiter is answered with `error`.
+    pub fn drop_link(&mut self, host: &str, error: &ApiError) -> Option<JoinHandle<()>> {
+        let mut runtime = self.runtimes.remove(host)?;
+        runtime.refuse_waiters(error);
+        runtime.end_attempt()
+    }
+
+    /// Forgets every link, as `drop_link` does, and answers the link tasks.
+    pub fn drop_all(&mut self, error: &ApiError) -> Vec<JoinHandle<()>> {
+        let hosts: Vec<String> = self.runtimes.keys().cloned().collect();
+        hosts
+            .iter()
+            .filter_map(|host| self.drop_link(host, error))
+            .collect()
+    }
+}
+
+/// The sentence that ends a link to a remote whose server answered `link.open` with an error
+/// line: a domux from before the link.
+pub fn knows_no_link(host: &str) -> String {
+    let ours = domux_core::VERSION;
+    format!(
+        "{host} has a {PRODUCT_NAME} that does not know the link; run {BIN_NAME} remote add {host} to install {PRODUCT_NAME} {ours} there"
+    )
+}
+
+/// How one attempt ended, as the link task sees it.
+enum Outcome {
+    /// The core dropped the link, so nobody is told.
+    Dropped,
+    /// The link ended, with the sentence that says why when this side ended it.
+    Ended(Option<String>),
+}
+
+/// Carries one attempt: writes this build's hello, reads ssh's stderr into `LinkLine`s and
+/// the remote's frames into `LinkOpened` and `LinkIn`, and writes what the core queues on
+/// `rx`. At the end it waits for ssh and sends `LinkEnded`. A link the core dropped, by
+/// closing `rx`, kills ssh and sends nothing.
+pub async fn run(
+    host: String,
+    attempt: u64,
+    transport: LinkTransport,
+    rx: mpsc::Receiver<FromLocal>,
+    core_tx: mpsc::Sender<CoreMsg>,
+) {
+    let LinkTransport {
+        reader,
+        writer,
+        stderr,
+        mut child,
+    } = transport;
+    let lines = forward_lines(stderr, &host, attempt, &core_tx);
+    let link = carry(&host, attempt, reader, writer, rx, &core_tx);
+    tokio::pin!(lines, link);
+    let mut lines_done = false;
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut link => break outcome,
+            () = &mut lines, if !lines_done => lines_done = true,
+        }
+    };
+    let reason = match outcome {
+        Outcome::Dropped => {
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            return;
+        }
+        Outcome::Ended(reason) => reason,
+    };
+    if let Some(child) = child.as_mut() {
+        // A link this side ended still has ssh running. One the remote ended has an ssh on its
+        // way out, which gets a moment before it is killed too.
+        if reason.is_some() {
+            let _ = child.start_kill();
+        }
+        if tokio::time::timeout(END_WAIT, child.wait()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    if !lines_done {
+        let _ = tokio::time::timeout(END_WAIT, &mut lines).await;
+    }
+    let _ = core_tx
+        .send(CoreMsg::LinkEnded {
+            host: host.clone(),
+            attempt,
+            reason,
+        })
+        .await;
+}
+
+/// Sends each line ssh prints to the core: trimmed, with no control characters, cut at
+/// `LINE_LIMIT`, and none when it is blank.
+async fn forward_lines(
+    stderr: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    host: &str,
+    attempt: u64,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) {
+    let Some(stderr) = stderr else {
+        return;
+    };
+    let mut stderr = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match stderr.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let Some(line) = clean_line(&buf) else {
+            continue;
+        };
+        let sent = core_tx
+            .send(CoreMsg::LinkLine {
+                host: host.to_string(),
+                attempt,
+                line,
+            })
+            .await;
+        if sent.is_err() {
+            return;
+        }
+    }
+}
+
+/// One line of ssh's as a toast shows it, or `None` for a blank one.
+fn clean_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LINE_LIMIT)
+        .collect();
+    (!line.is_empty()).then_some(line)
+}
+
+/// Writes and reads frames until either side ends the link.
+async fn carry(
+    host: &str,
+    attempt: u64,
+    reader: Pin<Box<dyn AsyncRead + Send>>,
+    mut writer: Pin<Box<dyn AsyncWrite + Send>>,
+    mut rx: mpsc::Receiver<FromLocal>,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) -> Outcome {
+    let write = async move {
+        let hello = encode(&FromLocal::Hello(LinkHello::ours())).map_err(std::io::Error::other)?;
+        writer.write_all(&hello).await?;
+        writer.flush().await?;
+        while let Some(msg) = rx.recv().await {
+            match encode(&msg) {
+                Ok(frame) => {
+                    writer.write_all(&frame).await?;
+                    writer.flush().await?;
+                }
+                Err(e) => tracing::warn!("a message to the remote could not be encoded: {e}"),
+            }
+        }
+        std::io::Result::Ok(())
+    };
+    let read = read_frames(host, attempt, reader, core_tx);
+    tokio::select! {
+        written = write => match written {
+            Ok(()) => Outcome::Dropped,
+            // ssh is gone, and its reader ends with it.
+            Err(e) => {
+                tracing::debug!("the link to {host} could not be written: {e}");
+                Outcome::Ended(None)
+            }
+        },
+        reason = read => Outcome::Ended(reason),
+    }
+}
+
+/// Reads the remote's frames: a hello first, then the rest, each sent to the core. Answers the
+/// sentence that ends the link when this side ends it, and `None` when the remote did.
+async fn read_frames(
+    host: &str,
+    attempt: u64,
+    mut reader: Pin<Box<dyn AsyncRead + Send>>,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) -> Option<String> {
+    let mut decoder = LinkDecoder::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut opened = false;
+    let mut first = true;
+    loop {
+        loop {
+            let (kind, body) = match decoder.next_frame() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(e) => {
+                    return Some(format!(
+                        "{host} sent a link this {PRODUCT_NAME} cannot read: {e}"
+                    ))
+                }
+            };
+            let msg = match FromRemote::from_frame(kind, &body) {
+                Ok(Some(msg)) => msg,
+                // A type this build does not know (`wire`).
+                Ok(None) => continue,
+                // The copy stays as the last tree left it, and the next tree replaces it.
+                Err(e) if kind == FromRemote::TREE_KIND => {
+                    tracing::warn!(
+                        "a tree from {host} could not be read, so the copy is kept: {e}"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    return Some(format!(
+                        "{host} sent a link this {PRODUCT_NAME} cannot read: {e}"
+                    ))
+                }
+            };
+            let to_core = match (opened, msg) {
+                (false, FromRemote::Hello(hello)) => {
+                    if let Some(sentence) = version_mismatch(host, &hello) {
+                        return Some(sentence);
+                    }
+                    opened = true;
+                    CoreMsg::LinkOpened {
+                        host: host.to_string(),
+                        attempt,
+                        hello,
+                    }
+                }
+                (false, _) => {
+                    return Some(format!("{host} did not start the link with a hello"));
+                }
+                (true, msg) => CoreMsg::LinkIn {
+                    host: host.to_string(),
+                    attempt,
+                    msg,
+                },
+            };
+            if core_tx.send(to_core).await.is_err() {
+                return None;
+            }
+        }
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!("the link from {host} could not be read: {e}");
+                return None;
+            }
+        };
+        if first && json_error_head(buf[0]) {
+            return Some(knows_no_link(host));
+        }
+        first = false;
+        decoder.push(&buf[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domux_core::remote::tree::Tree;
+    use domux_core::remote::wire::{Decoded, LINK_VERSION};
+
+    /// A transport whose reader gives `stdout` and whose stderr gives `stderr`, and the far
+    /// end of its writer.
+    fn transport(stdout: Vec<u8>, stderr: &str) -> (LinkTransport, tokio::io::DuplexStream) {
+        let (writer, far) = tokio::io::duplex(64 * 1024);
+        let transport = LinkTransport {
+            reader: Box::pin(std::io::Cursor::new(stdout)),
+            writer: Box::pin(writer),
+            stderr: Some(Box::pin(std::io::Cursor::new(stderr.as_bytes().to_vec()))),
+            child: None,
+        };
+        (transport, far)
+    }
+
+    /// Runs one attempt to its end and answers everything it told the core.
+    async fn messages(transport: LinkTransport) -> Vec<CoreMsg> {
+        let (core_tx, mut core_rx) = mpsc::channel(64);
+        let (_tx, rx) = mpsc::channel(8);
+        run("devbox".to_string(), 3, transport, rx, core_tx).await;
+        std::iter::from_fn(|| core_rx.try_recv().ok()).collect()
+    }
+
+    fn frame(msg: &FromRemote) -> Vec<u8> {
+        encode(msg).unwrap()
+    }
+
+    fn ended(msgs: &[CoreMsg]) -> Option<String> {
+        match msgs.last() {
+            Some(CoreMsg::LinkEnded {
+                host,
+                attempt: 3,
+                reason,
+            }) if host == "devbox" => reason.clone(),
+            _ => panic!("the attempt did not end with LinkEnded"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_task_says_its_hello_first() {
+        let (writer, mut far) = tokio::io::duplex(64 * 1024);
+        // The remote says nothing until the test has read what the task wrote.
+        let (reader, stdout) = tokio::io::duplex(64);
+        let transport = LinkTransport {
+            reader: Box::pin(reader),
+            writer: Box::pin(writer),
+            stderr: None,
+            child: None,
+        };
+        let (core_tx, _core_rx) = mpsc::channel(64);
+        let (_tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run("devbox".to_string(), 3, transport, rx, core_tx));
+
+        let mut decoder = LinkDecoder::default();
+        let mut buf = vec![0u8; 1024];
+        let first = loop {
+            if let Some(decoded) = decoder.next::<FromLocal>().unwrap() {
+                break decoded;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), far.read(&mut buf))
+                .await
+                .expect("the task wrote within the deadline")
+                .unwrap();
+            assert!(n > 0, "the task wrote nothing");
+            decoder.push(&buf[..n]);
+        };
+
+        assert_eq!(first, Decoded::Message(FromLocal::Hello(LinkHello::ours())));
+        drop(stdout);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_lines_ssh_prints_reach_the_core_trimmed_and_cut() {
+        let long = "x".repeat(LINE_LIMIT + 50);
+        let stderr = format!("  Starting devbox\r\n\n   \nwaiting \u{1b}[1mnow\n{long}\n");
+        let (transport, _far) = transport(Vec::new(), &stderr);
+        let msgs = messages(transport).await;
+        let lines: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                CoreMsg::LinkLine { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Starting devbox",
+                "waiting [1mnow",
+                "x".repeat(LINE_LIMIT).as_str()
+            ]
+        );
+        assert_eq!(ended(&msgs), None, "the remote ended it, so no sentence");
+    }
+
+    #[tokio::test]
+    async fn an_error_line_where_a_hello_belongs_says_the_remote_knows_no_link() {
+        let (transport, _far) = transport(b"{\"error\":{}}\n".to_vec(), "");
+        let msgs = messages(transport).await;
+        assert_eq!(
+            ended(&msgs).unwrap(),
+            format!(
+                "devbox has a domux that does not know the link; run domux remote add devbox to install domux {} there",
+                domux_core::VERSION
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_does_not_read_is_skipped_and_the_link_goes_on() {
+        let good = Tree {
+            through: 2,
+            ..Tree::default()
+        };
+        let mut stdout = frame(&FromRemote::Hello(LinkHello::ours()));
+        stdout.extend_from_slice(&3u32.to_be_bytes());
+        stdout.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
+        stdout.extend(frame(&FromRemote::Tree(good.clone())));
+        let (transport, _far) = transport(stdout, "");
+
+        let msgs = messages(transport).await;
+
+        assert!(
+            matches!(&msgs[0], CoreMsg::LinkOpened { hello, .. } if hello.link == LINK_VERSION)
+        );
+        assert!(
+            matches!(&msgs[1], CoreMsg::LinkIn { msg: FromRemote::Tree(tree), .. } if *tree == good),
+            "the good tree after the bad one reached the core"
+        );
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(ended(&msgs), None);
+    }
+
+    #[tokio::test]
+    async fn a_first_frame_that_is_no_hello_ends_the_link() {
+        let (transport, _far) = transport(frame(&FromRemote::Tree(Tree::default())), "");
+        let msgs = messages(transport).await;
+        assert_eq!(
+            ended(&msgs).unwrap(),
+            "devbox did not start the link with a hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_the_core_drops_ends_without_a_word() {
+        let (core_tx, mut core_rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(8);
+        // The far end stays open, so the reader never ends on its own.
+        let (reader, _far) = tokio::io::duplex(64);
+        let transport = LinkTransport {
+            reader: Box::pin(reader),
+            writer: Box::pin(tokio::io::sink()),
+            stderr: None,
+            child: None,
+        };
+        let task = tokio::spawn(run("devbox".to_string(), 3, transport, rx, core_tx));
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ended")
+            .unwrap();
+        assert!(core_rx.try_recv().is_err(), "the core was told something");
+    }
+
+    #[test]
+    fn a_remote_nobody_tried_reads_as_down() {
+        let links = Links::default();
+        assert_eq!(links.state("devbox"), LinkState::Down);
+        assert_eq!(links.last_line("devbox"), None);
+    }
+}

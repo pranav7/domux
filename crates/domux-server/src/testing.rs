@@ -6,6 +6,7 @@ use crate::command::FakeRunner;
 use crate::core::CoreMsg;
 use crate::pane::{FakeSpawner, PtySpawner, RealSpawner};
 use crate::process::{FakeInspector, ForegroundProcess, ProcessInspector};
+use crate::remote::spawn::FakeLinkSpawner;
 use crate::{load_config, CoreDeps, LoadedConfig, Server, ServerHandle, ServerOptions};
 use domux_core::api::{AgentInfo, AgentListResult, AgentReportResult, ApiError, Request, Response};
 use domux_core::config::Config;
@@ -92,6 +93,9 @@ pub struct HarnessOptions {
     /// Every client drawn in this theme rather than the config's (`ServerOptions.theme`).
     /// Default `None`. The probe test sets it; nothing else does.
     pub theme: Option<domux_core::theme::Theme>,
+    /// How links to remotes start. Default: a fresh fake, which reaches no host until a test
+    /// routes one.
+    pub links: Option<Arc<FakeLinkSpawner>>,
 }
 
 impl HarnessOptions {
@@ -108,6 +112,7 @@ impl HarnessOptions {
             platform: None,
             runner: None,
             theme: None,
+            links: None,
         }
     }
 }
@@ -228,6 +233,8 @@ pub struct Harness {
     /// What an upgrade would have run. It runs nothing: `Harness::upgrade` starts the server
     /// the upgrade hands over to in this process instead.
     pub exec: Arc<FakeExec>,
+    /// How links to remotes start. No ssh runs: a host reaches what the test routed it to.
+    pub links: Arc<FakeLinkSpawner>,
     /// The handover the next server start takes over from.
     handoff: Option<PathBuf>,
     _tmp: tempfile::TempDir,
@@ -361,6 +368,7 @@ impl Harness {
             runner: opts.runner.clone().unwrap_or_default(),
             clock: Arc::new(MovableClock::at("2026-09-04T14:32:00")),
             exec: Arc::new(FakeExec::default()),
+            links: opts.links.clone().unwrap_or_default(),
             handoff: None,
             _tmp: tmp,
             kept: Vec::new(),
@@ -416,6 +424,7 @@ impl Harness {
                 exec: self.exec.clone(),
                 id_seed: 7,
                 platform: self.platform.into(),
+                links: self.links.clone(),
             },
         };
         self.server = Some(Server::start(opts).await.expect("server starts"));
@@ -425,6 +434,32 @@ impl Harness {
     /// on the tick after the clock passes it, so a test asks for the frame after this.
     pub fn advance(&self, by: Duration) {
         self.clock.advance(by);
+    }
+
+    /// Runs one tick now rather than waiting up to a second for the next, and returns once the
+    /// core has handled it.
+    pub async fn tick(&mut self) {
+        let core_tx = self.server.as_ref().expect("server").core_tx.clone();
+        core_tx
+            .send(CoreMsg::Tick)
+            .await
+            .expect("the core is running");
+        // The core handles its messages in order, so the answer to this comes after the tick.
+        self.api("server.info", serde_json::json!({}))
+            .await
+            .expect("server.info");
+    }
+
+    /// Routes `host` to `remote`'s socket and adds it as a remote of this server, which
+    /// answers once the link is live (decision 0069).
+    pub async fn link_to(&mut self, remote: &Harness, host: &str) {
+        self.links.route(host, remote.socket_path().to_path_buf());
+        if let Err(e) = self
+            .api("remote.add", serde_json::json!({ "host": host }))
+            .await
+        {
+            panic!("remote.add {host} was refused: {}", e.message);
+        }
     }
 
     /// This client's screen with its styles, for a test about a colour. `frame` is the text

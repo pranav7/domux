@@ -182,11 +182,18 @@ struct PaneOnly {
     pane: String,
 }
 
+impl FromRemote {
+    /// The type byte of a tree, which the local side reads on its own: a tree that does not
+    /// read is skipped and the copy kept, where any other frame that does not read ends the
+    /// link.
+    pub const TREE_KIND: u8 = 0x10;
+}
+
 impl Frame for FromRemote {
     fn kind(&self) -> u8 {
         match self {
             FromRemote::Hello(_) => 0x01,
-            FromRemote::Tree(_) => 0x10,
+            FromRemote::Tree(_) => FromRemote::TREE_KIND,
             FromRemote::Screen { .. } => 0x11,
             FromRemote::Output { .. } => 0x12,
             FromRemote::FocusRequest(_) => 0x13,
@@ -209,7 +216,7 @@ impl Frame for FromRemote {
     fn from_frame(kind: u8, body: &[u8]) -> Result<Option<Self>, ProtoError> {
         Ok(Some(match kind {
             0x01 => FromRemote::Hello(from_json(body)?),
-            0x10 => FromRemote::Tree(from_json(body)?),
+            FromRemote::TREE_KIND => FromRemote::Tree(from_json(body)?),
             0x11 => {
                 let (pane, bytes) = split_pane_body(body)?;
                 FromRemote::Screen { pane, bytes }
@@ -325,6 +332,33 @@ impl LinkDecoder {
     // Not `Iterator::next`: the message type is chosen per call, and decoding can fail.
     #[allow(clippy::should_implement_trait)]
     pub fn next<M: Frame>(&mut self) -> Result<Option<Decoded<M>>, ProtoError> {
+        let Some(end) = self.whole_frame()? else {
+            return Ok(None);
+        };
+        let kind = self.buf[4];
+        let decoded = match M::from_frame(kind, &self.buf[5..end])? {
+            Some(msg) => Decoded::Message(msg),
+            None => Decoded::Unknown(kind),
+        };
+        self.buf.drain(..end);
+        Ok(Some(decoded))
+    }
+
+    /// The next whole frame as its type byte and its body, consumed whether or not its body
+    /// reads, so a caller can skip one frame that does not and go on. A length the decoder
+    /// refuses is still terminal, because nothing after it can be found.
+    pub fn next_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ProtoError> {
+        let Some(end) = self.whole_frame()? else {
+            return Ok(None);
+        };
+        let kind = self.buf[4];
+        let body = self.buf[5..end].to_vec();
+        self.buf.drain(..end);
+        Ok(Some((kind, body)))
+    }
+
+    /// Where the frame at the front of the buffer ends, once all of it is there.
+    fn whole_frame(&self) -> Result<Option<usize>, ProtoError> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -336,16 +370,7 @@ impl LinkDecoder {
             return Err(ProtoError::Decode("frame has no type".to_string()));
         }
         let end = 4 + len as usize;
-        if self.buf.len() < end {
-            return Ok(None);
-        }
-        let kind = self.buf[4];
-        let decoded = match M::from_frame(kind, &self.buf[5..end])? {
-            Some(msg) => Decoded::Message(msg),
-            None => Decoded::Unknown(kind),
-        };
-        self.buf.drain(..end);
-        Ok(Some(decoded))
+        Ok((self.buf.len() >= end).then_some(end))
     }
 }
 
@@ -643,6 +668,24 @@ mod tests {
             length_prefix(usize::MAX),
             Err(ProtoError::FrameTooLarge(u32::MAX))
         ));
+    }
+
+    #[test]
+    fn a_frame_whose_body_does_not_read_can_be_skipped_whole() {
+        let mut stream = 3u32.to_be_bytes().to_vec();
+        stream.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
+        let hello = FromRemote::Hello(LinkHello::ours());
+        stream.extend(encode(&hello).unwrap());
+        let mut decoder = LinkDecoder::default();
+        decoder.push(&stream);
+
+        let (kind, body) = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(kind, FromRemote::TREE_KIND);
+        assert!(FromRemote::from_frame(kind, &body).is_err());
+        assert_eq!(
+            decoder.next::<FromRemote>().unwrap(),
+            Some(Decoded::Message(hello))
+        );
     }
 
     #[test]

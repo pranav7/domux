@@ -9,6 +9,7 @@ pub mod focus;
 pub mod list;
 pub mod pane;
 pub mod project;
+pub mod remote;
 pub mod server;
 pub mod sidebar;
 pub mod stay_awake;
@@ -117,6 +118,12 @@ pub struct Ctx<'a> {
     /// Focus moves a program in a watched pane asked for, which the core sends to each link
     /// that watches the pane.
     pub focus_requests: Vec<(PaneId, FocusDir)>,
+    /// This server's links to its remotes (decision 0069). `remote.list` reads their state and
+    /// `remote.remove` ends one.
+    pub links: &'a mut crate::remote::Links,
+    /// The links the core connects once the handler returns. One that carries the reply
+    /// answers the call when the link is live, with `defer_reply` set.
+    pub connects: Vec<crate::remote::Connect>,
 }
 
 impl Ctx<'_> {
@@ -354,6 +361,10 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         StayAwakeEnable(_) => stay_awake::enable(ctx),
         StayAwakeDisable(_) => stay_awake::disable(ctx),
         StayAwakeToggle(_) => stay_awake::toggle(ctx),
+        RemoteAdd(p) => remote::add(ctx, p),
+        RemoteList(_) => remote::list(ctx),
+        RemoteConnect(p) => remote::connect(ctx, p),
+        RemoteRemove(p) => remote::remove(ctx, p),
     }
 }
 

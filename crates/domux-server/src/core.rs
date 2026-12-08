@@ -7,6 +7,7 @@ use crate::facts::FactRegistry;
 use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
 use crate::remote::serve::{self, Served, ServedId};
+use crate::remote::{Connect, Links};
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -22,7 +23,8 @@ use domux_core::model::{
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
-use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkReply, Watch};
+use domux_core::remote::wire::{FromLocal, FromRemote, LinkCall, LinkHello, LinkReply, Watch};
+use domux_core::remote::LinkState;
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
 use std::collections::{HashMap, HashSet};
@@ -113,6 +115,33 @@ pub enum CoreMsg {
     /// A served link's connection ended.
     ServedGone {
         link: ServedId,
+    },
+    /// A line ssh printed during an attempt at a link to `host` (decision 0069). Each `Link`
+    /// message carries its attempt, and one from an attempt that is no longer the current one
+    /// is dropped.
+    LinkLine {
+        host: String,
+        attempt: u64,
+        line: String,
+    },
+    /// The remote said a hello this build reads, so the link is live.
+    LinkOpened {
+        host: String,
+        attempt: u64,
+        hello: LinkHello,
+    },
+    /// A message from the remote after its hello.
+    LinkIn {
+        host: String,
+        attempt: u64,
+        msg: FromRemote,
+    },
+    /// The attempt ended. `reason` is the sentence when this side ended it, and `None` when
+    /// the remote or ssh did, which leaves the last line ssh printed as the reason.
+    LinkEnded {
+        host: String,
+        attempt: u64,
+        reason: Option<String>,
     },
     Shutdown,
 }
@@ -297,6 +326,8 @@ struct Dispatched {
     deferred: bool,
     /// `server.upgrade` accepted this binary, and its caller is answered by the upgrade.
     upgrade: Option<PathBuf>,
+    /// The links the handler asked to connect.
+    connects: Vec<Connect>,
 }
 
 /// An upgrade under way (decision 0046). It moves through its stages between batches, on the
@@ -518,6 +549,8 @@ pub struct Core {
     jobs_in_flight: usize,
     /// The links other machines' domux opened to this server (decision 0069).
     pub served: Served,
+    /// This server's links to its remotes (decision 0069).
+    pub links: Links,
 }
 
 impl Core {
@@ -635,6 +668,7 @@ impl Core {
             upgraded_at: None,
             jobs_in_flight: 0,
             served: Served::default(),
+            links: Links::default(),
         };
         // Before the seed below and before anything is spawned or resumed. A record whose
         // path is gone must not reach `ensure_every_workspace_has_a_tab`, which would give it
@@ -1331,6 +1365,15 @@ impl Core {
         self.subscribers.clear();
         // The links end with this process, and the other side connects again (decision 0069).
         self.served.links.clear();
+        // This server's own links too: each task kills its ssh and waits for it, so no ssh is
+        // left behind the exec. The new server connects them again on its first tick, and so
+        // does this one if the exec does not happen.
+        let ending = self.links.drop_all(&ApiError::unavailable(
+            "the server is upgrading; try again once it has",
+        ));
+        for task in ending {
+            let _ = tokio::time::timeout(WRITER_WAIT, task).await;
+        }
         if let Some(acceptor) = &self.acceptor {
             let deadline = Instant::now() + WRITER_WAIT;
             while acceptor
@@ -1567,6 +1610,22 @@ impl Core {
             CoreMsg::ServedGone { link } => {
                 self.served.links.remove(&link);
             }
+            CoreMsg::LinkLine {
+                host,
+                attempt,
+                line,
+            } => self.link_line(&host, attempt, line),
+            CoreMsg::LinkOpened {
+                host,
+                attempt,
+                hello,
+            } => self.link_opened(&host, attempt, &hello),
+            CoreMsg::LinkIn { host, attempt, msg } => self.link_in(&host, attempt, msg),
+            CoreMsg::LinkEnded {
+                host,
+                attempt,
+                reason,
+            } => self.link_ended(&host, attempt, reason),
             CoreMsg::Shutdown => self.stopping = true,
         }
     }
@@ -2088,11 +2147,19 @@ impl Core {
             };
             self.start_job(job, carried, client.clone());
         }
-        // A handler that deferred and queued nothing would leave the caller waiting for
-        // ever. No handler does that today - `project.add` is the only one that defers and
-        // it always queues - so nothing reaches this and no test pins it. It is here
-        // because the cost of the state it guards against is a hung caller rather than a
-        // wrong answer, and a hung caller is invisible in a suite.
+        // A connect that carries the answer takes it when no job did: `remote.add` and
+        // `remote.connect` are answered once the link is live (decision 0069).
+        for connect in done.connects {
+            let carried = match connect.carries_reply {
+                true => reply.take().map(|tx| JobReply { id: id.clone(), tx }),
+                false => None,
+            };
+            self.connect_carrying(&connect.host, connect.foreground, carried);
+        }
+        // A handler that deferred and queued neither a job nor a connect would leave the
+        // caller waiting for ever. No handler does that today, so nothing reaches this and no
+        // test pins it. It is here because the cost of the state it guards against is a hung
+        // caller rather than a wrong answer, and a hung caller is invisible in a suite.
         if let Some(tx) = reply {
             let _ = tx.send(Response::err(
                 id,
@@ -2264,6 +2331,273 @@ impl Core {
         self.served.slot(&tree, now);
     }
 
+    /// Every remote whose link is down and due, and every remote not tried since this server
+    /// started, connects in the background. The copy from the state file is on screen from
+    /// the start, before any link is live (decision 0069).
+    fn connect_due_links(&mut self) {
+        let now = self.deps.clock.now();
+        let due: Vec<String> = self
+            .model
+            .remotes
+            .iter()
+            .map(|r| r.host.clone())
+            .filter(|host| match self.links.runtimes.get(host) {
+                None => true,
+                Some(runtime) => {
+                    runtime.state == LinkState::Down && runtime.next_at.is_some_and(|at| at <= now)
+                }
+            })
+            .collect();
+        for host in due {
+            self.connect(&host, false);
+        }
+    }
+
+    /// Connects to `host`. A foreground connect is one the user asked for: ssh runs without
+    /// `BACKGROUND_ENV`, and what it prints shows as toasts.
+    pub fn connect(&mut self, host: &str, foreground: bool) {
+        self.connect_carrying(host, foreground, None);
+    }
+
+    /// `connect`, answering `waiter` once the link is live, or with the reason it is not. A
+    /// link that is already live answers at once, and an attempt in flight is joined, unless
+    /// it is a background attempt and this one is not: that one ends and a foreground attempt
+    /// takes its place.
+    fn connect_carrying(&mut self, host: &str, foreground: bool, waiter: Option<JobReply>) {
+        let refuse = |waiter: Option<JobReply>, error: ApiError| {
+            if let Some(waiter) = waiter {
+                let _ = waiter.tx.send(Response::err(waiter.id, error));
+            }
+        };
+        let Some(remote) = self.model.remote(host).cloned() else {
+            refuse(waiter, domux_core::model::remote::not_a_remote(host));
+            return;
+        };
+        if self.upgrade.is_some() {
+            refuse(
+                waiter,
+                ApiError::busy("the server is upgrading; try again once it has"),
+            );
+            return;
+        }
+        let runtime = self.links.runtime(host);
+        match runtime.state {
+            LinkState::Live => {
+                if let Some(waiter) = waiter {
+                    self.answer_with_remote(waiter, host);
+                }
+                return;
+            }
+            LinkState::Connecting if runtime.foreground || !foreground => {
+                runtime.waiters.extend(waiter);
+                return;
+            }
+            _ => {}
+        }
+        // The attempt this one replaces, if any, ends here: its task kills its ssh.
+        drop(runtime.end_attempt());
+        let attempt = self.links.next_attempt();
+        let runtime = self.links.runtime(host);
+        runtime.attempt = attempt;
+        runtime.state = LinkState::Connecting;
+        runtime.foreground = foreground;
+        runtime.next_at = None;
+        runtime.waiters.extend(waiter);
+        self.pending_events.push(Event::RemoteState {
+            remote: host.to_string(),
+            state: LinkState::Connecting,
+        });
+        self.view_dirty = true;
+        match self.deps.links.spawn(&remote, !foreground) {
+            Ok(transport) => {
+                let (tx, rx) = mpsc::channel(crate::remote::LINK_QUEUE);
+                let task = tokio::spawn(crate::remote::run(
+                    host.to_string(),
+                    attempt,
+                    transport,
+                    rx,
+                    self.core_tx.clone(),
+                ));
+                let runtime = self.links.runtime(host);
+                runtime.tx = Some(tx);
+                runtime.child_task = Some(task);
+            }
+            Err(e) => self.link_ended(host, attempt, Some(e.to_string())),
+        }
+    }
+
+    /// Answers a call with the remote as `remote.list` reports it.
+    fn answer_with_remote(&self, waiter: JobReply, host: &str) {
+        let response = match api::remote::info(&self.model, &self.links, host) {
+            Some(info) => match serde_json::to_value(info) {
+                Ok(value) => Response::ok(waiter.id, value),
+                Err(e) => Response::err(waiter.id, ApiError::internal(e.to_string())),
+            },
+            None => Response::err(waiter.id, domux_core::model::remote::not_a_remote(host)),
+        };
+        let _ = waiter.tx.send(response);
+    }
+
+    /// A line ssh printed. It is kept as the reason a failure gives, and a foreground attempt
+    /// shows it as a toast while it connects. A background attempt shows nothing, so a machine
+    /// that is asleep does not toast on every retry.
+    fn link_line(&mut self, host: &str, attempt: u64, line: String) {
+        let now = self.deps.clock.now();
+        let Some(runtime) = self.links.current(host, attempt) else {
+            return;
+        };
+        let toast = runtime.foreground && runtime.state == LinkState::Connecting;
+        runtime.last_line = Some(line.clone());
+        if toast {
+            self.toast = Some(crate::toast::Toast::new(format!("{host}: {line}"), now));
+            self.view_dirty = true;
+        }
+    }
+
+    /// The remote said a hello this build reads: the link is live, the remote is told the
+    /// colours of the terminal used last, and every caller waiting on the connect is answered.
+    fn link_opened(&mut self, host: &str, attempt: u64, hello: &LinkHello) {
+        let now = self.deps.clock.now();
+        let colours = self
+            .model
+            .most_recent_client()
+            .and_then(|id| self.model.client(&id))
+            .map(|view| view.caps.colors.clone());
+        let Some(runtime) = self.links.current(host, attempt) else {
+            return;
+        };
+        tracing::info!(
+            "the link to {host} is live, to {} {}",
+            domux_core::names::PRODUCT_NAME,
+            hello.version
+        );
+        runtime.state = LinkState::Live;
+        runtime.failures = 0;
+        runtime.next_at = None;
+        // A line from the connect is not a reason for anything that happens after it.
+        runtime.last_line = None;
+        if let (Some(tx), Some(colours)) = (&runtime.tx, colours) {
+            let _ = tx.try_send(FromLocal::Colours(colours));
+        }
+        let waiters = std::mem::take(&mut runtime.waiters);
+        let foreground = runtime.foreground;
+        for waiter in waiters {
+            self.answer_with_remote(waiter, host);
+        }
+        self.pending_events.push(Event::RemoteState {
+            remote: host.to_string(),
+            state: LinkState::Live,
+        });
+        if foreground {
+            self.toast = Some(crate::toast::Toast::new(
+                format!("Connected to {host}"),
+                now,
+            ));
+        }
+        self.view_dirty = true;
+    }
+
+    /// A message from a live link.
+    fn link_in(&mut self, host: &str, attempt: u64, msg: FromRemote) {
+        let live = self
+            .links
+            .current(host, attempt)
+            .is_some_and(|runtime| runtime.state == LinkState::Live);
+        if !live {
+            return;
+        }
+        match msg {
+            FromRemote::Tree(tree) => self.apply_remote_tree(host, &tree),
+            // A second hello says nothing new. Screens, output and focus requests answer a
+            // watch, and replies answer a call, and this server sends neither yet.
+            FromRemote::Hello(_)
+            | FromRemote::Screen { .. }
+            | FromRemote::Output { .. }
+            | FromRemote::FocusRequest(_)
+            | FromRemote::Reply(_) => {}
+        }
+    }
+
+    /// Swaps the copy of `host` for `tree`. A tree the model refuses leaves the copy as it was
+    /// and the link up, and the next tree replaces it.
+    fn apply_remote_tree(&mut self, host: &str, tree: &domux_core::remote::tree::Tree) {
+        let applied = match self.model.apply_tree(host, tree) {
+            Ok(applied) => applied,
+            Err(e) => {
+                tracing::warn!(
+                    "a tree from {host} was refused, so the copy is kept: {}",
+                    e.message
+                );
+                return;
+            }
+        };
+        for (key, fact) in applied.facts {
+            let changed = shown(self.facts.get(&key)) != shown(fact.as_ref());
+            let present = fact.is_some();
+            self.facts.set(key.clone(), fact);
+            if changed {
+                self.pending_events
+                    .push(Event::FactUpdated { key, present });
+                self.view_dirty = true;
+            }
+        }
+        for pane in &applied.gone_panes {
+            if let Some(mut runtime) = self.panes.remove(pane) {
+                runtime.pty.kill();
+            }
+            self.pane_started_at.remove(pane);
+        }
+        self.pending_events.extend(applied.events);
+        if applied.changed {
+            let moved = api::remote::reseat_clients(&mut self.model);
+            self.pending_events.extend(moved);
+            self.view_dirty = true;
+        }
+    }
+
+    /// The attempt ended. A link that was live is tried again on the next tick; any other
+    /// failure waits `retry_delay`, longer after each one. Every caller waiting on the connect
+    /// is told why, and a foreground attempt says it in a toast too.
+    fn link_ended(&mut self, host: &str, attempt: u64, reason: Option<String>) {
+        let now = self.deps.clock.now();
+        let Some(runtime) = self.links.current(host, attempt) else {
+            return;
+        };
+        let was_live = runtime.state == LinkState::Live;
+        runtime.state = LinkState::Down;
+        runtime.tx = None;
+        runtime.child_task = None;
+        if reason.is_some() {
+            runtime.last_line = reason;
+        }
+        if was_live {
+            runtime.next_at = Some(now);
+            runtime.foreground = false;
+        } else {
+            runtime.failures = runtime.failures.saturating_add(1);
+            let wait = domux_core::remote::retry_delay(runtime.failures);
+            runtime.next_at = Some(now + chrono::Duration::from_std(wait).unwrap_or_default());
+        }
+        let said = match &runtime.last_line {
+            Some(line) => format!("{host} could not be reached: {line}"),
+            None => format!("{host} could not be reached"),
+        };
+        runtime.refuse_waiters(&ApiError::unavailable(said.clone()));
+        let toast = runtime.foreground && !was_live;
+        match was_live {
+            true => tracing::info!("the link to {host} ended, so it is tried again"),
+            false => tracing::info!("{said}"),
+        }
+        self.pending_events.push(Event::RemoteState {
+            remote: host.to_string(),
+            state: LinkState::Down,
+        });
+        if toast {
+            self.toast = Some(crate::toast::Toast::new(said, now));
+        }
+        self.view_dirty = true;
+    }
+
     /// The one entry point for methods, from the API and from keys.
     pub fn dispatch(
         &mut self,
@@ -2299,6 +2633,9 @@ impl Core {
         // failure reaches that client's hint row instead (`Core::answer`).
         for job in done.jobs {
             self.start_job(job, None, client.clone());
+        }
+        for connect in done.connects {
+            self.connect_carrying(&connect.host, connect.foreground, None);
         }
         done.result
     }
@@ -2351,6 +2688,8 @@ impl Core {
             link_areas: &link_areas,
             link_watched: &link_watched,
             focus_requests: Vec::new(),
+            links: &mut self.links,
+            connects: Vec::new(),
         };
         let result = api::dispatch(method, &mut ctx);
         let events = std::mem::take(&mut ctx.events);
@@ -2366,6 +2705,7 @@ impl Core {
         let deferred = ctx.defer_reply;
         let upgrade = ctx.upgrade.take();
         let focus_requests = std::mem::take(&mut ctx.focus_requests);
+        let connects = std::mem::take(&mut ctx.connects);
         drop(ctx);
         self.served.focus_requests(&focus_requests);
         if stop {
@@ -2388,6 +2728,7 @@ impl Core {
             jobs,
             deferred,
             upgrade,
+            connects,
         }
     }
 
@@ -3216,6 +3557,7 @@ impl Core {
         self.refresh_holds();
         if self.upgrade.is_none() {
             self.start_due_fetches();
+            self.connect_due_links();
         }
     }
 
@@ -4201,7 +4543,11 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | StayAwakeDisable(_)
         | StayAwakeToggle(_)
         | PaneClaimPassthrough(_)
-        | PaneReleasePassthrough(_) => None,
+        | PaneReleasePassthrough(_)
+        | RemoteAdd(_)
+        | RemoteList(_)
+        | RemoteConnect(_)
+        | RemoteRemove(_) => None,
     }
 }
 
@@ -4268,6 +4614,7 @@ mod tests {
                 exec: Arc::new(crate::testing::FakeExec::default()),
                 id_seed: 7,
                 platform: "macos".into(),
+                links: Arc::new(crate::remote::spawn::FakeLinkSpawner::default()),
             },
         };
         let core = Core::new(
@@ -6416,8 +6763,9 @@ mod tests {
     /// would write that agent's name over the tree's command and bind a local process to the
     /// remote's record. The record's transcript is eleven minutes still, so a quiet check that
     /// read it would take the row to `unknown`.
-    #[test]
-    fn the_tick_leaves_a_remote_record_alone() {
+    // A tokio test, because the tick connects the remote it finds, and a link is a task.
+    #[tokio::test]
+    async fn the_tick_leaves_a_remote_record_alone() {
         let dir = tempfile::tempdir().unwrap();
         let inspector = Arc::new(FakeInspector::default());
         let (mut core, _rx) = core_from(
@@ -6996,5 +7344,93 @@ mod tests {
             0,
             "and the next tick lets its index go"
         );
+    }
+
+    /// A core with the remote `devbox` recorded and its link live on attempt 1, as
+    /// `link_opened` leaves it.
+    fn core_with_a_live_link(dir: &Path) -> Core {
+        let mut core = core(dir);
+        core.model.add_remote("devbox", "domux").unwrap();
+        let runtime = core.links.runtime("devbox");
+        runtime.attempt = 1;
+        runtime.state = LinkState::Live;
+        core
+    }
+
+    fn remote_tree(projects: serde_json::Value) -> FromRemote {
+        FromRemote::Tree(
+            serde_json::from_value(serde_json::json!({ "projects": projects })).unwrap(),
+        )
+    }
+
+    fn remote_project(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "workspaces": [{
+                "id": "w_0001",
+                "handle": "main",
+                "tabs": [{
+                    "id": "t_0001",
+                    "layout": {"node": "leaf", "kind": "terminal", "id": "p_0001", "cwd": "/api"},
+                    "focused": "p_0001",
+                }],
+            }],
+        })
+    }
+
+    fn copied_names(core: &Core) -> Vec<String> {
+        core.model
+            .projects
+            .iter()
+            .filter(|p| p.remote.is_some())
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_tree_the_model_refuses_keeps_the_copy_and_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: remote_tree(serde_json::json!([remote_project("pr_0001", "api")])),
+        });
+        assert_eq!(copied_names(&core), ["api"]);
+
+        // The same project twice, which `apply_tree` refuses.
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 1,
+            msg: remote_tree(serde_json::json!([
+                remote_project("pr_0001", "web"),
+                remote_project("pr_0001", "web"),
+            ])),
+        });
+
+        assert_eq!(copied_names(&core), ["api"]);
+        assert_eq!(core.links.state("devbox"), LinkState::Live);
+    }
+
+    #[test]
+    fn a_message_from_an_attempt_that_is_not_the_current_one_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt: 0,
+            msg: remote_tree(serde_json::json!([remote_project("pr_0001", "api")])),
+        });
+        core.handle(CoreMsg::LinkEnded {
+            host: "devbox".into(),
+            attempt: 0,
+            reason: Some("an old attempt".into()),
+        });
+
+        assert!(copied_names(&core).is_empty());
+        assert_eq!(core.links.state("devbox"), LinkState::Live);
+        assert_eq!(core.links.last_line("devbox"), None);
     }
 }

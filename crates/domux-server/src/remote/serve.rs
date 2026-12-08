@@ -352,12 +352,15 @@ pub fn screen(runtime: Option<&PaneRuntime>) -> Vec<u8> {
 }
 
 /// This server's Navigator as the link's tree: its projects, workspaces, tabs and panes, each
-/// workspace's branch and pull request, and its agent records.
+/// workspace's branch and pull request, and its agent records. Only its own: the copy of a
+/// remote of this server is that remote's to serve, so a machine that is both local and remote
+/// never passes a copy on.
 pub fn tree(model: &Model, facts: &FactRegistry, holds: &HashSet<PaneId>, through: u64) -> Tree {
     let fact = |key: FactKey| facts.get(&key).cloned();
     let projects = model
         .projects
         .iter()
+        .filter(|p| p.remote.is_none())
         .map(|p| TreeProject {
             id: p.id.0.clone(),
             name: p.name.clone(),
@@ -404,6 +407,7 @@ pub fn tree(model: &Model, facts: &FactRegistry, holds: &HashSet<PaneId>, throug
     let agents = model
         .agents
         .iter()
+        .filter(|a| a.remote.is_none())
         .map(|a| TreeAgent {
             id: a.id.0.clone(),
             kind: a.kind,
@@ -736,6 +740,39 @@ mod tests {
         let msgs = sent(&mut rx);
         assert_eq!(msgs.len(), sent_outputs + 2);
         assert_eq!(kinds(&msgs[sent_outputs..]), ["tree", "reply"]);
+    }
+
+    #[test]
+    fn the_tree_leaves_out_the_copy_of_a_remote() {
+        let mut model = Model::new(7);
+        model.add_folder_project(PathBuf::from("/work")).unwrap();
+        model.add_remote("devbox", "domux").unwrap();
+        let theirs: Tree = serde_json::from_value(json!({
+            "projects": [{
+                "id": "pr_0001",
+                "name": "api",
+                "workspaces": [{
+                    "id": "w_0001",
+                    "handle": "main",
+                    "tabs": [{
+                        "id": "t_0001",
+                        "layout": {"node": "leaf", "kind": "terminal", "id": "p_0001", "cwd": "/api"},
+                        "focused": "p_0001",
+                    }],
+                }],
+            }],
+            "agents": [{"id": "a_0001", "kind": "claude", "workspace": "w_0001"}],
+        }))
+        .unwrap();
+        model.apply_tree("devbox", &theirs).unwrap();
+        assert_eq!(model.projects.len(), 2);
+        assert_eq!(model.agents.len(), 1);
+
+        let served = tree(&model, &FactRegistry::new(), &HashSet::new(), 0);
+
+        let names: Vec<&str> = served.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["work"]);
+        assert!(served.agents.is_empty(), "{:?}", served.agents);
     }
 
     #[test]

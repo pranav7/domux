@@ -911,6 +911,12 @@ methods! {
     StayAwakeEnable = "stay_awake.enable": NoParams => StayAwakeResult,
     StayAwakeDisable = "stay_awake.disable": NoParams => StayAwakeResult,
     StayAwakeToggle = "stay_awake.toggle": NoParams => StayAwakeResult,
+    // Remotes (decision 0069): another machine's domux server, reached over ssh. No client:
+    // a remote is the server's, as a project is.
+    RemoteAdd = "remote.add": RemoteAddParams => RemoteInfo,
+    RemoteList = "remote.list": NoParams => Vec<RemoteInfo>,
+    RemoteConnect = "remote.connect": RemoteTargetParams => RemoteInfo,
+    RemoteRemove = "remote.remove": RemoteTargetParams => Ack,
 }
 
 /// Replace the running server with `binary`, keeping every pane (decision 0046). A server that
@@ -1337,6 +1343,53 @@ pub struct StayAwakeResult {
     pub note: Option<String>,
 }
 
+/// Records a machine as a remote and connects to it in the foreground. The answer comes once
+/// the link is live, or with the reason it could not be reached.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAddParams {
+    /// The ssh host, as you give it to ssh.
+    pub host: String,
+    /// The command ssh runs on the remote before `link`. Absent means `domux`.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+impl Params for RemoteAddParams {
+    fn from_args(args: &[String]) -> Result<Self, ApiError> {
+        Ok(RemoteAddParams {
+            host: arg(args, 0, "host")?,
+            command: args.get(1).cloned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteTargetParams {
+    /// The ssh host the remote was added with.
+    pub host: String,
+}
+impl Params for RemoteTargetParams {
+    fn from_args(args: &[String]) -> Result<Self, ApiError> {
+        Ok(RemoteTargetParams {
+            host: arg(args, 0, "host")?,
+        })
+    }
+}
+
+/// One remote as `remote.list` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteInfo {
+    pub host: String,
+    /// The command ssh runs on the remote before `link`.
+    pub command: String,
+    pub state: LinkState,
+    /// The last line ssh printed, or the reason the link ended, when there is one.
+    pub last_line: Option<String>,
+    /// How many of the remote's projects the copy holds.
+    pub projects: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,6 +1463,10 @@ mod tests {
         "stay_awake.enable",
         "stay_awake.disable",
         "stay_awake.toggle",
+        "remote.add",
+        "remote.list",
+        "remote.connect",
+        "remote.remove",
     ];
 
     #[test]
@@ -1620,6 +1677,10 @@ mod tests {
             ("stay_awake.enable", serde_json::json!({})),
             ("stay_awake.disable", serde_json::json!({})),
             ("stay_awake.toggle", serde_json::json!({})),
+            ("remote.add", serde_json::json!({"host": "devbox"})),
+            ("remote.list", serde_json::json!({})),
+            ("remote.connect", serde_json::json!({"host": "devbox"})),
+            ("remote.remove", serde_json::json!({"host": "devbox"})),
         ];
         assert_eq!(cases.len(), EXPECTED_METHOD_NAMES.len());
         for (name, mut params) in cases {
