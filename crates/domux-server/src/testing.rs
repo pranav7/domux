@@ -144,6 +144,9 @@ struct HeadlessClient {
     buffer: Buffer,
     cursor: Option<CursorState>,
     clipboard: Vec<String>,
+    /// Every `ClipboardFromPane` the server sent, in order: a program's writes, apart from
+    /// copy mode's.
+    pane_clipboard: Vec<String>,
     detached: Option<String>,
     bells: usize,
     /// Every `FollowColors` the server sent, in order.
@@ -563,6 +566,7 @@ impl Harness {
             buffer: Buffer::empty(Rect::new(0, 0, cols, rows)),
             cursor: None,
             clipboard: Vec::new(),
+            pane_clipboard: Vec::new(),
             detached: None,
             bells: 0,
             follow_colors: Vec::new(),
@@ -1113,6 +1117,12 @@ impl Harness {
         self.clients[&client].clipboard.clone()
     }
 
+    /// The texts programs in panes wrote to this client's clipboard (decision 0070).
+    pub async fn pane_clipboard(&mut self, client: ClientId) -> Vec<String> {
+        self.pump(&client, Duration::from_millis(50)).await;
+        self.clients[&client].pane_clipboard.clone()
+    }
+
     /// How many bells the server has rung at this client.
     pub async fn bells(&mut self, client: ClientId) -> usize {
         self.pump(&client, Duration::from_millis(50)).await;
@@ -1421,6 +1431,7 @@ fn apply(c: &mut HeadlessClient, msg: ServerMsg) {
             c.cursor = cursor;
         }
         ServerMsg::Clipboard(text) => c.clipboard.push(text),
+        ServerMsg::ClipboardFromPane(text) => c.pane_clipboard.push(text),
         ServerMsg::Bell => c.bells += 1,
         ServerMsg::Detached { reason } => c.detached = Some(reason),
         ServerMsg::FollowColors(follow) => c.follow_colors.push(follow),
