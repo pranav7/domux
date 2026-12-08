@@ -293,7 +293,8 @@ async fn offer_install(host: &str) -> anyhow::Result<()> {
 }
 
 /// `remote list`: one row per remote, and under a remote that is down the last line ssh
-/// printed, or the reason the link ended.
+/// printed, or the reason the link ended. Under a live remote, the reason its copy stopped
+/// following it, when a tree could not be read.
 async fn list(as_json: bool) -> anyhow::Result<()> {
     if as_json {
         let remotes = call("remote.list", json!({})).await?;
@@ -323,7 +324,8 @@ fn rows(remotes: &[RemoteInfo]) -> Vec<String> {
             projects_phrase(r.projects)
         );
         lines.push(row);
-        if let (LinkState::Down, Some(last)) = (r.state, &r.last_line) {
+        // A connecting remote's line is ssh's progress, which the next state replaces.
+        if let (LinkState::Down | LinkState::Live, Some(last)) = (r.state, &r.last_line) {
             lines.push(format!("  {last}"));
         }
     }
@@ -446,6 +448,18 @@ mod tests {
                 "gpu       down        1 project",
                 "  ssh: connect to host gpu port 22: timed out",
                 "build-01  connecting  0 projects",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_live_remote_whose_tree_could_not_be_read_says_so_under_its_row() {
+        let sentence = "devbox sent its projects in a form this domux cannot read; run the same domux version on both machines";
+        assert_eq!(
+            rows(&[info("devbox", LinkState::Live, Some(sentence), 2)]),
+            [
+                "devbox  live  2 projects".to_string(),
+                format!("  {sentence}")
             ]
         );
     }

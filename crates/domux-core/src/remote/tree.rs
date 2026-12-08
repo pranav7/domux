@@ -16,7 +16,9 @@ pub struct Tree {
     /// The sequence number of the last call this tree includes the result of.
     #[serde(default)]
     pub through: u64,
-    #[serde(default)]
+    /// A project this build cannot read, such as one holding a layout node or a workspace
+    /// handle a newer remote added, is dropped and the rest are kept, as an agent is.
+    #[serde(default, deserialize_with = "lenient")]
     pub projects: Vec<TreeProject>,
     /// An agent record this build cannot read, such as a state a newer remote added, is
     /// dropped and the rest of the tree is kept.
@@ -217,6 +219,82 @@ mod tests {
         assert!(project.name.is_empty() && project.workspaces.is_empty());
         assert_eq!(tree.through, 0);
         assert!(tree.agents.is_empty());
+    }
+
+    #[test]
+    fn a_tree_drops_a_project_it_cannot_read_and_keeps_the_rest() {
+        let tree: Tree = serde_json::from_value(json!({
+            "projects": [
+                {"id": "pr_0001", "name": "api"},
+                {"id": "pr_0002", "workspaces": [{"id": "w_0001", "handle": {"lane": 3}}]},
+                {"id": "pr_0003", "name": "web"},
+            ],
+        }))
+        .unwrap();
+        let ids: Vec<&str> = tree.projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["pr_0001", "pr_0003"]);
+    }
+
+    /// The tree carries three of the model's own types as they are: a project's kind, a
+    /// workspace's handle and a tab's layout. A change to how any of them serialises is a
+    /// change to the link, which an older remote or laptop may not read, so this pins the
+    /// document byte for byte and fails on such a change. Read it with decision 0069 before
+    /// updating it: such a change bumps `LINK_VERSION` or stays readable both ways.
+    #[test]
+    fn the_model_types_in_a_tree_serialise_as_the_link_expects() {
+        let golden = json!({
+            "through": 0,
+            "projects": [{
+                "id": "pr_0001",
+                "name": "api",
+                "root": "/home/me/api",
+                "kind": {"kind": "git", "default_branch": "main"},
+                "workspaces": [
+                    {
+                        "id": "w_0001",
+                        "handle": "main",
+                        "name": null,
+                        "path": "/home/me/api",
+                        "tabs": [{
+                            "id": "t_0001",
+                            "name": null,
+                            "layout": {
+                                "node": "split", "dir": "right", "ratio": 0.5,
+                                "first": {"node": "leaf", "kind": "terminal", "id": "p_0001", "cwd": "/home/me/api"},
+                                "second": {"node": "leaf", "kind": "terminal", "id": "p_0002", "cwd": "/home/me/api"},
+                            },
+                            "focused": "p_0001",
+                            "zoomed": null,
+                            "last_focused": null,
+                            "panes": [],
+                        }],
+                        "last_tab": null,
+                        "branch": null,
+                        "pr": null,
+                    },
+                    {
+                        "id": "w_0002",
+                        "handle": {"slot": 1},
+                        "name": null,
+                        "path": "/home/me/api/.domux/worktrees/workspace-1",
+                        "tabs": [],
+                        "last_tab": null,
+                        "branch": null,
+                        "pr": null,
+                    },
+                ],
+            }, {
+                "id": "pr_0002",
+                "name": "notes",
+                "root": "/home/me/notes",
+                "kind": {"kind": "folder"},
+                "workspaces": [],
+            }],
+            "agents": [],
+        });
+        let tree: Tree = serde_json::from_value(golden.clone()).unwrap();
+        assert_eq!(tree.projects.len(), 2, "every project read");
+        assert_eq!(serde_json::to_value(&tree).unwrap(), golden);
     }
 
     #[test]

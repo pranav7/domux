@@ -110,7 +110,10 @@ What the remote sends:
   directory, foreground command, title, whether a program holds the passthrough keys), each
   workspace's branch and pull request, and its agent records. One complete document at hello and
   after every change, at most every 100 ms. A complete document cannot leave the copy half
-  updated, and it is small. It holds the server's own objects only: the remote projects and
+  updated, and it is small. A project or agent record in it that this build cannot read is
+  dropped and the rest is kept. A tree that cannot be read at all leaves the copy as it was and
+  the link up; a toast says so once per attempt, and `remote list` says it under the remote
+  until a tree that reads arrives. It holds the server's own objects only: the remote projects and
   agents in its own copy are left out, so a machine that is a remote for one laptop and has
   remotes of its own never passes on another machine's copy.
 - **A pane's screen**, when the local server starts watching that pane: Ghostty's VT formatter
@@ -207,7 +210,9 @@ keeps its shape.
 
 A link is `connecting`, `live` or `down`. While it is down, the remote's rows stay where they
 are, dimmed, input to its panes is refused with a toast, and the last line ssh printed says why.
-The local server tries again in the background, from 2 seconds up to 2 minutes, with
+A link counts as having worked once it has been live for 30 seconds after its first tree; one
+that ends then is tried again at once, and one that ends sooner is a failed attempt. The local
+server tries again in the background, from 2 seconds up to 2 minutes, with
 `DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment, so a ProxyCommand that honours it does not
 wake a stopped machine. Selecting a remote's row while its link is down, or `domux remote
 connect`, connects in the foreground without that variable, and ssh's lines appear as toasts

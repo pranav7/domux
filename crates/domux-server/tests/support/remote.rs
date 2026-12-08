@@ -109,8 +109,16 @@ pub async fn tried_again(h: &mut Harness, attempts: usize) {
     }
 }
 
-/// Ends the live link and keeps it down: ssh says `line` and fails from now on.
+/// Moves the local clock past `STAYED_LIVE`, so the live link counts as one that worked and
+/// its end is tried again at once.
+pub fn stay_live(local: &Harness) {
+    local.advance(domux_server::remote::STAYED_LIVE);
+}
+
+/// Ends the live link, once it has stayed live, and keeps it down: ssh says `line` and fails
+/// from now on.
 pub async fn take_down(local: &mut Harness, remote: &mut Harness, line: &str) {
+    stay_live(local);
     local.links.refuse(HOST, &[line]);
     let attempts = local.links.attempts().len();
     // An upgrade ends every link the remote serves.

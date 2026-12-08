@@ -2615,7 +2615,11 @@ impl Core {
             hello.version
         );
         runtime.state = LinkState::Live;
-        runtime.failures = 0;
+        // `failures` stays until the link has stayed live (`link_ended`): a remote that says
+        // hello and fails at once must not be tried again on every tick.
+        runtime.live_since = None;
+        runtime.tree_unreadable = false;
+        runtime.unreadable_said = false;
         runtime.next_at = None;
         runtime.start_calls();
         // A line from the connect is not a reason for anything that happens after it.
@@ -2754,27 +2758,50 @@ impl Core {
     /// caller waiting on the connect is answered. A tree the model refused still answers them,
     /// with the copy it kept, rather than leaving them waiting on a tree that may not come.
     fn answer_waiters(&mut self, host: &str, attempt: u64) {
+        let now = self.deps.clock.now();
         let Some(runtime) = self.links.current(host, attempt) else {
             return;
         };
+        runtime.live_since.get_or_insert(now);
         runtime.first_tree = FirstTree::Read;
         for waiter in std::mem::take(&mut runtime.waiters) {
             self.answer_with_remote(waiter, host);
         }
     }
 
-    /// The first tree of a live link could not be read: every caller waiting on the connect is
-    /// refused, rather than left waiting for a tree that comes only after the next change on the
-    /// remote. The link stays up.
+    /// A tree of a live link could not be read. The link stays up and the copy stays as the
+    /// last tree left it, and `tree_not_read` says so. When it was the first tree, every caller
+    /// waiting on the connect is refused, rather than left waiting for a tree that comes only
+    /// after the next change on the remote.
     fn link_tree_unreadable(&mut self, host: &str, attempt: u64) {
         let Some(runtime) = self.links.current(host, attempt) else {
             return;
         };
-        if runtime.state != LinkState::Live || runtime.first_tree != FirstTree::Waiting {
+        if runtime.state != LinkState::Live {
             return;
         }
-        runtime.first_tree = FirstTree::Unreadable;
-        runtime.refuse_waiters(&ApiError::unavailable(unreadable_tree(host)));
+        if runtime.first_tree == FirstTree::Waiting {
+            runtime.first_tree = FirstTree::Unreadable;
+            runtime.refuse_waiters(&ApiError::unavailable(unreadable_tree(host)));
+        }
+        self.tree_not_read(host);
+    }
+
+    /// The copy of `host` no longer follows the remote, because a tree could not be read or
+    /// applied: `remote list` says why under the remote, and a toast says it once per attempt.
+    /// The next tree that applies takes the sentence away.
+    fn tree_not_read(&mut self, host: &str) {
+        let now = self.deps.clock.now();
+        let Some(runtime) = self.links.runtimes.get_mut(host) else {
+            return;
+        };
+        let sentence = unreadable_tree(host);
+        runtime.last_line = Some(sentence.clone());
+        runtime.tree_unreadable = true;
+        if !std::mem::replace(&mut runtime.unreadable_said, true) {
+            self.toast = Some(crate::toast::Toast::new(sentence, now));
+        }
+        self.view_dirty = true;
     }
 
     /// Swaps the copy of `host` for `tree`. A tree the model refuses leaves the copy as it was
@@ -2787,9 +2814,16 @@ impl Core {
                     "a tree from {host} was refused, so the copy is kept: {}",
                     e.message
                 );
+                self.tree_not_read(host);
                 return;
             }
         };
+        if let Some(runtime) = self.links.runtimes.get_mut(host) {
+            if std::mem::take(&mut runtime.tree_unreadable) {
+                runtime.last_line = None;
+                self.view_dirty = true;
+            }
+        }
         for (key, fact) in applied.facts {
             let changed = shown(self.facts.get(&key)) != shown(fact.as_ref());
             let present = fact.is_some();
@@ -2814,8 +2848,9 @@ impl Core {
         }
     }
 
-    /// The attempt ended. A link that was live is tried again on the next tick; any other
-    /// failure waits `retry_delay`, longer after each one. Every caller waiting on the connect
+    /// The attempt ended. A link that stayed live for `STAYED_LIVE` after its first tree is
+    /// tried again on the next tick; any other end is one more failure, and waits
+    /// `retry_delay`, longer after each one. Every caller waiting on the connect
     /// is told why, and a foreground attempt says it in a toast too.
     fn link_ended(&mut self, host: &str, attempt: u64, reason: Option<String>) {
         let now = self.deps.clock.now();
@@ -2823,6 +2858,13 @@ impl Core {
             return;
         };
         let was_live = runtime.state == LinkState::Live;
+        let stayed = was_live
+            && runtime.live_since.is_some_and(|since| {
+                now.signed_duration_since(since)
+                    .to_std()
+                    .is_ok_and(|live| live >= crate::remote::STAYED_LIVE)
+            });
+        runtime.live_since = None;
         runtime.state = LinkState::Down;
         runtime.tx = None;
         runtime.child_task = None;
@@ -2834,8 +2876,11 @@ impl Core {
             runtime.last_line = reason;
         }
         if was_live {
-            runtime.next_at = Some(now);
             runtime.foreground = false;
+        }
+        if stayed {
+            runtime.failures = 0;
+            runtime.next_at = Some(now);
         } else {
             runtime.failures = runtime.failures.saturating_add(1);
             let wait = domux_core::remote::retry_delay(runtime.failures);
@@ -2850,9 +2895,13 @@ impl Core {
         let unanswered = not_connected(host, runtime.last_line.as_deref());
         let (calls, dropped) = runtime.abandon_calls();
         let toast = runtime.foreground && !was_live;
-        match was_live {
-            true => tracing::info!("the link to {host} ended, so it is tried again"),
-            false => tracing::info!("{said}"),
+        match (was_live, stayed) {
+            (true, true) => tracing::info!("the link to {host} ended, so it is tried again"),
+            (true, false) => tracing::info!(
+                "the link to {host} ended before it had been live for {} seconds, so it is tried again after a wait",
+                crate::remote::STAYED_LIVE.as_secs()
+            ),
+            (false, _) => tracing::info!("{said}"),
         }
         self.pending_events.push(Event::RemoteState {
             remote: host.to_string(),
@@ -8314,6 +8363,128 @@ mod tests {
         assert_eq!(info.projects, 0);
         assert!(copied_names(&core).is_empty());
         assert_eq!(core.links.runtime("devbox").first_tree, FirstTree::Read);
+    }
+
+    fn tree_in(core: &mut Core, attempt: u64, projects: serde_json::Value) {
+        core.handle(CoreMsg::LinkIn {
+            host: "devbox".into(),
+            attempt,
+            msg: remote_tree(projects),
+        });
+    }
+
+    fn ended(core: &mut Core, attempt: u64) {
+        core.handle(CoreMsg::LinkEnded {
+            host: "devbox".into(),
+            attempt,
+            reason: None,
+        });
+    }
+
+    /// A remote that says hello and then fails would be tried on every tick if its hello
+    /// counted as success, so a link counts as having worked only once it has stayed live for
+    /// `STAYED_LIVE` after its first tree.
+    #[test]
+    fn a_link_that_ends_soon_after_its_first_tree_waits_before_it_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+        let now = core.deps.clock.now();
+        core.links.runtime("devbox").failures = 2;
+
+        // A hello does not wipe the failures out.
+        let runtime = core.links.runtime("devbox");
+        runtime.state = LinkState::Connecting;
+        core.handle(CoreMsg::LinkOpened {
+            host: "devbox".into(),
+            attempt: 1,
+            hello: LinkHello::ours(),
+        });
+        assert_eq!(core.links.state("devbox"), LinkState::Live);
+        assert_eq!(core.links.runtime("devbox").failures, 2);
+
+        tree_in(
+            &mut core,
+            1,
+            serde_json::json!([remote_project("pr_0001", "api")]),
+        );
+        ended(&mut core, 1);
+
+        let runtime = core.links.runtime("devbox");
+        assert_eq!(runtime.failures, 3, "the short link counted as a failure");
+        assert_eq!(
+            runtime.next_at,
+            Some(now + chrono::Duration::seconds(8)),
+            "the third failure waits 8 s"
+        );
+
+        // The next attempt stays live for the time it takes.
+        runtime.attempt = 2;
+        runtime.state = LinkState::Live;
+        tree_in(
+            &mut core,
+            2,
+            serde_json::json!([remote_project("pr_0001", "api")]),
+        );
+        let stayed = chrono::Duration::from_std(crate::remote::STAYED_LIVE).unwrap();
+        core.links.runtime("devbox").live_since = Some(now - stayed);
+        ended(&mut core, 2);
+
+        let runtime = core.links.runtime("devbox");
+        assert_eq!(runtime.failures, 0);
+        assert_eq!(runtime.next_at, Some(now), "tried again on the next tick");
+    }
+
+    /// A tree this build cannot read leaves the copy as it was, so the user is told: the
+    /// sentence is the remote's last line, which `remote list` shows, and a toast says it once
+    /// per attempt. The next tree that applies takes the sentence away.
+    #[test]
+    fn every_unreadable_tree_is_said_and_a_toast_says_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_a_live_link(dir.path());
+        tree_in(
+            &mut core,
+            1,
+            serde_json::json!([remote_project("pr_0001", "api")]),
+        );
+        let sentence = unreadable_tree("devbox");
+        let unreadable = || CoreMsg::LinkTreeUnreadable {
+            host: "devbox".into(),
+            attempt: 1,
+        };
+
+        core.handle(unreadable());
+
+        assert_eq!(core.links.last_line("devbox"), Some(sentence.as_str()));
+        assert_eq!(
+            core.toast.take().map(|t| t.lines),
+            Some(vec![sentence.clone()])
+        );
+        assert_eq!(copied_names(&core), ["api"], "the copy is kept");
+        assert_eq!(core.links.state("devbox"), LinkState::Live);
+
+        // A second one, and a tree the model refuses, say it again without a second toast.
+        core.links.runtime("devbox").last_line = None;
+        core.handle(unreadable());
+        assert_eq!(core.links.last_line("devbox"), Some(sentence.as_str()));
+        core.links.runtime("devbox").last_line = None;
+        tree_in(
+            &mut core,
+            1,
+            serde_json::json!([
+                remote_project("pr_0001", "web"),
+                remote_project("pr_0001", "web"),
+            ]),
+        );
+        assert_eq!(core.links.last_line("devbox"), Some(sentence.as_str()));
+        assert!(core.toast.is_none(), "one toast per attempt");
+
+        tree_in(
+            &mut core,
+            1,
+            serde_json::json!([remote_project("pr_0001", "web")]),
+        );
+        assert_eq!(core.links.last_line("devbox"), None);
+        assert_eq!(copied_names(&core), ["web"]);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
 use support::remote::{
-    copy, harness, linked, remote_info, remotes, take_down, tried_again, wait_for_model,
+    copy, harness, linked, remote_info, remotes, stay_live, take_down, tried_again, wait_for_model,
     wait_for_remote, DEADLINE, HOST,
 };
 
@@ -200,6 +200,7 @@ async fn background_attempts_say_so_and_foreground_ones_do_not() {
 #[tokio::test]
 async fn a_live_link_that_ends_is_tried_again_at_once() {
     let (mut local, mut remote) = linked().await;
+    stay_live(&local);
 
     // An upgrade ends every link the remote serves and keeps its socket listening.
     remote.upgrade().await;
@@ -208,6 +209,24 @@ async fn a_live_link_that_ends_is_tried_again_at_once() {
     tried_again(&mut local, 2).await;
     wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
     assert_eq!(local.links.attempts()[1], (HOST.to_string(), true));
+}
+
+/// A link that ends before it has stayed live for `STAYED_LIVE` is a failed attempt: it waits
+/// the 2 s a first failure waits rather than being tried on every tick.
+#[tokio::test]
+async fn a_live_link_that_ends_at_once_waits_before_it_is_tried_again() {
+    let (mut local, mut remote) = linked().await;
+
+    remote.upgrade().await;
+    wait_for_remote(&mut local, "the link down", |r| r.state == LinkState::Down).await;
+    for _ in 0..5 {
+        local.tick().await;
+    }
+    assert_eq!(local.links.attempts().len(), 1, "tried again inside 2 s");
+
+    local.advance(Duration::from_secs(2));
+    tried_again(&mut local, 2).await;
+    wait_for_remote(&mut local, "the link back", |r| r.state == LinkState::Live).await;
 }
 
 #[tokio::test]

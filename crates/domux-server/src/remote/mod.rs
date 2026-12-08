@@ -82,6 +82,11 @@ pub struct HeldInput {
 /// How long input waits behind a call before it is sent anyway.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long a link has to stay live after its first tree for its end to be tried again at once.
+/// A link that ends sooner, such as a remote that says hello and then fails, counts as a failed
+/// attempt and waits `retry_delay`, so it is not tried on every tick.
+pub const STAYED_LIVE: Duration = Duration::from_secs(30);
+
 /// The refusal for a call to a remote whose link is not live, with the last line ssh printed.
 pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
     ApiError::unavailable(match last_line {
@@ -97,8 +102,18 @@ pub struct LinkRuntime {
     pub foreground: bool,
     /// The current attempt. A message from any other attempt is dropped.
     pub attempt: u64,
-    /// Attempts that failed one after another since the link was last live.
+    /// Attempts that failed one after another since a link last stayed live for
+    /// `STAYED_LIVE`. A link that ends sooner counts as one more.
     pub failures: u32,
+    /// When the current attempt's first tree arrived, which is when the link started to be of
+    /// use. `None` before it.
+    pub live_since: Option<DateTime<Local>>,
+    /// The last tree this attempt sent could not be read or applied, so `last_line` says so and
+    /// the copy is the one before it.
+    pub tree_unreadable: bool,
+    /// A toast has said this attempt sent a tree that could not be read. It says so once per
+    /// attempt, however many such trees follow.
+    pub unreadable_said: bool,
     /// When the tick tries again, for a link that is down.
     pub next_at: Option<DateTime<Local>>,
     /// The last line ssh printed, or the reason the link ended.
@@ -148,6 +163,9 @@ impl LinkRuntime {
             foreground: false,
             attempt: 0,
             failures: 0,
+            live_since: None,
+            tree_unreadable: false,
+            unreadable_said: false,
             next_at: None,
             last_line: None,
             tx: None,
@@ -591,9 +609,6 @@ async fn read_frames(
     let mut buf = vec![0u8; 64 * 1024];
     let mut opened = false;
     let mut first = true;
-    // Whether a tree has come since the hello, read or not. Only the first one that cannot be
-    // read is reported, because only the callers waiting on the connect need to hear of it.
-    let mut tree_came = false;
     loop {
         loop {
             let (kind, body) = match decoder.next_frame() {
@@ -614,8 +629,9 @@ async fn read_frames(
                     tracing::warn!(
                         "a tree from {host} could not be read, so the copy is kept: {e}"
                     );
-                    if opened && !tree_came {
-                        tree_came = true;
+                    // Every one is reported: the copy stops following the remote, and the
+                    // user is told why.
+                    if opened {
                         let unreadable = CoreMsg::LinkTreeUnreadable {
                             host: host.to_string(),
                             attempt,
@@ -632,9 +648,6 @@ async fn read_frames(
                     ))
                 }
             };
-            if matches!(msg, FromRemote::Tree(_)) {
-                tree_came = true;
-            }
             let to_core = match (opened, msg) {
                 (false, FromRemote::Hello(hello)) => {
                     if let Some(sentence) = version_mismatch(host, &hello) {
@@ -792,8 +805,8 @@ mod tests {
         );
     }
 
-    /// The first tree that does not read is reported, so the callers waiting on the connect
-    /// hear of it; one after a tree that read is only skipped.
+    /// Every tree that does not read is reported and skipped, and the trees around it still
+    /// reach the core.
     #[tokio::test]
     async fn a_tree_that_does_not_read_is_skipped_and_the_link_goes_on() {
         let good = Tree {
@@ -823,7 +836,11 @@ mod tests {
             matches!(&msgs[2], CoreMsg::LinkIn { msg: FromRemote::Tree(tree), .. } if *tree == good),
             "the good tree after the bad one reached the core"
         );
-        assert_eq!(msgs.len(), 4, "the second bad tree was only skipped");
+        assert!(
+            matches!(&msgs[3], CoreMsg::LinkTreeUnreadable { host, attempt: 3 } if host == "devbox"),
+            "the second bad tree was reported too"
+        );
+        assert_eq!(msgs.len(), 5);
         assert_eq!(ended(&msgs), None);
     }
 

@@ -55,7 +55,8 @@ remote again, offers the install when one is needed, and connects.
 The other commands:
 
 - `domux remote list` prints each remote with its state and its projects, and under a remote
-  that is down, the last line `ssh` printed.
+  that is down, the last line `ssh` printed. Under a live remote it says when the remote's
+  projects could not be read.
 - `domux remote connect devbox` connects now, while you watch, rather than at the next retry.
 - `domux remote remove devbox` forgets the remote and takes its projects out of your Navigator.
   Nothing on the remote changes.
@@ -100,7 +101,13 @@ the remote is not connected, with the last line `ssh` printed under it. When the
 at full strength, and each pane on screen starts again from a fresh copy of the remote's screen.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
-minutes. A live link that ends is tried again at once. Select a row of a remote that is down,
+minutes. A link that ends after it has been live for 30 seconds is tried again at once; one that
+ends sooner counts as a failed try.
+
+When the remote sends its projects in a form this build cannot read, the link stays up and the
+remote's rows stay as they were last. A toast says so, and `domux remote list` says it under
+the remote until the remote sends something this build can read. Run the same domux version on
+both machines. Select a row of a remote that is down,
 in the Navigator, the switcher or the agents overlay, and domux connects to it now, while you
 watch: what `ssh` prints shows in a toast.
 
