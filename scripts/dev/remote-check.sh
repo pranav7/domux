@@ -7,7 +7,8 @@
 #   host is an ssh host, localhost by default. The script starts a scratch server with its own
 #   DOMUX_SOCKET, DOMUX_STATE_DIR and DOMUX_CONFIG_FILE under mktemp -d, runs
 #   domux remote add <host>, prints domux remote list, domux api project.list and domux peek,
-#   then stops the scratch server and removes the directory, also when a step fails.
+#   types echo remote-check into the first remote pane and reads it back, then stops the
+#   scratch server and removes the directory, also when a step fails.
 #
 #   With localhost, the far end is a second scratch server: an ssh wrapper runs this build's
 #   domux link there with scratch settings of its own, so neither end is your server. The
@@ -22,7 +23,7 @@ host=localhost
 for arg in "$@"; do
   case $arg in
     -h | --help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*)
@@ -135,3 +136,39 @@ for step in "remote list" "api project.list" "peek"; do
   # shellcheck disable=SC2086 # each step is words to split
   "$bin" $step
 done
+
+# The value of field $3 in the object whose field $1 is $2, read from the pretty JSON domux api
+# prints: one field to a line, in the order of their names, so an object's id comes before its
+# project and its remote.
+value_where() {
+  awk -v key="\"$1\":" -v want="$2" -v field="\"$3\":" '
+    function value(line) { sub(/^[^:]*: "/, "", line); sub(/",?$/, "", line); return line }
+    $1 == field { last = value($0) }
+    $1 == key && value($0) == want { print last; exit }'
+}
+
+# The first remote pane, in this machine's ids: the focused pane of the first tab of the
+# remote's first workspace.
+project=$("$bin" api project.list | value_where remote "$host" id)
+workspace=$("$bin" api workspace.list | value_where project "$project" id)
+pane=$("$bin" api tab.list "{\"workspace\": \"$workspace\"}" | awk '$1 == "\"focused\":" { gsub(/[",]/, "", $2); print $2; exit }')
+if [ -z "$pane" ]; then
+  printf 'remote-check: %s has no pane this machine can see\n' "$host" >&2
+  exit 1
+fi
+
+printf '\n$ domux pane send-text (%s on %s)\n' "$pane" "$host"
+DOMUX_PANE=$pane "$bin" pane send-text 'echo remote-check
+'
+tries=0
+until DOMUX_PANE=$pane "$bin" pane read | grep -q '^remote-check *$'; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 10 ]; then
+    printf 'remote-check: %s never printed remote-check; its screen:\n' "$pane" >&2
+    DOMUX_PANE=$pane "$bin" pane read >&2
+    exit 1
+  fi
+  sleep 1
+done
+printf '\n$ domux pane read (%s on %s)\n' "$pane" "$host"
+DOMUX_PANE=$pane "$bin" pane read --lines 5

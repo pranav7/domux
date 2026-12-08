@@ -4,8 +4,8 @@
 //! through a fake ssh, a shell script that runs `domux link` against a second scratch server.
 //! Nothing here runs ssh or touches a real server's state directory.
 
-use domux_core::remote::install_line;
 use domux_core::remote::wire::{encode, Decoded, FromLocal, FromRemote, LinkDecoder, LinkHello};
+use domux_core::remote::{install_line, ssh_args};
 use domux_core::text::projects_phrase;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
@@ -270,6 +270,93 @@ echo "domux installed"
     fn ssh_log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
+
+    /// One control API call on the local machine, which has to succeed.
+    async fn api(&self, method: &str, params: Value) -> Value {
+        let out = self.domux(&["api", method, &params.to_string()]).await;
+        assert!(out.status.success(), "{method}: {}", text(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// The remote as `remote list --json` gives it, once it is `state`.
+    async fn wait_for_state(&self, state: &str, within: Duration) -> Value {
+        self.wait_for_remote(|r| r["state"] == state, within).await
+    }
+
+    /// The remote as `remote list --json` gives it, once `done` holds for it.
+    async fn wait_for_remote(&self, done: impl Fn(&Value) -> bool, within: Duration) -> Value {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let listed = self.list().await;
+            if listed.first().is_some_and(&done) {
+                return listed[0].clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the remote never got there: {listed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The remote's first workspace and the focused pane of its first tab, in the local ids the
+    /// laptop gives them.
+    async fn remote_place(&self) -> (String, String) {
+        let projects = self.api("project.list", serde_json::json!({})).await;
+        let project = projects
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["remote"] == HOST)
+            .unwrap_or_else(|| panic!("no remote project on the laptop: {projects}"))["id"]
+            .clone();
+        let workspaces = self.api("workspace.list", serde_json::json!({})).await;
+        let workspace = workspaces
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["project"] == project)
+            .unwrap_or_else(|| panic!("no remote workspace on the laptop: {workspaces}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tabs = self
+            .api("tab.list", serde_json::json!({ "workspace": workspace }))
+            .await;
+        let pane = tabs[0]["focused"].as_str().unwrap().to_string();
+        (workspace, pane)
+    }
+
+    /// The text of `pane` as the laptop reads it, once `done` holds for it.
+    async fn read_until(&self, pane: &str, done: impl Fn(&str) -> bool) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let read = self
+                .api("pane.read", serde_json::json!({ "pane": pane }))
+                .await;
+            let screen = read["text"].as_str().unwrap().to_string();
+            if done(&screen) {
+                return screen;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane {pane} never showed what the test waits for:\n{screen}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `remote add`, which has to succeed.
+    async fn add(&self) {
+        let added = self.domux(&["remote", "add", HOST]).await;
+        assert!(added.status.success(), "{}", text(&added.stderr));
+    }
+}
+
+/// Whether `screen` has a line that is `line` and nothing else: what a command printed, as
+/// against the command line that asked for it.
+fn has_line(screen: &str, line: &str) -> bool {
+    screen.lines().any(|l| l.trim_end() == line)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -651,11 +738,335 @@ async fn peek_on_the_laptop_shows_a_remote_agent_with_its_mark() {
     let lines: Vec<&str> = printed.lines().collect();
     assert!(lines[0].starts_with("• claude  "), "{printed}");
     assert!(lines[1].starts_with("  claude · "), "{printed}");
-    assert!(lines[1].ends_with(")  ⇅ devbox"), "{printed}");
+    assert!(lines[1].ends_with(")  \u{1f310} devbox"), "{printed}");
     let there = r.remote.run(&["peek"]).await;
     assert!(
-        !text(&there.stdout).contains('⇅'),
+        !text(&there.stdout).contains('\u{1f310}'),
         "the remote's own record takes no mark: {}",
         text(&there.stdout)
     );
+}
+
+/// Every ssh the link runs is the record's command line: the options, the host, the recorded
+/// command and `link`. The first attempt is the user's and runs without
+/// `DOMUX_BACKGROUND_RECONNECT`; the one the server makes by itself after the remote stops runs
+/// with it set to 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_link_runs_ssh_with_the_records_arguments() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    let args = ssh_args(HOST, "domux").join(" ");
+    let foreground = format!("{args} | ");
+    let log = r.ssh_log();
+    let first: Vec<&str> = log.lines().collect();
+    assert!(first.len() >= 2, "the check and the server's link: {log}");
+    assert!(first.iter().all(|l| *l == foreground), "{log}");
+
+    // The link ends with the remote server, and the server tries again by itself.
+    let stopped = r.remote.run(&["server", "stop"]).await;
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+
+    let background = format!("{args} | 1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let log = loop {
+        let log = r.ssh_log();
+        if log.lines().count() > first.len() {
+            break log;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never tried again: {log}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let retries: Vec<&str> = log.lines().skip(first.len()).collect();
+    assert!(retries.iter().all(|l| *l == background), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_sent_to_a_remote_pane_comes_back_in_its_screen() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    let (_, pane) = r.remote_place().await;
+
+    r.api(
+        "pane.send_text",
+        serde_json::json!({ "pane": pane, "text": "echo remote-ok\n" }),
+    )
+    .await;
+
+    r.read_until(&pane, |screen| has_line(screen, "remote-ok"))
+        .await;
+    // The shell that printed it is the remote's.
+    let theirs = remote_pane(&r).await;
+    let params = serde_json::json!({ "pane": theirs }).to_string();
+    let read = r.remote.run(&["api", "pane.read", &params]).await;
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert!(
+        has_line(read["text"].as_str().unwrap(), "remote-ok"),
+        "{read}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_made_on_the_laptop_appears_on_the_remote() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    let (workspace, _) = r.remote_place().await;
+
+    r.api(
+        "tab.create",
+        serde_json::json!({ "workspace": workspace, "name": "made-here" }),
+    )
+    .await;
+
+    let out = r.remote.run(&["api", "workspace.list"]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let theirs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let params = serde_json::json!({ "workspace": theirs[0]["id"] }).to_string();
+    let out = r.remote.run(&["api", "tab.list", &params]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let tabs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    assert_eq!(tabs[1]["name"], "made-here", "{tabs:?}");
+    // The reply follows the tree that holds the change, so the copy has it already.
+    let ours = r
+        .api("tab.list", serde_json::json!({ "workspace": workspace }))
+        .await;
+    assert_eq!(ours.as_array().unwrap().len(), 2, "{ours}");
+    assert_eq!(ours[1]["name"], "made-here", "{ours}");
+}
+
+/// `domux link` starts a remote server that is not running, so the fake ssh is what keeps the
+/// remote down here: while the flag file is there it fails as an ssh that cannot reach the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_server_that_stops_is_down_and_comes_back_live() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    std::fs::write(&r.down, "").unwrap();
+    let stopped = r.remote.run(&["server", "stop"]).await;
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+
+    // Down at once, and the reason once the first attempt after it has failed.
+    r.wait_for_remote(
+        |r| r["state"] == "down" && r["last_line"] == SSH_REFUSED,
+        Duration::from_secs(20),
+    )
+    .await;
+
+    std::fs::remove_file(&r.down).unwrap();
+    // The retries run 2 s, 4 s, 8 s and on, so the next one comes within this.
+    let live = r.wait_for_state("live", Duration::from_secs(30)).await;
+    assert_eq!(live["projects"], 1, "{live}");
+    let (_, pane) = r.remote_place().await;
+    r.api(
+        "pane.send_text",
+        serde_json::json!({ "pane": pane, "text": "echo back-again\n" }),
+    )
+    .await;
+    r.read_until(&pane, |screen| has_line(screen, "back-again"))
+        .await;
+}
+
+/// `domux server upgrade` drops the link with the old process, and the new one connects it
+/// again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_upgrade_connects_the_link_again() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    let before = r.ssh_log().lines().count();
+
+    let upgraded = r.domux(&["server", "upgrade"]).await;
+
+    assert!(upgraded.status.success(), "{}", text(&upgraded.stderr));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while r.ssh_log().lines().count() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the upgraded server never ran ssh: {}",
+            r.ssh_log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    r.wait_for_state("live", Duration::from_secs(20)).await;
+    let (_, pane) = r.remote_place().await;
+    r.api(
+        "pane.send_text",
+        serde_json::json!({ "pane": pane, "text": "echo after-upgrade\n" }),
+    )
+    .await;
+    r.read_until(&pane, |screen| has_line(screen, "after-upgrade"))
+        .await;
+}
+
+/// A key typed into a remote pane on the laptop is input on the remote, so the remote's
+/// `last_input_at` moves from null to a time. `pane.send_text` is not input, so the test types
+/// through an attached client on a real pty.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_status_json_on_the_remote_reports_input_from_the_link() {
+    let r = Remotes::start(&[]).await;
+    r.add().await;
+    let (workspace, _) = r.remote_place().await;
+    let theirs = remote_pane(&r).await;
+    let params = serde_json::json!({ "pane": theirs, "text": "echo ready-$((2+3))\n" });
+    let sent = r
+        .remote
+        .run(&["api", "pane.send_text", &params.to_string()])
+        .await;
+    assert!(sent.status.success(), "{}", text(&sent.stderr));
+    assert!(
+        remote_status(&r).await["last_input_at"].is_null(),
+        "nobody has typed on the remote yet"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_domux"));
+    cmd.arg("attach");
+    cmd.cwd(r.local.root.join("proj"));
+    cmd.env("HOME", home.path());
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("DOMUX_SOCKET", &r.local.socket);
+    cmd.env("DOMUX_STATE_DIR", &r.local.state);
+    cmd.env("DOMUX_CONFIG_FILE", &r.local.config);
+    for name in [
+        "DOMUX_TAB",
+        "DOMUX_PANE",
+        "DOMUX_WORKSPACE",
+        "TMUX",
+        "OMARCHY_PATH",
+        "SSH_TTY",
+        "SSH_CONNECTION",
+    ] {
+        cmd.env_remove(name);
+    }
+    let mut pty = Pty::spawn(cmd);
+    pty.wait_for("\u{250c}").await;
+    // The client is the most recent one, so the focus moves its view onto the remote's pane.
+    r.api(
+        "workspace.focus",
+        serde_json::json!({ "workspace": workspace }),
+    )
+    .await;
+    pty.wait_for("ready-5").await;
+
+    pty.type_bytes(b"echo typed-$((3+4))\r");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let params = serde_json::json!({ "pane": theirs }).to_string();
+        let read = r.remote.run(&["api", "pane.read", &params]).await;
+        let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+        if has_line(read["text"].as_str().unwrap(), "typed-7") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the keys never reached the remote's pane: {read}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let at = remote_status(&r).await["last_input_at"].clone();
+    let at = at
+        .as_str()
+        .unwrap_or_else(|| panic!("last_input_at is still {at}"));
+    assert_eq!(at.len(), "2026-12-08T09:14:03Z".len(), "{at}");
+    assert!(at.ends_with('Z'), "RFC 3339 in UTC: {at}");
+    pty.detach().await;
+}
+
+/// `domux server status --json` on the remote.
+async fn remote_status(r: &Remotes) -> Value {
+    let out = r.remote.run(&["server", "status", "--json"]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// An attached client on a real pty, read on a thread of its own so the test never blocks.
+struct Pty {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    output: Vec<u8>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+impl Pty {
+    fn spawn(cmd: CommandBuilder) -> Pty {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Pty {
+            child,
+            writer,
+            rx,
+            output: Vec::new(),
+            _master: pair.master,
+        }
+    }
+
+    /// Waits up to 20 s for `wants` in what the client has written.
+    async fn wait_for(&mut self, wants: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            while let Ok(chunk) = self.rx.try_recv() {
+                self.output.extend(chunk);
+            }
+            if text(&self.output).contains(wants) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the client never drew {wants:?}:\n{}",
+                text(&self.output)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn type_bytes(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    /// Leader d, and the client's exit.
+    async fn detach(mut self) {
+        self.type_bytes(b"\x13d");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{status:?}");
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the client did not exit after the detach"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
 }

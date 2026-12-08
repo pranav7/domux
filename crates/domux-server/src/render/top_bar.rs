@@ -4,11 +4,13 @@
 
 use crate::client::HintKind;
 use crate::render::boxed::{put, put_within};
+use crate::render::projects_box::host_pill_style;
 use crate::render::tab_row::{TabRow, TabTarget};
 use crate::render::theme::color;
 use crate::render::RenderInput;
 use domux_core::ids::TabId;
 use domux_core::model::{ConfirmKind, Focus, Overlay};
+use domux_core::remote::{host_pill, REMOTE_MARK};
 use domux_core::text::{display_width, sanitize_for_display, truncate_to_width};
 use domux_core::theme::{Role, Theme};
 use ratatui::buffer::Buffer;
@@ -119,19 +121,10 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
         buf[(x, y)].reset();
         buf[(x, y)].set_style(Style::default().bg(bg));
     }
-    let Some(location) = location_label(input) else {
+    let last_x = right_edge.saturating_sub(1);
+    let Some(x) = draw_location(input, area.x, y, last_x, bg, buf) else {
         return;
     };
-    let x = put(
-        buf,
-        area.x,
-        y,
-        &location,
-        Style::default()
-            .fg(color(input.theme, Role::Text))
-            .bg(bg)
-            .add_modifier(Modifier::BOLD),
-    );
     let Some(tabs) = tab_row_of(input) else {
         return;
     };
@@ -141,15 +134,44 @@ pub fn draw(input: &RenderInput, buf: &mut Buffer) {
 /// `project › workspace`, the label the full-width bar opens with. `None` when this client's
 /// workspace is gone, which is when the bar draws nothing at all.
 pub fn location_label(input: &RenderInput) -> Option<String> {
+    let parts = location_parts(input, Color::Reset)?;
+    Some(parts.into_iter().map(|(text, _)| text).collect())
+}
+
+/// The location label as runs of text with their styles on `bg`. A remote's project names its
+/// host as its header in the Navigator does: the globe, then the host as a pill in `text` on
+/// `fill` and not bold (decision 0069). Everything else is bold `text`.
+fn location_parts(input: &RenderInput, bg: Color) -> Option<Vec<(String, Style)>> {
     let ws = input.model.workspace(&input.view.workspace)?;
     let project = input.model.project_of_workspace(&ws.id);
     let name = project.map(|p| p.name.as_str()).unwrap_or("");
-    // A remote's project names its host, as its header in the Navigator does (decision 0069).
-    let mark = project
-        .and_then(|p| p.remote.as_deref())
-        .map(|host| format!(" {}", domux_core::remote::remote_mark(host)))
-        .unwrap_or_default();
-    Some(format!(" {name}{mark} › {} ", ws.display_name()))
+    let text = Style::default().fg(color(input.theme, Role::Text)).bg(bg);
+    let bold = text.add_modifier(Modifier::BOLD);
+    let mut parts = vec![(format!(" {name}"), bold)];
+    if let Some(host) = project.and_then(|p| p.remote.as_deref()) {
+        parts.push((format!(" {REMOTE_MARK} "), text));
+        parts.push((host_pill(host), host_pill_style(input.theme)));
+    }
+    parts.push((format!(" › {} ", ws.display_name()), bold));
+    Some(parts)
+}
+
+/// Draws the location label from `x`, clipped at `last_x`, and answers the column after it.
+/// The full-width bar and the row on the panes both draw it here. `None` when this client's
+/// workspace is gone.
+pub fn draw_location(
+    input: &RenderInput,
+    x: u16,
+    y: u16,
+    last_x: u16,
+    bg: Color,
+    buf: &mut Buffer,
+) -> Option<u16> {
+    let mut x = x;
+    for (text, style) in location_parts(input, bg)? {
+        x = put_within(buf, x, y, last_x, &text, style);
+    }
+    Some(x)
 }
 
 /// This client's tab row. The full-width bar draws it, the row on the panes draws it, and the

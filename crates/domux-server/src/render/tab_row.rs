@@ -405,20 +405,8 @@ pub fn draw_workpanel_row(input: &RenderInput, buf: &mut Buffer) {
     }
     // `project › workspace` over the sidebar, as the full-width bar opens with it. It stops
     // two cells short of the tabs, so a long name is cut rather than run into them.
-    if let Some(location) = crate::render::top_bar::location_label(input) {
-        if left >= 2 {
-            put_within(
-                buf,
-                buf.area.x,
-                0,
-                left - 2,
-                &location,
-                Style::default()
-                    .fg(color(input.theme, Role::Text))
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
+    if left >= 2 {
+        crate::render::top_bar::draw_location(input, buf.area.x, 0, left - 2, bg, buf);
     }
     let Some(row) = crate::render::top_bar::tab_row_of(input) else {
         return;

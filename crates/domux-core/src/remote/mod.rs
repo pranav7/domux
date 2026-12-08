@@ -20,14 +20,20 @@ pub enum LinkState {
     Down,
 }
 
-/// What follows a remote project's name, before the host, wherever the project is named
-/// (decision 0069).
-pub const REMOTE_MARK: &str = "⇅";
+/// What follows a remote project's name, before the host, wherever the project is named: the
+/// globe, U+1F310, two cells wide, which the terminal draws in its own colours (decision 0069).
+pub const REMOTE_MARK: &str = "\u{1f310}";
 
-/// `⇅ devbox`: the mark and the host, written as given, because an ssh name is case sensitive.
-/// The Navigator's header, the top bar's place and `peek` all write it from here.
+/// `🌐 devbox`: the mark and the host as plain text, for `peek` and `agent list`. The host is
+/// written as given, because an ssh name is case sensitive.
 pub fn remote_mark(host: &str) -> String {
     format!("{REMOTE_MARK} {host}")
+}
+
+/// ` devbox `: the host as the Navigator's header and the top bar draw it after the mark, a
+/// pill with one blank on each side.
+pub fn host_pill(host: &str) -> String {
+    format!(" {host} ")
 }
 
 /// The command ssh runs on the remote when the remote has not recorded another one.
@@ -115,7 +121,15 @@ mod tests {
 
     #[test]
     fn the_remote_mark_keeps_the_host_s_own_spelling() {
-        assert_eq!(remote_mark("DevBox-2"), "⇅ DevBox-2");
+        assert_eq!(remote_mark("DevBox-2"), "\u{1f310} DevBox-2");
+        assert_eq!(host_pill("DevBox-2"), " DevBox-2 ");
+    }
+
+    /// The globe takes two cells, so every width the header and the bar measure counts two.
+    #[test]
+    fn the_remote_mark_is_two_cells_wide() {
+        assert_eq!(crate::text::display_width(REMOTE_MARK), 2);
+        assert_eq!(crate::text::display_width(&remote_mark("devbox")), 9);
     }
 
     fn hello(link: u32) -> LinkHello {

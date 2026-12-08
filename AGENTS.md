@@ -137,6 +137,35 @@ explain on its own. `docs/nvim.md` is what a user reads. Read both before changi
 - Every request the plugin sends is a line in `tests/nvim/requests.jsonl`. A new request is a new
   line, or the suite fails.
 
+## Remotes
+
+A local server joins another machine's domux server over ssh into its own Navigator.
+`docs/decisions/0069` records the design and `docs/remote.md` is what a user reads. Read both
+before changing any of it.
+
+- The link is one command: `ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o
+  ServerAliveCountMax=3 <host> domux link`, where `domux` is the remote's recorded command
+  (`~/.local/bin/domux` when that is the one that answered `remote add`). An attempt the server
+  makes by itself sets `DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment; one the user starts
+  removes it.
+- `LINK_VERSION` and the capability list in the hello are how the link changes. It is its own
+  number, apart from `PROTOCOL_VERSION`, and a change to the tree's shape is a change to the link.
+- The copy lives in the model: `Project.remote` and `Agent.remote` name the host, and the local
+  mechanisms (the observer, quiet, recaps, session names, the process inspector, the handover)
+  skip it. The tree a server serves leaves out its own copies.
+- `api::forward` is the router: one arm per method and no catch-all, so a new method does not
+  compile until it says where it runs. A change to a remote object runs the remote's handler,
+  never a local copy of it.
+- The remote's emulator answers the program; the local emulator only draws, and its answers are
+  dropped.
+- A remote project's mark is the globe 🌐, two cells wide, then the host as a pill in `text` on
+  `fill`, not bold, one blank on each side. `peek` writes `🌐 devbox`. No role was added for it.
+- `remote add` is the only thing that installs on a remote, and only after a yes. Never run it
+  against the author's machines without the author saying so, and never run
+  `scripts/dev/remote-check.sh` with a host other than `localhost` without the same.
+- Tests use `FakeLinkSpawner` (in `remote::spawn`, behind `Harness::link_to`) or the fake ssh
+  that `DOMUX_SSH` names in `crates/domux/tests/remote.rs`. No test runs ssh.
+
 ## Rules
 
 - Work on `v2`, or on a milestone branch (`m1`, `m2`, `m3`) that merges into `v2` by pull request. Never commit to `main`, `master`, or `workspace-*`.

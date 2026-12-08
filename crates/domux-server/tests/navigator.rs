@@ -467,7 +467,7 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
 const DEVBOX: &str = "devbox";
 
 /// The header of the remote project, as the Navigator draws it.
-const REMOTE_HEADER: &str = "AUDREY-APP ⇅ devbox ─";
+const REMOTE_HEADER: &str = "AUDREY-APP \u{1f310}  devbox  ─";
 
 const REMOTE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
 
@@ -541,7 +541,8 @@ async fn wait_for_link(h: &mut Harness, state: &str) {
 }
 
 /// A remote project is drawn as a project: among the others by name, its upper case name in the
-/// header's bold `dim_text`, then `⇅` and the host as written, in `dim_text` and not bold.
+/// header's bold `dim_text`, then the globe and the host as written, as a pill in `text` on
+/// `fill` and not bold.
 #[tokio::test]
 async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
     let (mut local, _remote, _dir) = linked_to_devbox().await;
@@ -554,7 +555,7 @@ async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
     let here = row_with(&f, "PROJ ─");
     assert!(remote < here, "audrey-app sorts before proj:\n{f}");
     assert!(
-        !row(&f, here).contains('⇅'),
+        !row(&f, here).contains('\u{1f310}'),
         "a project of this machine takes no mark:\n{f}"
     );
     let main = row_with(&f, "  main");
@@ -570,18 +571,29 @@ async fn a_remote_project_draws_with_its_mark_among_the_others_by_name() {
 
     let buf = local.buffer(&local.client);
     let name = col_in(&buf, remote, "AUDREY-APP");
-    let mark = col_in(&buf, remote, "⇅");
+    let globe = col_in(&buf, remote, "\u{1f310}");
     let y = remote as u16;
-    let dim_text = color(Theme::domux(), Role::DimText);
+    let theme = Theme::domux();
+    let dim_text = color(theme, Role::DimText);
     assert_eq!(buf[(name, y)].fg, dim_text, "{f}");
     assert!(buf[(name, y)].modifier.contains(Modifier::BOLD), "{f}");
-    for x in mark..mark + "⇅ devbox".chars().count() as u16 {
-        assert_eq!(buf[(x, y)].fg, dim_text, "column {x} of the mark:\n{f}");
+    assert_eq!(globe, name + 11, "one blank after the name:\n{f}");
+    // The globe takes two cells and one blank follows it, so the pill starts three cells on.
+    let pill = globe + 3;
+    assert_eq!(col_in(&buf, remote, "devbox"), pill + 1, "{f}");
+    for x in pill..pill + " devbox ".len() as u16 {
+        assert_eq!(buf[(x, y)].fg, color(theme, Role::Text), "column {x}:\n{f}");
+        assert_eq!(buf[(x, y)].bg, color(theme, Role::Fill), "column {x}:\n{f}");
         assert!(
             !buf[(x, y)].modifier.contains(Modifier::BOLD),
-            "column {x} of the mark is bold:\n{f}"
+            "column {x} of the pill is bold:\n{f}"
         );
     }
+    assert_ne!(
+        buf[(pill + 8, y)].bg,
+        color(theme, Role::Fill),
+        "the pill ends one blank after the host:\n{f}"
+    );
 }
 
 /// A remote whose link is down keeps its rows where they were, and draws its header, its
@@ -664,7 +676,8 @@ async fn a_remote_agent_draws_under_its_workspace_in_the_navigator() {
     assert_eq!(model.agents[0].remote.as_deref(), Some(DEVBOX));
 }
 
-/// The bar names a remote's place with the mark its header carries.
+/// The bar names a remote's place with the mark its header carries: the globe, and the host as a
+/// pill in `text` on `fill`, not bold.
 #[tokio::test]
 async fn the_bar_names_a_remote_place_with_its_mark() {
     let (mut local, _remote, _dir) = linked_to_devbox().await;
@@ -686,9 +699,25 @@ async fn the_bar_names_a_remote_place_with_its_mark() {
     let f = local
         .wait_for(
             local.client.clone(),
-            |f| row(f, 0).contains("audrey-app ⇅ devbox › main"),
+            |f| row(f, 0).contains("audrey-app \u{1f310}  devbox  › main"),
             WAIT,
         )
         .await;
     assert!(!row(&f, 0).contains("proj ›"), "{f}");
+    let buf = local.buffer(&local.client);
+    let theme = Theme::domux();
+    let pill = col_in(&buf, 0, "devbox") - 1;
+    for x in pill..pill + " devbox ".len() as u16 {
+        assert_eq!(buf[(x, 0)].fg, color(theme, Role::Text), "column {x}:\n{f}");
+        assert_eq!(buf[(x, 0)].bg, color(theme, Role::Fill), "column {x}:\n{f}");
+        assert!(
+            !buf[(x, 0)].modifier.contains(Modifier::BOLD),
+            "column {x} of the pill is bold:\n{f}"
+        );
+    }
+    let name = col_in(&buf, 0, "audrey-app");
+    assert!(
+        buf[(name, 0)].modifier.contains(Modifier::BOLD),
+        "the name stays bold:\n{f}"
+    );
 }

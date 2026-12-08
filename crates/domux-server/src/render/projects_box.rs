@@ -14,8 +14,8 @@ use crate::render::theme::color;
 use domux_core::facts::{Fact, FactKey, FactState, FACT_BRANCH, FACT_PR};
 use domux_core::fuzzy::FIELD_SEPARATOR;
 use domux_core::model::{Model, Project, Workspace, WorkspaceHandle};
-use domux_core::remote::{remote_mark, LinkState};
-use domux_core::text::{display_width, truncate_with_ellipsis};
+use domux_core::remote::{host_pill, LinkState, REMOTE_MARK};
+use domux_core::text::{display_width, truncate_to_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -228,32 +228,64 @@ pub fn rows_at(
 /// A name too long for the box is shortened like any other (interface spec 5.6), and the
 /// rule then has nothing left to draw.
 ///
-/// A remote's project reads `AUDREY-APP ⇅ devbox ───`. The mark and the host are in the same
-/// `dim_text` as the name and not bold, so they read as a note on it, and the host is written
-/// as given, because an ssh name is case sensitive (decision 0069). The name and the mark are
-/// one label to shorten.
+/// A remote's project reads `AUDREY-APP 🌐  devbox  ───`: the globe, which the terminal draws
+/// in its own colours, then the host as a pill, in `text` on `fill` and not bold, with one
+/// blank on each side. The host is written as given, because an ssh name is case sensitive
+/// (decision 0069). The name and the mark are one label to shorten, from the end.
 pub(crate) fn header(theme: &Theme, name: &str, remote: Option<&str>, width: usize) -> ListRow {
-    let name = name.to_uppercase();
-    let mark = remote
-        .map(|host| format!(" {}", remote_mark(host)))
-        .unwrap_or_default();
-    let label = truncate_with_ellipsis(&format!("{name}{mark} "), width);
-    let rule = "─".repeat(width.saturating_sub(display_width(&label)));
     let dim_text = Style::default().fg(color(theme, Role::DimText));
-    // The name stays bold up to where it ends, or up to the cut when the cut falls inside it.
-    let (bold, plain) = match label.strip_prefix(name.as_str()) {
-        Some(rest) if remote.is_some() => (name.clone(), rest.to_string()),
-        _ => (label.clone(), String::new()),
+    let bold = dim_text.add_modifier(Modifier::BOLD);
+    let name = name.to_uppercase();
+    let parts = match remote {
+        None => vec![(format!("{name} "), bold)],
+        Some(host) => vec![
+            (name, bold),
+            (format!(" {REMOTE_MARK} "), dim_text),
+            (host_pill(host), host_pill_style(theme)),
+            (" ".to_string(), dim_text),
+        ],
     };
-    let mut spans = vec![Span::styled(bold, dim_text.add_modifier(Modifier::BOLD))];
-    if !plain.is_empty() {
-        spans.push(Span::styled(plain, dim_text));
-    }
+    let mut spans = shortened(parts, width);
+    let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
     spans.push(Span::styled(
-        rule,
+        "─".repeat(width.saturating_sub(used)),
         Style::default().fg(color(theme, Role::Rule)),
     ));
     ListRow::header(vec![Line::from(spans)])
+}
+
+/// The host after a remote's mark: `text` on `fill`, not bold. The top bar draws it so too.
+pub(crate) fn host_pill_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(color(theme, Role::Text))
+        .bg(color(theme, Role::Fill))
+}
+
+/// `parts` as spans in at most `width` cells. When they do not fit, the text is cut from the
+/// end, never inside a grapheme, and ends in `…` in the style of the part the cut falls in.
+fn shortened(parts: Vec<(String, Style)>, width: usize) -> Vec<Span<'static>> {
+    let whole: usize = parts.iter().map(|(text, _)| display_width(text)).sum();
+    if whole <= width {
+        return parts
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect();
+    }
+    let mut spans = Vec::new();
+    let mut room = width.saturating_sub(1);
+    for (text, style) in parts {
+        let kept = truncate_to_width(&text, room);
+        room -= display_width(&kept);
+        if kept == text {
+            spans.push(Span::styled(kept, style));
+            continue;
+        }
+        if width > 0 {
+            spans.push(Span::styled(format!("{kept}…"), style));
+        }
+        break;
+    }
+    spans
 }
 
 fn workspace_row(
@@ -532,34 +564,60 @@ mod tests {
         span.style.add_modifier.contains(Modifier::BOLD)
     }
 
-    /// The name and the mark are one label to shorten, and only the name is bold, also when
-    /// the cut falls inside it.
+    /// The name and the mark are one label to shorten, from the end, and only the name is bold,
+    /// also when the cut falls inside it. The globe counts two cells.
     #[test]
     fn a_remote_header_is_shortened_as_one_label_with_only_the_name_bold() {
         let theme = Theme::domux();
         let whole = header(theme, "audrey-app", Some("devbox"), 30);
-        assert_eq!(text(&whole), "AUDREY-APP ⇅ devbox ──────────");
+        assert_eq!(text(&whole), "AUDREY-APP \u{1f310}  devbox  ───────");
         let spans = &whole.lines[0].spans;
         assert_eq!(spans[0].content, "AUDREY-APP");
         assert!(bold(&spans[0]));
-        assert_eq!(spans[1].content, " ⇅ devbox ");
+        assert_eq!(spans[1].content, " \u{1f310} ");
         assert!(!bold(&spans[1]));
+        assert_eq!(spans[2].content, " devbox ");
+        assert!(!bold(&spans[2]));
 
-        let mark_cut = header(theme, "audrey-app", Some("devbox"), 14);
-        assert_eq!(text(&mark_cut), "AUDREY-APP ⇅ …");
-        assert!(bold(&mark_cut.lines[0].spans[0]));
-        assert!(!bold(&mark_cut.lines[0].spans[1]));
+        let pill_cut = header(theme, "audrey-app", Some("devbox"), 18);
+        assert_eq!(text(&pill_cut), "AUDREY-APP \u{1f310}  de…");
+        assert_eq!(pill_cut.lines[0].spans[2].style, host_pill_style(theme));
+
+        // One cell short of the globe drops it whole rather than half of it, and the rule takes
+        // the cell it leaves.
+        let globe_cut = header(theme, "audrey-app", Some("devbox"), 13);
+        assert_eq!(text(&globe_cut), "AUDREY-APP …─");
+        assert!(bold(&globe_cut.lines[0].spans[0]));
+        assert!(!bold(&globe_cut.lines[0].spans[1]));
 
         let name_cut = header(theme, "audrey-app", Some("devbox"), 8);
         assert_eq!(text(&name_cut), "AUDREY-…");
         assert!(bold(&name_cut.lines[0].spans[0]));
     }
 
+    /// The host is a pill: `text` on `fill`, not bold, one blank on each side.
+    #[test]
+    fn the_host_is_drawn_as_a_pill_in_text_on_fill() {
+        let theme = Theme::domux();
+        let row = header(theme, "audrey-app", Some("devbox"), 30);
+        let pill = &row.lines[0].spans[2];
+        assert_eq!(pill.content, " devbox ");
+        assert_eq!(pill.style.fg, Some(color(theme, Role::Text)));
+        assert_eq!(pill.style.bg, Some(color(theme, Role::Fill)));
+        assert!(!bold(pill));
+        let width: usize = row.lines[0]
+            .spans
+            .iter()
+            .map(|s| display_width(&s.content))
+            .sum();
+        assert_eq!(width, 30, "the rule ends at the box's edge");
+    }
+
     #[test]
     fn a_host_keeps_its_own_spelling() {
         let row = header(Theme::domux(), "notes", Some("DevBox-2"), 30);
         assert!(
-            text(&row).starts_with("NOTES ⇅ DevBox-2 ─"),
+            text(&row).starts_with("NOTES \u{1f310}  DevBox-2  ─"),
             "{}",
             text(&row)
         );

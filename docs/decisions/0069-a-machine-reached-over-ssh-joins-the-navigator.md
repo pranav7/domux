@@ -70,7 +70,14 @@ command adds it.
 When the remote has no domux, or one too old for the link, `remote add` prints the install
 line with this build's version pinned, `curl -fsSL https://domux.dev/install.sh |
 DOMUX_VERSION=v<x.y.z> sh`, and asks before running it over ssh. Nothing else ever installs,
-upgrades or restarts anything on a remote.
+upgrades or restarts anything on a remote. `remote add` on a host already recorded runs the same
+checks and the same offer, and then connects, so the advice a version mismatch gives leads
+somewhere.
+
+A command ssh runs on the remote gets a shell that does not read the login profile, so
+`~/.local/bin`, where the installer puts domux, is often not on its `PATH`. When `domux` is not
+found there (ssh exits 127), `remote add` tries `~/.local/bin/domux` and records the command
+that answered. The link runs the recorded command, and nothing but `remote add` changes it.
 
 ### The link
 
@@ -79,10 +86,14 @@ The local server runs
     ssh -T -C -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <host> domux link
 
 `ControlPath=none` keeps the connection the link's own and keeps the ProxyCommand's messages on
-ssh's stderr, where the link reads them. On the remote, `domux link` starts the server if none
-is running, connects to its socket, sends the control API call `link.open`, and then copies
-bytes between its stdio and the socket. `link.open` turns the connection into a link, as
-`events.subscribe` turns one into a stream.
+ssh's stderr, where the link reads them. `domux` there is the remote's recorded command. The
+variable `DOMUX_SSH` names a program to run in place of `ssh`, with the same arguments; the
+server reads it when it starts and `remote add` when it runs. It is how the end to end tests put
+a fake ssh in front of a second scratch server, and it helps when a link needs debugging.
+
+On the remote, `domux link` starts the server if none is running, connects to its socket, sends
+the control API call `link.open`, and then copies bytes between its stdio and the socket.
+`link.open` turns the connection into a link, as `events.subscribe` turns one into a stream.
 
 On the link each message is a length, a type and a body. Bodies that describe things are JSON;
 pane output and pane input are raw bytes. The first message each way is a hello with the domux
@@ -97,7 +108,9 @@ What the remote sends:
   directory, foreground command, title, whether a program holds the passthrough keys), each
   workspace's branch and pull request, and its agent records. One complete document at hello and
   after every change, at most every 100 ms. A complete document cannot leave the copy half
-  updated, and it is small.
+  updated, and it is small. It holds the server's own objects only: the remote projects and
+  agents in its own copy are left out, so a machine that is a remote for one laptop and has
+  remotes of its own never passes on another machine's copy.
 - **A pane's screen**, when the local server starts watching that pane: Ghostty's VT formatter
   output for the pane, with its modes, cursor, styles, links, keyboard modes and working
   directory, then the pane's raw output from that point on.
@@ -121,9 +134,18 @@ a local id never collides and stays the same across trees, reconnects and restar
 the API on the laptop take the local ids. The copy is written to `state.json`, so a remote's
 projects are on screen, dimmed, from the moment the server starts.
 
-A remote project draws as a project, alphabetical among the others, with `⇅` and the host
-after its name in the dimmed text the row already uses. The mark is the only difference, and it
-is drawn with an existing role, so it adds none.
+A remote project draws as a project, alphabetical among the others, with the mark after its
+name: the globe 🌐 (U+1F310, two cells wide), then the host as a pill, `AUDREY 🌐  devbox  ───`.
+The pill is the host in the `text` role on the `fill` role, not bold, with one blank on each
+side, written as given because an ssh name is case sensitive. The mark is the only difference,
+and it is drawn with existing roles, so it adds none. A header never takes the fill band, so the
+pill is not read as a selected row. The top bar names a remote place the same way, and `peek`
+and `agent list` write it as plain text, `🌐 devbox`.
+
+The terminal draws the globe in its own colours, so it does not dim: `render::dim` mixes each
+cell's colours toward the terminal's ground, and the globe stays at full strength while an
+unfocused or down remote's row greys around it, pill included. Where the terminal's answers did
+not arrive, domux draws faint instead, and whether a terminal fades an emoji under faint varies.
 
 ### Remote panes
 
@@ -136,6 +158,15 @@ A remote pane is watched while an attached client shows it. Watching sends the s
 screen, then the output. Unwatching stops the output; watching again replaces the local
 emulator with a fresh screen. A pane nobody looks at costs nothing on the link.
 
+The screen comes from Ghostty's VT formatter rather than a snapshot, because a snapshot is tied
+to one Ghostty commit and the two machines can run different builds. The formatter leaves three
+things out, so they do not cross: the OSC 8 links on cells already drawn when the watch starts
+(a link drawn after it crosses in the output), the background an erase gave a cell that holds no
+text, and the primary screen under an alternate one, so when a program that holds the alternate
+screen exits, the laptop's primary screen is blank until something draws on it or the pane is
+watched again. The palette is left out on purpose: it is the laptop's, and the colours message
+carries it.
+
 The local server encodes keys with the local emulator, whose modes the screen it was given
 carries. A key the keymap does not take, a paste and a mouse report go to the remote pane as
 input. Passthrough by name uses the foreground command from the tree, and a claim uses the held
@@ -146,15 +177,29 @@ flag the remote sets on its tick.
 Every API handler whose target is remote sends the call to the remote, with the ids translated,
 and the change comes back in the next tree. This keeps one implementation per operation: the
 remote's handler is the one that runs. A tab, pane or workspace made inside a remote project is
-made on the remote. Focus and zoom inside a remote tab are calls too.
+made on the remote. Focus and zoom inside a remote tab are calls too. Only the fields that hold
+ids are translated; text such as a tab name or what `pane.send_text` types is sent as written.
+
+Input typed straight after a call that moves where input lands has to reach the pane that call
+leaves focused. So input bound for a remote's pane waits while a call to that remote that moves
+it is in flight: a focus, a zoom, a split, a close, a swap, a new tab or a closed tab. Nothing
+else holds input: the leader, the chrome and the boxes never wait, and a slow call that moves
+nothing, such as `workspace.create`, holds nothing. Held input records the tab it was typed in
+and goes to that tab's focused pane when the reply arrives, encoded by that pane's emulator,
+whatever the leader or a box did meanwhile. After 5 seconds without a reply it goes anyway, with
+a toast. A held click is dropped with a toast, because the screen it was aimed at has moved, and
+so is input for a tab that is gone.
 
 ### Agents
 
 A remote's agent records show up in the Navigator, the agents overlay, `peek` and the laptop's
-`domux agent list`, with their place and a `remote` field. Focusing a remote agent's pane
-sends **seen**; input to it counts as input on the remote, so `unseen` clears there for every
-viewer. The remote's own `domux agent list --json` lists only its own agents and keeps its
-shape.
+`domux agent list`, with their place and a `remote` field. `unseen` clears on the laptop by
+the laptop's own rules: focusing the agent's pane, input reaching it, or a tab selected onto it.
+Whenever those rules clear a remote record in the copy, the laptop sends **seen** for its pane,
+and the remote clears the record, so it is cleared for every viewer. Input over the link does not
+clear it on the remote by itself, so a key released after `leader a` does not take a dot away,
+as for a local pane. The remote's own `domux agent list --json` lists only its own agents and
+keeps its shape.
 
 ### A link that drops
 

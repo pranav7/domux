@@ -6,20 +6,22 @@ and its agents sit under their workspaces as yours do. Decision record
 [0069](decisions/0069-a-machine-reached-over-ssh-joins-the-navigator.md) says why it works the
 way it does.
 
-A remote project is drawn as a project, in its place by name, with `⇅` and the host after its
-name:
+A remote project is drawn as a project, in its place by name, with a globe and the host after
+its name:
 
 ```
 AUDREY ─────────────────────
   main
-AUDREY ⇅ devbox ────────────
+AUDREY 🌐  devbox  ─────────
   main
   └ claude ◉
 ```
 
-The host is written as you gave it to `ssh`. `domux agent list` and `domux peek` name the
-remote too: a remote's agent ends its second line with `⇅ devbox`, and `--json` gives it a
-`remote` field. The remote's own `domux agent list` does not change.
+The host is a pill: its name in the text colour on the fill colour, with a blank on each side.
+It is written as you gave it to `ssh`. The globe is an emoji, so your terminal draws it in its
+own colours. The top bar names a remote place the same way. `domux agent list` and `domux peek`
+name the remote too: a remote's agent ends its second line with `🌐 devbox`, and `--json` gives
+it a `remote` field. The remote's own `domux agent list` does not change.
 
 ## Add a remote
 
@@ -78,15 +80,23 @@ gets them here too.
 
 A remote pane's screen and output cross the link only while a client shows it. A pane that
 nobody looks at costs nothing on the link, and when you show it again it starts from a fresh
-copy of the remote's screen.
+copy of the remote's screen. That copy leaves out three things: a link already on the screen
+(one drawn after it works), the background of an erased cell with no text, and the screen under
+a full-screen program such as an editor. When that program exits, the pane here is blank where
+the remote's shows what was under it, until something draws there or you show the pane again.
+
+A key you type right after a split, a close, a swap, a new or closed tab, a focus move or a zoom
+in a remote tab waits for the remote to answer, so it lands in the pane that call left focused.
+After 5 seconds it goes anyway, with a toast. A click that waited is dropped, with a toast,
+because the screen it aimed at has moved.
 
 ## When a link drops
 
 A link is `connecting`, `live` or `down`. When it is down, the remote's rows stay where they
 were, with the states they had last, and are drawn dimmed one step more than the rest of the
-Navigator. A remote pane on screen keeps the last screen it was sent, dimmed the same step. A
-key you type in it is refused with a toast that says the remote is not connected, with the last
-line `ssh` printed under it. When the link is live again, the remote's rows and panes are drawn
+Navigator, except the globe, which keeps its own colours. A remote pane on screen keeps the last
+screen it was sent, dimmed the same step. A key you type in it is refused with a toast that says
+the remote is not connected, with the last line `ssh` printed under it. When the link is live again, the remote's rows and panes are drawn
 at full strength, and each pane on screen starts again from a fresh copy of the remote's screen.
 
 domux tries again by itself, after 2 seconds at first and then less often, up to every 2
@@ -111,7 +121,13 @@ ProxyCommand prints last is what `domux remote list` shows under the remote.
 ## Another ssh
 
 `DOMUX_SSH` names the program domux runs in place of `ssh`. The server reads it when it starts,
-and `remote add` reads it when it runs. It gets the arguments `ssh` would get.
+and `remote add` reads it when it runs. It gets the arguments `ssh` would get. domux's own tests
+use it to put a fake `ssh` in front of a second scratch server.
+
+`scripts/dev/remote-check.sh <host>` tries a link from a scratch server, so your own server is
+not touched: it adds the remote, prints what this machine then holds, types `echo remote-check`
+into the first remote pane and reads it back. With `localhost` the far end is a second scratch
+server too.
 
 ## Not there yet
 
