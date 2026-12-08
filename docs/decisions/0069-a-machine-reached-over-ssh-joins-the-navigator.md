@@ -176,7 +176,9 @@ inspector does not look at remote panes; their facts come in the tree.
 
 A remote pane is watched while an attached client shows it. Watching sends the size, then the
 screen, then the output. Unwatching stops the output; watching again replaces the local
-emulator with a fresh screen. A pane nobody looks at costs nothing on the link.
+emulator with a fresh screen. A pane nobody looks at costs nothing on the link. A clipboard
+write that a program in a watched pane makes with OSC 52 crosses in the output and reaches the
+laptop's clipboard through the same path as a local pane's write (0070); one in the screen does not.
 
 The screen comes from Ghostty's VT formatter rather than a snapshot, because a snapshot is tied
 to one Ghostty commit and the two machines can run different builds. The formatter leaves three

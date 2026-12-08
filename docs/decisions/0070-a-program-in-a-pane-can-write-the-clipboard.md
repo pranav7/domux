@@ -91,7 +91,8 @@ on the same pane are two readers looking at it, and either may be the one who co
 The rule needs nothing for ssh. Every byte a pane's program prints passes through the pane's
 emulator, whether the program runs on this machine or on a machine reached over ssh, so an OSC 52
 that a remote tool writes is taken in the same place as a local one. There is no remote side to
-install.
+install. A remote pane in the Navigator (0069) is fed from the link rather than a PTY, and its
+output's clipboard writes go through the same path as a local pane's.
 
 ## Consequences
 

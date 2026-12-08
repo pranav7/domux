@@ -262,8 +262,10 @@ impl Core {
             }
         }
         rt.feed(bytes);
-        // A screen is a state, not an event: a bell in it rang before the watch.
+        // A screen is a state, not an event: a bell in it rang before the watch, and a
+        // clipboard write in it is not a new copy.
         rt.emulator.take_bell();
+        rt.emulator.take_clipboard();
         rt.awaiting_screen = false;
     }
 
@@ -273,15 +275,20 @@ impl Core {
         let Some(pane) = self.watched_remote_pane(host, theirs) else {
             return;
         };
-        let bell = match self.panes.get_mut(&pane) {
+        let (bell, clipboard) = match self.panes.get_mut(&pane) {
             Some(rt) if !rt.awaiting_screen => {
                 rt.feed(bytes);
-                rt.emulator.take_bell()
+                (rt.emulator.take_bell(), rt.emulator.take_clipboard())
             }
-            _ => false,
+            _ => (false, Vec::new()),
         };
         if bell {
             self.bell(&pane);
+        }
+        // A program on the remote that writes the clipboard writes the clipboard here, through
+        // the same path as a local pane's write (decision 0070).
+        for text in clipboard {
+            self.clipboard_from_pane(&pane, text);
         }
     }
 
@@ -1420,9 +1427,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
-    /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
-    /// pane of this machine.
     /// A program on a remote that asks for the terminal's colours gets the colours of the
     /// terminal here, so every live link is told them again when a client attaches with them and
     /// when a client's terminal answers with new ones. A client with no answers says nothing.
@@ -1495,6 +1499,9 @@ mod tests {
         assert_eq!(params["dir"], "right");
     }
 
+    /// A `workspace.create` on a remote runs git there for seconds. It moves no input, so
+    /// nothing waits behind it: not the leader, not a key to the remote's pane, not a key to a
+    /// pane of this machine.
     #[test]
     fn a_slow_workspace_create_on_a_remote_holds_no_key() {
         let dir = tempfile::tempdir().unwrap();

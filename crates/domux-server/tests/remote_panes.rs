@@ -376,6 +376,48 @@ async fn a_bell_in_a_remote_pane_rings_on_the_laptop() {
 }
 
 #[tokio::test]
+async fn a_clipboard_write_in_a_remote_pane_reaches_the_laptop_s_client() {
+    let (mut local, mut remote) = linked().await;
+    let (_, there) = show(&mut local, &mut remote).await;
+    let client = local.client.clone();
+
+    remote
+        .feed_pane(there, b"\x1b]52;c;ZnJvbSBkZXZib3g=\x07")
+        .await;
+
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while local.pane_clipboard(client.clone()).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the clipboard write did not reach the laptop"
+        );
+    }
+    assert_eq!(
+        local.pane_clipboard(client).await,
+        vec!["from devbox".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_remote_pane_s_screen_writes_no_clipboard() {
+    let (mut local, mut remote) = linked().await;
+    let (here, there) = the_pane(&local, &remote);
+
+    // Written before the laptop watches the pane, so it reaches the laptop only in the screen.
+    remote
+        .feed_pane(there.clone(), b"\x1b]52;c;c3RhbGU=\x07")
+        .await;
+    show(&mut local, &mut remote).await;
+    assert!(local.pane_is_running(&here));
+
+    let client = local.client.clone();
+    assert!(
+        local.pane_clipboard(client).await.is_empty(),
+        "a replayed screen is not a new copy"
+    );
+}
+
+#[tokio::test]
 async fn a_shown_tab_s_area_reaches_the_remote() {
     let (mut local, mut remote) = linked().await;
     let (_, left_there) = the_pane(&local, &remote);
