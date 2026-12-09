@@ -11,6 +11,18 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
+Machine rows, project names, ssh fixes
+
+```sh
+curl -fsSL https://domux.dev/install.sh | sh
+```
+
+After upgrading, run `domux server upgrade`: every pane keeps running, and until you do, a
+server and a client from different versions refuse each other. To use a machine, install this
+version on both machines.
+
 ### Added
 
 - A project has a name of its own. `N` in the Navigator opens the name box on the project
@@ -23,6 +35,10 @@ notes, and a missing or empty section stops the release. Versions follow
   the machine's home, and `devbox:` alone is the home. In the control API, `project.add` takes
   `machine`. A machine on 0.1.4 cannot read a path that starts with `~`, and the refusal names
   the version to install there; a full path works on it.
+- A connect that you start sets `DOMUX_USER_CONNECT=1` in the environment of `ssh`, and a retry
+  that domux makes by itself sets `DOMUX_BACKGROUND_RECONNECT=1`. A ProxyCommand can read them
+  to wake a machine only for you. `domux` runs `ssh` with no terminal, so a ProxyCommand that
+  checks for one has no way to tell domux from another program.
 
 ### Changed
 
@@ -36,6 +52,8 @@ notes, and a missing or empty section stops the release. Versions follow
   and `domux server upgrade` from 0.1.4 keeps every pane. See `docs/machines.md`.
 - While the Navigator has the focus, the hint row ends with `X remove`, the key that removes
   the project under the cursor.
+- While the Navigator's cursor is on a row of a machine that is down, the hint row says
+  `⏎ connect` in place of `⏎ open`, since Enter connects to the machine there.
 - The Navigator and the switcher list your own projects first, then each machine's projects
   under a row that names the machine, in order of host. The row is a chip with the globe and
   the host, left aligned, and a dashed rule runs after it. The machine's projects start in the
@@ -46,6 +64,10 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ### Fixed
 
+- When a machine could not be reached, the toast and `domux machine list` showed what `ssh` printed
+  last, such as `Connection closed by UNKNOWN port 65535`, in place of the reason a ProxyCommand
+  printed before it. A line that only says the connection ended no longer replaces a line that
+  said why.
 - The server that `domux link` starts on a machine registers nothing. Before, it registered
   the home directory `ssh` ran it in, which showed up as a project named after your user. A
   server that an upgrade hands over to does not register its directory either, so a server
@@ -340,7 +362,8 @@ branch; `domux import v1` reads what it saved.
 - Release builds for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64), and a curl
   installer that verifies the checksum and sets up the hooks.
 
-[Unreleased]: https://github.com/pranav7/domux/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/pranav7/domux/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/pranav7/domux/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/pranav7/domux/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/pranav7/domux/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/pranav7/domux/compare/v0.1.1...v0.1.2
