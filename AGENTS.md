@@ -172,13 +172,17 @@ Read them before changing any of it.
   dropped.
 - The mark of a machine is the Nerd Font globe U+F0AC (`domux_core::machine::MACHINE_MARK`),
   one cell wide, in `dim_text`, then the host as plain text in `soft_text`, not bold, after one
-  blank and on no ground of its own. No role was added for it.
-- **The Navigator and the switcher draw a machine as a section** (`0072`): this machine's
-  projects first with no heading, then each machine in order of host under a divider,
-  `── <globe> devbox ───` with the rule in `Rule` (`render::projects_box::divider`), and that
-  machine's projects by name under it with no mark on their headers. A machine with no project
-  keeps its divider and one keyless line, `domux project add devbox:<path>`, in `faint_text`.
-  `ListRow.divider` is how `filter_rows` keeps a divider while any row under it is kept.
+  blank. The top bar draws it on no ground of its own. The Navigator and the switcher draw it on
+  the chip, in the ground `machine_background` (`0073`).
+- **The Navigator and the switcher draw a machine as a section** (`0072`, `0073`): this machine's
+  projects first with no heading, then each machine in order of host. A section opens with the
+  machine's row (`render::projects_box::machine_row`): the globe, a blank, the host and a blank on
+  a chip in `machine_background`, left aligned, then a dashed rule `╌` in `Rule` to the edge. A
+  blank row follows, and then the machine's projects by name, moved in by `INDENT`, with no mark
+  on their headers. A machine with no project keeps its row and, after a blank row, one keyless
+  line, `domux project add devbox:<path>`, in `faint_text`. The chip starts in the blank cell the
+  box keeps at its left edge, through `ListRow.lead`. `ListRow.machine_row` is how `filter_rows`
+  keeps the machine's row, with the blank row under it, while any row under it is kept.
   `Model::projects_in_order` gives the same order, so the agent numbers (`0065`) follow it.
   With no machines, every frame is what it was.
 - Everywhere else a machine's project is named on its own, it carries the mark after its name:

@@ -252,6 +252,7 @@ mod tests {
             (TopBarBackground, hex(0x181825)),
             (ToastBackground, hex(0x181825)),
             (Fill, hex(0x313244)),
+            (MachineBackground, hex(0x282839)),
             (SidebarBackground, Paint::Default),
             (TabRowBackground, Paint::Default),
             (Rule, hex(0x313244)),

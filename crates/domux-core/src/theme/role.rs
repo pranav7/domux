@@ -92,6 +92,8 @@ roles! {
     ToastBackground = "toast_background", Ground on [OverlayBackground];
     /// The selected row.
     Fill = "fill", Ground on [OverlayBackground];
+    /// The chip under a machine's name in the Navigator and the switcher.
+    MachineBackground = "machine_background", Ground on [OverlayBackground];
     /// The sidebar column, its boxes and its hint row.
     SidebarBackground = "sidebar_background", Ground on [];
     /// The tab row on the panes.
@@ -286,9 +288,9 @@ mod tests {
 
     #[test]
     fn every_role_has_one_public_name_and_it_round_trips() {
-        assert_eq!(Role::ALL.len(), 44);
+        assert_eq!(Role::ALL.len(), 45);
         let names: BTreeSet<&str> = Role::ALL.iter().map(|r| r.name()).collect();
-        assert_eq!(names.len(), 44, "two roles share a name");
+        assert_eq!(names.len(), 45, "two roles share a name");
         for (i, role) in Role::ALL.iter().enumerate() {
             assert_eq!(*role as usize, i, "{role:?} is out of order");
             let name = role.name();
@@ -319,6 +321,7 @@ mod tests {
                 "top_bar_background",
                 "toast_background",
                 "fill",
+                "machine_background",
                 "sidebar_background",
                 "tab_row_background"
             ]
@@ -376,6 +379,12 @@ mod tests {
                 &[OverlayBackground],
             ),
             (Fill, Ground, Some(GROUND_FLOOR), &[OverlayBackground]),
+            (
+                MachineBackground,
+                Ground,
+                Some(GROUND_FLOOR),
+                &[OverlayBackground],
+            ),
             (SidebarBackground, Ground, Some(GROUND_FLOOR), &[]),
             (TabRowBackground, Ground, Some(GROUND_FLOOR), &[]),
             (Rule, Line, Some(RULE_FLOOR), LINES),

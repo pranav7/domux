@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Machine row on a chip, proposed</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+  :root {
+    --page: #f3f1ec;
+    --ink: #1c1b19;
+    --muted: #6b6860;
+    --line: #dedad2;
+    --card: #ffffff;
+    --accent: #2563eb;
+    --on-accent: #ffffff;
+    --t-bg: #1c1c29;
+    --t-edge: #4e5165;
+    --t-rule: #262736;
+    --t-soft: #747992;
+    --t-dim: #585a70;
+    --t-faint: #4b4d61;
+    --t-agent: #b4614c;
+    --t-chip: #212230;
+    --t-fill: #262736;
+    --t-ws: #659e99;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #111110;
+      --ink: #f2f0eb;
+      --muted: #a29e94;
+      --line: #2e2c29;
+      --card: #1b1a18;
+      --accent: #60a5fa;
+      --on-accent: #0b1220;
+      --t-bg: #1c1c29;
+      --t-edge: #4e5165;
+      --t-rule: #262736;
+      --t-soft: #747992;
+      --t-dim: #585a70;
+      --t-faint: #4b4d61;
+      --t-agent: #b4614c;
+    --t-chip: #212230;
+    --t-fill: #262736;
+    --t-ws: #659e99;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-font-smoothing: antialiased; line-height: 1.5; }
+  .board { width: 1380px; margin: 0 auto; padding: 40px 0 64px; }
+  .board-head h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+  .board-head p { margin: 0 0 8px; max-width: 820px; font-size: 13.5px; color: var(--muted); }
+  .reco { margin: 22px 0 0; padding: 14px 18px; max-width: 820px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--card); font-size: 13.5px; }
+  .reco strong { font-weight: 600; }
+  .cols { display: grid; grid-template-columns: repeat(4, 304px); gap: 36px; margin-top: 32px; align-items: start; }
+  .col h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .verdict { margin: 2px 0 14px; min-height: 40px; font-size: 12.5px; color: var(--muted); }
+
+  /* The drawing: one terminal cell is 8px wide and 17px tall, as in the screenshot. */
+  .term { width: 304px; padding: 8px 0 10px; border-radius: 8px; background: var(--t-bg); font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 13.3px; line-height: 17px; color: var(--t-dim); }
+  .row { position: relative; height: 17px; white-space: pre; }
+  .row span { white-space: pre; }
+  .soft { color: var(--t-soft); }
+  .dim { color: var(--t-dim); }
+  .hdr { color: var(--t-dim); font-weight: 700; }
+  .rule { color: var(--t-rule); }
+  .edge { color: var(--t-edge); }
+  .tree, .dot { color: var(--t-faint); }
+  .agent { color: var(--t-agent); font-weight: 700; }
+  .globe { display: inline-block; width: 1ch; height: 1em; vertical-align: -2px; }
+
+  /* Numbered callouts, one accent colour. */
+  .n { display: inline-grid; place-items: center; flex: none; width: 17px; height: 17px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-family: Inter, sans-serif; font-size: 10.5px; font-weight: 700; line-height: 1; }
+  .row .n { position: absolute; right: 4px; top: 0; }
+  .notes { margin: 16px 0 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+  .notes li { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--ink); }
+  .notes li .n { margin-top: 1px; }
+  .cost { margin: 14px 0 0; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .same { margin-top: 40px; max-width: 820px; font-size: 13px; color: var(--muted); }
+  .same h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--ink); }
+  .same p { margin: 0; }
+  code { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 11.5px; }
+
+  .chip { display: inline-block; height: 17px; vertical-align: top; background: var(--t-chip); white-space: pre; }
+  .row.sel { background: var(--t-fill); }
+  .ws { color: var(--t-ws); }
+  .faint { color: var(--t-faint); }
+  .down { opacity: 0.55; }
+  .zoom-wrap { margin-top: 12px; }
+  .zoom-cap { margin: 0 0 4px; font-size: 11.5px; color: var(--muted); }
+  .zoom { position: relative; width: 304px; overflow: hidden; border-radius: 8px; background: var(--t-bg); font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 13.3px; line-height: 17px; color: var(--t-dim); }
+  .zi { width: 400px; transform: scale(2.5); transform-origin: 0 0; }
+  .cols3 { display: grid; grid-template-columns: repeat(3, 304px); gap: 48px; margin-top: 28px; align-items: start; }
+  .sec h2.sec-h { margin: 56px 0 0; font-size: 16px; font-weight: 600; }
+  .sw { display: flex; gap: 12px; align-items: center; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+  .sw i { flex: none; width: 64px; height: 30px; border-radius: 4px; border: 1px solid var(--line); }
+  .plain { margin: 14px 0 0; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main class="board">
+  <header class="board-head">
+    <h1>Machine row: dashed, left aligned, on a chip</h1>
+    <p>Option F from the second board, with your two changes. The machine name is left aligned, and it sits on a subtle ground. It is drawn at 34 cells, with the link up, in the colours of your screenshot.</p>
+  </header>
+
+  <p class="reco"><strong>Recommendation:</strong> add one ground role, <code>machine_background</code>, halfway between the sidebar ground and <code>fill</code>. The third column says why no existing ground fits.</p>
+
+  <div class="cols3">
+    <section class="col"><h2>Today</h2><p class="verdict">Solid rules, centred name, no gap.</p><div class="term" role="img" aria-label="Navigator excerpt" style="width:304px"><div class="row "> <span class="soft">Navigator</span> <span class="edge">───────────────────────────</span></div><div class="row "> <span class="hdr">NOTES</span> <span class="rule">────────────────────────────</span></div><div class="row sel">   <span class="ws">main</span></div><div class="row "></div><div class="row "> <span class="rule">── </span><span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span><span class="soft"> devbox</span> <span class="rule">──────────────────────</span><b class="n">1</b></div><div class="row "> <span class="hdr">AUDREY-APP</span> <span class="rule">───────────────────────</span><b class="n">2</b></div><div class="row ">   <span class="dim">main</span></div><div class="row ">   <span class="tree">└ </span><span class="agent">remote-ssh-updates</span> <span class="dot">◉</span>         <span class="tree">5</span></div><div class="row "></div><div class="row "> <span class="hdr">SANDBOX</span> <span class="rule">──────────────────────────</span></div><div class="row ">   <span class="dim">main</span></div></div><div class="zoom-wrap"><p class="zoom-cap">Machine row, enlarged</p><div class="zoom" style="height:85px"><div class="zi"><div class="row "> <span class="rule">── </span><span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span><span class="soft"> devbox</span> <span class="rule">──────────────────────</span></div><div class="row "> <span class="hdr">AUDREY-APP</span> <span class="rule">───────────────────────</span></div></div></div></div><ol class="notes"><li><b class="n">1</b><span>The machine name starts at the fourth cell, after a rule. A rule also runs on its right.</span></li><li><b class="n">2</b><span>The header under the machine row touches it, with no blank row between.</span></li></ol><p class="cost">Baseline.</p></section>
+    <section class="col"><h2>Proposed</h2><p class="verdict">Left aligned, dashed, on a chip, with the projects indented.</p><div class="term" role="img" aria-label="Navigator excerpt" style="width:304px"><div class="row "> <span class="soft">Navigator</span> <span class="edge">───────────────────────────</span></div><div class="row "> <span class="hdr">NOTES</span> <span class="rule">────────────────────────────</span></div><div class="row sel">   <span class="ws">main</span></div><div class="row "></div><div class="row "><span class="chip"> <span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span> <span class="soft">devbox</span> </span> <span class="rule">╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌</span><b class="n">1</b></div><div class="row "><b class="n">2</b></div><div class="row ">   <span class="hdr">AUDREY-APP</span> <span class="rule">─────────────────────</span><b class="n">3</b></div><div class="row ">     <span class="dim">main</span></div><div class="row ">     <span class="tree">└ </span><span class="agent">remote-ssh-updates</span> <span class="dot">◉</span>       <span class="tree">5</span></div><div class="row "></div><div class="row ">   <span class="hdr">SANDBOX</span> <span class="rule">────────────────────────</span></div><div class="row ">     <span class="dim">main</span></div></div><div class="zoom-wrap"><p class="zoom-cap">Machine row, enlarged</p><div class="zoom" style="height:127.5px"><div class="zi"><div class="row "><span class="chip"> <span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span> <span class="soft">devbox</span> </span> <span class="rule">╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌</span></div><div class="row "></div><div class="row ">   <span class="hdr">AUDREY-APP</span> <span class="rule">─────────────────────</span></div></div></div></div><ol class="notes"><li><b class="n">1</b><span>The machine name is left aligned, on a chip with a subtle ground. The chip starts at the blank cell at the box's left edge, so the globe lines up with the project headers above. The dashed rule runs from the chip to the right edge.</span></li><li><b class="n">2</b><span>One blank row sits under the machine row.</span></li><li><b class="n">3</b><span>The projects on the machine move in by two cells. The host starts in the same cell as their names, so the machine reads as their parent.</span></li></ol><p class="cost">One row more than today. The projects on the machine have two cells less width.</p></section>
+    <section class="col"><h2>The ground</h2><p class="verdict">The chip must be lighter than the sidebar and darker than the selected row.</p>
+      <div class="sw"><i style="background:var(--t-bg)"></i><span><code>sidebar_background</code><br>#1c1c29, the sidebar today</span></div>
+      <div class="sw"><i style="background:var(--t-chip)"></i><span><code>machine_background</code><br>#212230, new, halfway to <code>fill</code></span></div>
+      <div class="sw"><i style="background:var(--t-fill)"></i><span><code>fill</code><br>#262736, the selected row</span></div>
+      <p class="plain">The selected row in the first drawing shows the difference. A chip never reads as selected.</p>
+      <p class="plain">I did not reuse <code>fill</code>. The selected row uses it, so a chip on it looks selected.</p>
+      <p class="plain">I did not reuse <code>top_bar_background</code>. Its value depends on the theme, and the top row in your screenshot has the same ground as the sidebar.</p>
+      <p class="plain">A new role needs a decision record and a value in both built-in themes. The switcher draws this row on the overlay background, so the readability guard keeps the chip a step from that ground too.</p>
+    </section>
+  </div>
+
+  <h2 class="sec-h">States</h2>
+  <div class="cols3">
+    <section class="col"><h2>Link down</h2><p class="verdict">The chip dims with its machine.</p><div class="term" role="img" aria-label="Navigator excerpt" style="width:304px"><div class="row "> <span class="soft">Navigator</span> <span class="edge">───────────────────────────</span></div><div class="row "> <span class="hdr">NOTES</span> <span class="rule">────────────────────────────</span></div><div class="row ">   <span class="dim">main</span></div><div class="row "></div><div class="row down"><span class="chip"> <span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span> <span class="soft">devbox</span> </span> <span class="rule">╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌</span></div><div class="row down"></div><div class="row down">   <span class="hdr">AUDREY-APP</span> <span class="rule">─────────────────────</span></div><div class="row down">     <span class="dim">main</span></div><div class="row down">     <span class="tree">└ </span><span class="agent">remote-ssh-updates</span> <span class="dot">◉</span>       <span class="tree">5</span></div></div><ol class="notes"><li><b class="n">1</b><span>The chip, the dashes and every row under the machine dim one step, as the divider and its rows do today.</span></li></ol><p class="cost">No new rule.</p></section>
+    <section class="col"><h2>No project</h2><p class="verdict">One faint line says how to add one.</p><div class="term" role="img" aria-label="Navigator excerpt" style="width:304px"><div class="row "> <span class="soft">Navigator</span> <span class="edge">───────────────────────────</span></div><div class="row "> <span class="hdr">NOTES</span> <span class="rule">────────────────────────────</span></div><div class="row ">   <span class="dim">main</span></div><div class="row "></div><div class="row "><span class="chip"> <span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span> <span class="soft">devbox</span> </span> <span class="rule">╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌</span></div><div class="row "></div><div class="row ">   <span class="faint">domux project add devbox:&lt;path&gt;</span></div></div><ol class="notes"><li><b class="n">1</b><span>The chip row stays. The line under it is in <code>faint_text</code>, in the cell where a project header starts.</span></li></ol><p class="cost">Same line as today, moved in by two cells.</p></section>
+    <section class="col"><h2>Narrow box, long host</h2><p class="verdict">20 cells wide.</p><div class="term" role="img" aria-label="Navigator excerpt" style="width:192px"><div class="row "> <span class="soft">Navigator</span> <span class="edge">─────────────</span></div><div class="row "> <span class="hdr">NOTES</span> <span class="rule">──────────────</span></div><div class="row ">   <span class="dim">main</span></div><div class="row "></div><div class="row "><span class="chip"> <span class="dim"><svg class="globe" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.3" fill="currentColor"/><path d="M5 .7v8.6M.7 5h8.6M3.1 1.2c-1.1 2.3-1.1 5.3 0 7.6M6.9 1.2c1.1 2.3 1.1 5.3 0 7.6" fill="none" stroke="var(--t-bg)" stroke-width=".75"/></svg></span> <span class="soft">ci-runner-eu-wes…</span> </span></div><div class="row "></div><div class="row ">   <span class="hdr">SANDBOX</span> <span class="rule">──────────</span></div><div class="row ">     <span class="dim">main</span></div></div><ol class="notes"><li><b class="n">1</b><span>The dashes go first. Then the host is shortened with <code>…</code>, and then it is dropped. The globe is the last cell to go.</span></li></ol><p class="cost">Same order as the divider today.</p></section>
+  </div>
+
+  <div class="same">
+    <h3>What stays the same</h3>
+    <p>The globe and the host keep their roles. This machine's projects still come first, and then each machine in order of host. The switcher draws the same rows. Keys, the filter and agent numbers do not change.</p>
+  </div>
+</main>
+</body>
+</html>

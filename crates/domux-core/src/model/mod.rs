@@ -4458,7 +4458,7 @@ mod tests {
     }
 
     /// This machine's projects first by name, then each machine's, by host and then by name,
-    /// which is the order the Navigator draws them in under their dividers (decision 0072).
+    /// which is the order the Navigator draws them in under their machine's row (decisions 0072 and 0073).
     #[test]
     fn projects_in_order_is_local_first_then_by_host_then_by_name() {
         let mut m = Model::new(7);

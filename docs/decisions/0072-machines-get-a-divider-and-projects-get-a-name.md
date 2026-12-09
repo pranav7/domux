@@ -4,7 +4,7 @@
 **Status:** Accepted. The author approved the design. Replaces decision record 0069's "alphabetical
 among the others, with the mark after its name" for the Navigator and the switcher. Amends 0041:
 the server now expands a leading `~`. Amends 0010: a server that `domux link` started registers
-nothing.
+nothing. Decision record 0073 changes the divider into the machine's row.
 **Decision:** The Navigator lists this machine's projects first, with no heading, and then one
 section per machine, alphabetical by host, under a divider that names the machine. A project has
 a name of its own that `project.rename` sets, on whichever machine holds the project.
