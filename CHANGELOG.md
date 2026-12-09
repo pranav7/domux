@@ -11,6 +11,13 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- Pasting an image into an agent on a machine works as it does here: ctrl+v, cmd+v with only
+  an image on the clipboard, or image files dragged onto the terminal. The machine saves the
+  image under `pasted/` in its state directory and the agent is given its path. Both machines
+  need this version.
+
 ## [0.1.5] - 2026-12-09
 
 Machine rows, project names, ssh fixes

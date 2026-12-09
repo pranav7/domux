@@ -9,6 +9,7 @@
 
 use super::tree::Tree;
 use crate::api::Response;
+use crate::image::{Image, ImageFormat};
 use crate::proto::{ProtoError, MAX_FRAME};
 use crate::theme::answers::TerminalColors;
 use serde::de::DeserializeOwned;
@@ -24,10 +25,14 @@ pub const PROJECT_RENAME: &str = "project.rename";
 /// home (decision 0072).
 pub const PROJECT_ADD_HOME: &str = "project.add.home";
 
+/// A machine that names this reads `FromLocal::PasteImages`: it saves the images and pastes
+/// their paths into the pane (decision 0074).
+pub const PASTE_IMAGES: &str = "pane.paste_images";
+
 /// What this build can do beyond `LINK_VERSION`, named in the hello. A call that needs one is
 /// refused before it is sent to a machine whose hello did not name it, so a capability is
 /// listed here only once this build does what it names.
-pub const LINK_CAPABILITIES: &[&str] = &[PROJECT_RENAME, PROJECT_ADD_HOME];
+pub const LINK_CAPABILITIES: &[&str] = &[PROJECT_RENAME, PROJECT_ADD_HOME, PASTE_IMAGES];
 
 pub const MAX_LINK_FRAME: u32 = 64 * 1024 * 1024;
 
@@ -170,6 +175,12 @@ pub enum FromLocal {
     /// Nothing but that the local side is still there, every `KEEPALIVE_INTERVAL`. An older
     /// machine skips it as a type it does not know, so it needs no new link version.
     Keepalive,
+    /// Images the person pasted into the pane: the machine saves each one and pastes their
+    /// paths. Sent only to a machine whose hello names `PASTE_IMAGES` (decision 0074).
+    PasteImages {
+        pane: String,
+        images: Vec<Image>,
+    },
 }
 
 /// A message that is a frame: its type byte, its body, and the way back.
@@ -206,6 +217,47 @@ fn split_pane_body(body: &[u8]) -> Result<(String, Vec<u8>), ProtoError> {
     let id = std::str::from_utf8(id)
         .map_err(|_| ProtoError::Decode("pane id is not text".to_string()))?;
     Ok((id.to_string(), bytes.to_vec()))
+}
+
+/// The images of a paste as bytes: for each, a `u8` format, a big-endian `u32` length and the
+/// image. Raw rather than JSON, which would write each byte as a number.
+fn images_body(images: &[Image]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(images.iter().map(|i| i.bytes.len() + 5).sum());
+    for image in images {
+        out.push(format_code(image.format));
+        out.extend_from_slice(&(image.bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&image.bytes);
+    }
+    out
+}
+
+fn split_images_body(mut body: &[u8]) -> Result<Vec<Image>, ProtoError> {
+    let short = || ProtoError::Decode("image frame is shorter than its lengths".to_string());
+    let mut images = Vec::new();
+    while let Some((&code, rest)) = body.split_first() {
+        let format = ImageFormat::ALL
+            .into_iter()
+            .find(|f| format_code(*f) == code)
+            .ok_or_else(|| ProtoError::Decode(format!("image format {code} is not known")))?;
+        let (len, rest) = rest.split_at_checked(4).ok_or_else(short)?;
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        let (bytes, rest) = rest.split_at_checked(len).ok_or_else(short)?;
+        images.push(Image {
+            format,
+            bytes: bytes.to_vec(),
+        });
+        body = rest;
+    }
+    Ok(images)
+}
+
+fn format_code(format: ImageFormat) -> u8 {
+    match format {
+        ImageFormat::Png => 1,
+        ImageFormat::Jpeg => 2,
+        ImageFormat::Gif => 3,
+        ImageFormat::Webp => 4,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -276,6 +328,7 @@ impl Frame for FromLocal {
             FromLocal::Seen(_) => 0x26,
             FromLocal::Colours(_) => 0x27,
             FromLocal::Keepalive => 0x28,
+            FromLocal::PasteImages { .. } => 0x29,
         }
     }
 
@@ -291,6 +344,7 @@ impl Frame for FromLocal {
             FromLocal::Seen(m) => json(m),
             FromLocal::Colours(m) => json(m),
             FromLocal::Keepalive => Ok(Vec::new()),
+            FromLocal::PasteImages { pane, images } => pane_body(pane, &images_body(images)),
         }
     }
 
@@ -311,6 +365,13 @@ impl Frame for FromLocal {
             0x26 => FromLocal::Seen(from_json(body)?),
             0x27 => FromLocal::Colours(from_json(body)?),
             0x28 => FromLocal::Keepalive,
+            0x29 => {
+                let (pane, bytes) = split_pane_body(body)?;
+                FromLocal::PasteImages {
+                    pane,
+                    images: split_images_body(&bytes)?,
+                }
+            }
             _ => return Ok(None),
         }))
     }
@@ -578,6 +639,19 @@ mod tests {
             }),
             FromLocal::Colours(colours),
             FromLocal::Keepalive,
+            FromLocal::PasteImages {
+                pane: "p_1".into(),
+                images: vec![
+                    Image {
+                        format: ImageFormat::Png,
+                        bytes: b"\x89PNG\r\n\x1a\nimage".to_vec(),
+                    },
+                    Image {
+                        format: ImageFormat::Webp,
+                        bytes: Vec::new(),
+                    },
+                ],
+            },
         ]
     }
 
@@ -752,6 +826,14 @@ mod tests {
             decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Message(hello))
         );
+    }
+
+    #[test]
+    fn an_image_frame_whose_length_runs_past_its_end_is_an_error() {
+        let mut body = pane_body("p_1", &[1, 0, 0, 0, 9, 1, 2]).unwrap();
+        assert!(FromLocal::from_frame(0x29, &body).is_err());
+        body = pane_body("p_1", &[7, 0, 0, 0, 0]).unwrap();
+        assert!(FromLocal::from_frame(0x29, &body).is_err());
     }
 
     #[test]

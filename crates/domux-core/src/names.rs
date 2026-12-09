@@ -33,6 +33,9 @@ pub const THEMES_DIR_NAME: &str = "themes";
 /// and one screen file per pane (decision 0046).
 pub const HANDOFF_DIR_NAME: &str = "handoff";
 pub const HANDOFF_FILE_NAME: &str = "handoff.json";
+/// Where a machine saves the images pasted into its panes from another machine, under the state
+/// directory (decision 0074).
+pub const PASTED_DIR_NAME: &str = "pasted";
 
 #[cfg(test)]
 mod tests {

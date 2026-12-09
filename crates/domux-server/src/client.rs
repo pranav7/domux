@@ -67,6 +67,10 @@ pub struct ClientConn {
     /// Whether the client's theme reads its terminal, when the message that says so found the
     /// channel full. It goes out ahead of the next frame.
     follow_unsent: Option<bool>,
+    /// What this client was last told with `TakesImages`, and whether that message is still to
+    /// go because the channel was full (decision 0074).
+    takes_images: bool,
+    takes_images_unsent: bool,
     /// This client's theme, painted for its terminal's colours.
     pub theme: ThemeCache,
     /// The pane whose program was told a button from this client went down, while the button
@@ -134,6 +138,8 @@ impl ClientConn {
             last_cursor: None,
             hint: None,
             follow_unsent: None,
+            takes_images: false,
+            takes_images_unsent: false,
             theme: ThemeCache::default(),
             reported_press: None,
             selecting: None,
@@ -163,6 +169,23 @@ impl ClientConn {
             if self.tx.try_send(ServerMsg::FollowColors(follow)).is_ok() {
                 self.follow_unsent = None;
             }
+        }
+    }
+
+    /// Tells the client whether a ctrl+v from it would reach an agent on a machine, when that is
+    /// not what it was last told. A full channel keeps the message for the next frame.
+    pub fn send_takes_images(&mut self, takes: bool) {
+        if takes != self.takes_images {
+            self.takes_images = takes;
+            self.takes_images_unsent = true;
+        }
+        if self.takes_images_unsent
+            && self
+                .tx
+                .try_send(ServerMsg::TakesImages(self.takes_images))
+                .is_ok()
+        {
+            self.takes_images_unsent = false;
         }
     }
 

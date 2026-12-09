@@ -156,6 +156,8 @@ struct HeadlessClient {
     bells: usize,
     /// Every `FollowColors` the server sent, in order.
     follow_colors: Vec<bool>,
+    /// Every `TakesImages` the server sent, in order.
+    takes_images: Vec<bool>,
 }
 
 /// An opener that opens nothing and remembers what it was handed (MUX-13), so a test can
@@ -585,6 +587,7 @@ impl Harness {
             detached: None,
             bells: 0,
             follow_colors: Vec::new(),
+            takes_images: Vec::new(),
         };
         let id = match tokio::time::timeout(SETTLE, client.rx.recv())
             .await
@@ -638,6 +641,29 @@ impl Harness {
     pub async fn follow_colors(&mut self, client: ClientId) -> Vec<bool> {
         self.pump(&client, Duration::from_millis(50)).await;
         self.clients[&client].follow_colors.clone()
+    }
+
+    /// Every `TakesImages` the server has sent this client, in order.
+    pub async fn takes_images(&mut self, client: ClientId) -> Vec<bool> {
+        self.pump(&client, Duration::from_millis(50)).await;
+        self.clients[&client].takes_images.clone()
+    }
+
+    /// Images pasted with ctrl+v: what a client the server told `TakesImages(true)` sends when
+    /// its clipboard holds an image (decision 0074).
+    pub async fn paste_images(&mut self, client: ClientId, images: Vec<domux_core::image::Image>) {
+        self.send(
+            &client,
+            ClientMsg::PasteImages {
+                images,
+                instead: domux_core::proto::PasteInstead::Key(KeyEvent {
+                    key: Key::Char('v'),
+                    mods: Mods::CTRL,
+                    action: KeyAction::Press,
+                }),
+            },
+        )
+        .await;
     }
 
     /// A key by its config name: `C-s`, `s`, `Enter`, `Esc`, `S-Left`.
@@ -1462,6 +1488,7 @@ fn apply(c: &mut HeadlessClient, msg: ServerMsg) {
         ServerMsg::Bell => c.bells += 1,
         ServerMsg::Detached { reason } => c.detached = Some(reason),
         ServerMsg::FollowColors(follow) => c.follow_colors.push(follow),
+        ServerMsg::TakesImages(takes) => c.takes_images.push(takes),
         ServerMsg::Welcome { .. } | ServerMsg::Refused { .. } => {}
     }
 }

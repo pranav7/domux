@@ -196,6 +196,17 @@ Host devbox
 `devbox-is-running` and `devbox-start-and-connect` stand for your own commands. The line the
 ProxyCommand prints last is what `domux machine list` shows under the machine.
 
+## Pasting an image
+
+Paste an image into an agent on a machine as you would into one here: ctrl+v, cmd+v when the
+clipboard holds only an image, or drag image files onto the terminal. domux reads the image on
+this computer, the machine saves it under `pasted/` in its state directory, and the agent is given
+the file's path, which it reads as an image. Files there are deleted once they are a day old.
+
+This works only in a pane that holds an agent, and only with an image on the clipboard: any other
+ctrl+v reaches the pane as the key. On Linux the client needs `wl-paste` or `xclip`. Both
+machines need domux 0.1.6 or later; an older machine says so in a toast.
+
 ## Another ssh
 
 `DOMUX_SSH` names the program domux runs in place of `ssh`. The server reads it when it starts,
@@ -209,6 +220,5 @@ scratch server too.
 
 ## Not there yet
 
-- Pasting an image into an agent on a machine.
 - A command that upgrades a machine's domux.
 - Any way to reach a machine other than `ssh`.

@@ -25,7 +25,11 @@ impl Core {
         }
         if matches!(
             msg,
-            FromLocal::Call(_) | FromLocal::Watch(_) | FromLocal::Input { .. } | FromLocal::Seen(_)
+            FromLocal::Call(_)
+                | FromLocal::Watch(_)
+                | FromLocal::Input { .. }
+                | FromLocal::PasteImages { .. }
+                | FromLocal::Seen(_)
         ) {
             let seq = self.model.next_activity();
             self.served.active(link, seq);
@@ -46,6 +50,10 @@ impl Core {
             // does not clear `unseen`: the other side says so with `Seen` when its view
             // focuses the pane.
             FromLocal::Input { pane, bytes } => self.type_into(&PaneId(pane), &bytes),
+            // The same, for images: saved here, and their paths pasted (decision 0074).
+            FromLocal::PasteImages { pane, images } => {
+                self.paste_images_here(&PaneId(pane), &images)
+            }
             FromLocal::Resize(size) => self.resize_for_link(
                 &PaneId(size.pane),
                 Size {
