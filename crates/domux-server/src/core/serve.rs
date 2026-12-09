@@ -1,6 +1,6 @@
 //! The served side of a link (decision 0069): what this server does with the frames a domux on
 //! another machine sends over a link it opened with `link.open`, and when the tree and the
-//! replies go back. `remote::serve` holds each link's state; this is the part of `impl Core`
+//! replies go back. `machine::serve` holds each link's state; this is the part of `impl Core`
 //! that acts on it.
 
 use super::*;
@@ -94,7 +94,7 @@ impl Core {
                 rows: watch.rows,
             },
         );
-        let screen = crate::remote::serve::screen(self.panes.get(&pane));
+        let screen = crate::machine::serve::screen(self.panes.get(&pane));
         if let Some(served) = self.served.links.get_mut(&link) {
             served.watched.insert(pane.clone());
             served.send_screen(&pane, screen);
@@ -167,14 +167,14 @@ impl Core {
     }
 
     /// Sends each served link whose slot is open the tree, when it changed, and then the
-    /// replies waiting for it: one tree at most every `crate::remote::serve::TREE_INTERVAL` (decision 0069).
+    /// replies waiting for it: one tree at most every `crate::machine::serve::TREE_INTERVAL` (decision 0069).
     /// A link whose slot is not open yet gets them on a later animation tick.
     pub(super) fn serve_trees(&mut self) {
         let now = Instant::now();
         if !self.served.due(now) {
             return;
         }
-        let tree = crate::remote::serve::tree(&self.model, &self.facts, &self.served.holds, 0);
+        let tree = crate::machine::serve::tree(&self.model, &self.facts, &self.served.holds, 0);
         self.served.slot(&tree, now);
     }
 }

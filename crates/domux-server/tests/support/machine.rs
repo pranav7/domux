@@ -1,12 +1,12 @@
-//! What the remote tests share (decision 0069): a local harness linked to a remote one through
+//! What the machine tests share (decision 0069): a local harness linked to a second one through
 //! `FakeLinkSpawner`, and bounded waits for the states a link moves through. No test runs ssh.
 
 #![allow(dead_code)]
 
-use domux_core::api::RemoteInfo;
+use domux_core::api::MachineInfo;
 use domux_core::config::Config;
+use domux_core::machine::LinkState;
 use domux_core::model::{Model, Project};
-use domux_core::remote::LinkState;
 use domux_server::testing::Harness;
 use serde_json::json;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use std::time::Duration;
 /// Every wait here is bounded, so a state that never arrives fails with its name.
 pub const DEADLINE: Duration = Duration::from_secs(5);
 
-/// The host every test names its remote by.
+/// The host every test names its machine by.
 pub const HOST: &str = "devbox";
 
 pub async fn harness() -> Harness {
@@ -30,31 +30,31 @@ pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-pub async fn remotes(h: &mut Harness) -> Vec<RemoteInfo> {
-    serde_json::from_value(h.api("remote.list", json!({})).await.unwrap()).unwrap()
+pub async fn machines(h: &mut Harness) -> Vec<MachineInfo> {
+    serde_json::from_value(h.api("machine.list", json!({})).await.unwrap()).unwrap()
 }
 
-/// The one remote the harness has.
-pub async fn remote_info(h: &mut Harness) -> RemoteInfo {
-    let mut all = remotes(h).await;
-    assert_eq!(all.len(), 1, "one remote: {all:?}");
+/// The one machine the harness has.
+pub async fn machine_info(h: &mut Harness) -> MachineInfo {
+    let mut all = machines(h).await;
+    assert_eq!(all.len(), 1, "one machine: {all:?}");
     all.remove(0)
 }
 
-/// The remote, once it says what the test is waiting for.
-pub async fn wait_for_remote(
+/// The machine, once it says what the test is waiting for.
+pub async fn wait_for_machine(
     h: &mut Harness,
     what: &str,
-    pred: impl Fn(&RemoteInfo) -> bool,
-) -> RemoteInfo {
+    pred: impl Fn(&MachineInfo) -> bool,
+) -> MachineInfo {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
-        let info = remote_info(h).await;
+        let info = machine_info(h).await;
         if pred(&info) {
             return info;
         }
         if tokio::time::Instant::now() >= deadline {
-            panic!("{what} did not happen within {DEADLINE:?}; the remote is {info:?}");
+            panic!("{what} did not happen within {DEADLINE:?}; the machine is {info:?}");
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -82,17 +82,17 @@ pub fn copy(model: &Model) -> Vec<&Project> {
     model
         .projects
         .iter()
-        .filter(|p| p.remote.as_deref() == Some(HOST))
+        .filter(|p| p.machine.as_deref() == Some(HOST))
         .collect()
 }
 
-/// A local harness linked to a remote one, with the copy filled in.
+/// A local harness linked to a second harness as its machine, with the copy filled in.
 pub async fn linked() -> (Harness, Harness) {
-    let remote = harness().await;
+    let machine = harness().await;
     let mut local = harness().await;
-    local.link_to(&remote, HOST).await;
+    local.link_to(&machine, HOST).await;
     wait_for_model(&mut local, "the copy", |m| !copy(m).is_empty()).await;
-    (local, remote)
+    (local, machine)
 }
 
 /// Runs the tick until the harness has made `attempts` attempts in all. The clock does not
@@ -112,19 +112,19 @@ pub async fn tried_again(h: &mut Harness, attempts: usize) {
 /// Moves the local clock past `STAYED_LIVE`, so the live link counts as one that worked and
 /// its end is tried again at once.
 pub fn stay_live(local: &Harness) {
-    local.advance(domux_server::remote::STAYED_LIVE);
+    local.advance(domux_server::machine::STAYED_LIVE);
 }
 
 /// Ends the live link, once it has stayed live, and keeps it down: ssh says `line` and fails
 /// from now on.
-pub async fn take_down(local: &mut Harness, remote: &mut Harness, line: &str) {
+pub async fn take_down(local: &mut Harness, machine: &mut Harness, line: &str) {
     stay_live(local);
     local.links.refuse(HOST, &[line]);
     let attempts = local.links.attempts().len();
-    // An upgrade ends every link the remote serves.
-    remote.upgrade().await;
+    // An upgrade ends every link the machine serves.
+    machine.upgrade().await;
     tried_again(local, attempts + 1).await;
-    wait_for_remote(local, "the link down", |r| {
+    wait_for_machine(local, "the link down", |r| {
         r.state == LinkState::Down && r.last_line.as_deref() == Some(line)
     })
     .await;

@@ -11,6 +11,47 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- A project has a name of its own. `N` in the Navigator opens the name box on the project
+  under the cursor, `domux project rename <project> <name>` names one from a shell, and an empty
+  name gives the project back the name of its folder. A machine's project is renamed on the
+  machine. The control API has `project.rename` and the event `project.renamed`. A machine on
+  0.1.4 cannot rename a project, and the refusal names the version to install there.
+- `domux project add devbox:~/code/app` registers a folder on the machine `devbox`, and
+  `domux open` takes the same form. The path is read as `scp` reads it: a relative path is under
+  the machine's home, and `devbox:` alone is the home. In the control API, `project.add` takes
+  `machine`. A machine on 0.1.4 cannot read a path that starts with `~`, and the refusal names
+  the version to install there; a full path works on it.
+
+### Changed
+
+- `project.add` reads `~` and `~/...` against the home of the user the server runs as. Before,
+  it refused a path that starts with `~`. `~name` and a relative path are still refused.
+- A remote is now called a machine, everywhere. `domux remote add`, `list`, `connect` and
+  `remove` are `domux machine add`, `list`, `connect` and `remove`, with no `remote` alias.
+  In the control API, the methods `remote.*` are `machine.*`, the events `remote.added`,
+  `remote.removed`, `remote.updated` and `remote.state` are `machine.*`, and the `remote`
+  field of projects and agent records is `machine`. A state file from 0.1.4 reads as before,
+  and `domux server upgrade` from 0.1.4 keeps every pane. See `docs/machines.md`.
+- While the Navigator has the focus, the hint row ends with `X remove`, the key that removes
+  the project under the cursor.
+- The Navigator and the switcher list your own projects first, then each machine's projects
+  under a divider that names the machine, in order of host. A project under a divider no longer
+  carries the globe and the host. A machine with no project shows its divider and the command
+  that adds one. The agent numbers follow the new order. The top bar, `domux peek`,
+  `domux agent list` and the agents overlay still mark a machine's project.
+
+### Fixed
+
+- The server that `domux link` starts on a machine registers nothing. Before, it registered
+  the home directory `ssh` ran it in, which showed up as a project named after your user. A
+  server that an upgrade hands over to does not register its directory either, so a server
+  with no project still has none after `domux server upgrade`.
+- A line `ssh` prints while a machine connects is no longer shown with the host twice, as in
+  `devbox: devbox: starting`, when the line already starts with the host, or with the host
+  without its user for a machine added as `you@devbox`.
+
 ## [0.1.4] - 2026-12-08
 
 Remotes over ssh, clipboard from panes, fixes
@@ -32,7 +73,7 @@ version on both machines.
   links and copy mode work as in your own panes, and splits, new tabs, closing, focus and zoom run
   on the remote. If the remote has no domux, or one too old, `remote add` offers to install this
   version there, and installs nothing unless you say yes. `domux remote list`, `domux remote
-  connect` and `domux remote remove` do the rest. See `docs/remote.md`.
+  connect` and `domux remote remove` do the rest. See `docs/machines.md`.
 - A dropped link dims the remote's rows and panes and says what `ssh` printed last. domux tries
   again in the background, from 2 seconds up to 2 minutes, with `DOMUX_BACKGROUND_RECONNECT=1` set
   so a ProxyCommand can choose not to start a stopped machine. Selecting a dimmed row connects at

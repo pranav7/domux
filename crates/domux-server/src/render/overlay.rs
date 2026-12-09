@@ -44,6 +44,7 @@ fn draw_one(input: &RenderInput, overlay: &Overlay, buf: &mut Buffer) {
         Overlay::Help => draw_help(input, buf),
         Overlay::Switcher => crate::render::switcher::draw(input, buf),
         Overlay::NameWorkspace(id) => crate::render::name_box::draw(input, id, buf),
+        Overlay::NameProject(id) => crate::render::name_box::draw_project(input, id, buf),
         Overlay::Confirm(kind) => crate::render::confirm::draw(input, kind, buf),
         Overlay::Agents => crate::render::agents_overlay::draw(input, buf),
         // The tab prompt lives in the tab cell; Usage is M4.

@@ -12,12 +12,12 @@ pub mod git;
 pub mod input;
 pub mod link;
 pub mod log;
+pub mod machine;
 pub mod migrate;
 pub mod mouse;
 pub mod pane;
 pub mod persist;
 pub mod process;
-pub mod remote;
 pub mod render;
 pub mod socket;
 pub mod stay_awake;
@@ -235,16 +235,24 @@ pub struct CoreDeps {
     /// The operating system, as `std::env::consts::OS` spells it. Given rather than read, so
     /// a test can ask what this server does on a machine it is not running on.
     pub platform: String,
-    /// How a link to a remote starts (decision 0069): the system `ssh`, or a fake in a test.
-    pub links: Arc<dyn crate::remote::spawn::LinkSpawner>,
+    /// How a link to a machine starts (decision 0069): the system `ssh`, or a fake in a test.
+    pub links: Arc<dyn crate::machine::spawn::LinkSpawner>,
+    /// The home directory of the user the server runs as, which a `project.add` path that
+    /// starts with `~` is read against (decision 0072). Given rather than read, so a test
+    /// names a directory of its own. `None` when `HOME` is unset or empty, and then a path
+    /// that starts with `~` is refused rather than read against `/`.
+    pub home: Option<PathBuf>,
 }
 
 pub struct ServerOptions {
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
     pub config: LoadedConfig,
-    /// The implicit plain-folder project (M1). Ignored when `state.json` already has one.
-    pub project_root: PathBuf,
+    /// The directory a server with no projects registers when it starts (decision 0010), and
+    /// `None` for a server that registers nothing: the one `domux link` starts, with
+    /// `server run --no-seed` (decision 0072). Ignored when `state.json` already has a
+    /// project, and by a server an upgrade handed over to.
+    pub project_root: Option<PathBuf>,
     pub deps: CoreDeps,
     /// Who observes the facts. A real server passes `facts::default_providers()`; a test
     /// passes its own list, so no test shells out to git or `gh`.

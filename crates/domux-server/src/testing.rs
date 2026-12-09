@@ -4,9 +4,9 @@
 
 use crate::command::FakeRunner;
 use crate::core::CoreMsg;
+use crate::machine::spawn::FakeLinkSpawner;
 use crate::pane::{FakeSpawner, PtySpawner, RealSpawner};
 use crate::process::{FakeInspector, ForegroundProcess, ProcessInspector};
-use crate::remote::spawn::FakeLinkSpawner;
 use crate::{load_config, CoreDeps, LoadedConfig, Server, ServerHandle, ServerOptions};
 use domux_core::api::{AgentInfo, AgentListResult, AgentReportResult, ApiError, Request, Response};
 use domux_core::config::Config;
@@ -79,6 +79,10 @@ pub struct HarnessOptions {
     /// Reuse a state directory, for resume tests. Default: a fresh temp directory.
     pub state_dir: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
+    /// Whether a server with no projects registers `project_root` when it starts. Default
+    /// true; false is the server `domux link` starts (`server run --no-seed`, decision 0072),
+    /// which holds no project, so the harness attaches no first client to it.
+    pub seed: bool,
     /// What the fake inspector reports as every pane's foreground command. Default `sh`.
     pub foreground: Option<String>,
     /// Who observes the facts. Default empty, matching `ServerOptions.providers`: a test
@@ -93,7 +97,7 @@ pub struct HarnessOptions {
     /// Every client drawn in this theme rather than the config's (`ServerOptions.theme`).
     /// Default `None`. The probe test sets it; nothing else does.
     pub theme: Option<domux_core::theme::Theme>,
-    /// How links to remotes start. Default: a fresh fake, which reaches no host until a test
+    /// How links to machines start. Default: a fresh fake, which reaches no host until a test
     /// routes one.
     pub links: Option<Arc<FakeLinkSpawner>>,
 }
@@ -107,6 +111,7 @@ impl HarnessOptions {
             real_ptys: false,
             state_dir: None,
             project_root: None,
+            seed: true,
             foreground: None,
             providers: Vec::new(),
             platform: None,
@@ -236,7 +241,7 @@ pub struct Harness {
     /// What an upgrade would have run. It runs nothing: `Harness::upgrade` starts the server
     /// the upgrade hands over to in this process instead.
     pub exec: Arc<FakeExec>,
-    /// How links to remotes start. No ssh runs: a host reaches what the test routed it to.
+    /// How links to machines start. No ssh runs: a host reaches what the test routed it to.
     pub links: Arc<FakeLinkSpawner>,
     /// The handover the next server start takes over from.
     handoff: Option<PathBuf>,
@@ -247,6 +252,9 @@ pub struct Harness {
     kept: Vec<tempfile::TempDir>,
     state_dir: PathBuf,
     project_root: PathBuf,
+    /// The home directory the server reads a path that starts with `~` against (decision 0072).
+    home: PathBuf,
+    seed: bool,
     socket: PathBuf,
     config: Config,
     cols: u16,
@@ -343,6 +351,8 @@ impl Harness {
             .clone()
             .unwrap_or_else(|| tmp.path().join("proj"));
         std::fs::create_dir_all(&project_root).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let socket = tmp.path().join(domux_core::names::SOCKET_FILE_NAME);
         let inspector = Arc::new(FakeInspector::default());
         inspector.set(
@@ -377,6 +387,8 @@ impl Harness {
             kept: Vec::new(),
             state_dir,
             project_root,
+            home,
+            seed: opts.seed,
             socket,
             config,
             cols: opts.cols,
@@ -387,7 +399,9 @@ impl Harness {
             theme: opts.theme,
         };
         h.start_server().await;
-        h.client = h.attach(opts.cols, opts.rows).await;
+        if opts.seed {
+            h.client = h.attach(opts.cols, opts.rows).await;
+        }
         h
     }
 
@@ -414,7 +428,7 @@ impl Harness {
             socket_path: self.socket.clone(),
             state_dir: self.state_dir.clone(),
             config: loaded,
-            project_root: self.project_root.clone(),
+            project_root: self.seed.then(|| self.project_root.clone()),
             providers: self.providers.clone(),
             theme: self.theme.clone(),
             handoff: self.handoff.take(),
@@ -428,6 +442,7 @@ impl Harness {
                 id_seed: 7,
                 platform: self.platform.into(),
                 links: self.links.clone(),
+                home: Some(self.home.clone()),
             },
         };
         self.server = Some(Server::start(opts).await.expect("server starts"));
@@ -453,15 +468,15 @@ impl Harness {
             .expect("server.info");
     }
 
-    /// Routes `host` to `remote`'s socket and adds it as a remote of this server, which
+    /// Routes `host` to `machine`'s socket and adds it as a machine of this server, which
     /// answers once the link is live (decision 0069).
-    pub async fn link_to(&mut self, remote: &Harness, host: &str) {
-        self.links.route(host, remote.socket_path().to_path_buf());
+    pub async fn link_to(&mut self, machine: &Harness, host: &str) {
+        self.links.route(host, machine.socket_path().to_path_buf());
         if let Err(e) = self
-            .api("remote.add", serde_json::json!({ "host": host }))
+            .api("machine.add", serde_json::json!({ "host": host }))
             .await
         {
-            panic!("remote.add {host} was refused: {}", e.message);
+            panic!("machine.add {host} was refused: {}", e.message);
         }
     }
 
@@ -1228,6 +1243,12 @@ impl Harness {
         &self.project_root
     }
 
+    /// The home directory of the user the server runs as, as far as the server knows: a
+    /// directory of the harness's own, so a test that registers `~/...` touches no real home.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
@@ -1378,6 +1399,13 @@ impl Harness {
     /// handover with the same spawner, so the panes it adopts are the panes the old one had.
     /// A fresh first client attaches, as a client that reattached after the upgrade would.
     pub async fn upgrade(&mut self) {
+        self.hand_over().await;
+        self.client = self.attach(self.cols, self.rows).await;
+    }
+
+    /// `upgrade` with no client attached after it, for a server that holds nothing to seat
+    /// one on.
+    pub async fn hand_over(&mut self) {
         let binary = std::env::current_exe().expect("the test binary");
         let refused = self.request_upgrade(&binary).await;
         assert!(refused.is_none(), "the upgrade was refused: {refused:?}");
@@ -1393,7 +1421,6 @@ impl Harness {
         self.clients.clear();
         self.handoff = Some(handoff);
         self.start_server().await;
-        self.client = self.attach(self.cols, self.rows).await;
     }
 
     /// Starts a new server on the same state dir and attaches a fresh first client. The

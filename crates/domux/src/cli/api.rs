@@ -28,7 +28,7 @@ pub async fn run(cmd: ApiCmd) -> anyhow::Result<()> {
     // line, so the call would wait for good. `domux link` is the one caller it has.
     if cmd.method == "link.open" {
         anyhow::bail!(
-            "link.open turns the connection into a link for {BIN_NAME} link, which ssh runs on a remote; it has no answer to print. Run {BIN_NAME} remote add <host> to link a machine."
+            "link.open turns the connection into a link for {BIN_NAME} link, which ssh runs on a machine; it has no answer to print. Run {BIN_NAME} machine add <host> to link a machine."
         );
     }
     let params: serde_json::Value = match cmd.params {

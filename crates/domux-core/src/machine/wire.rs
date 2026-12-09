@@ -1,6 +1,6 @@
 //! The link's wire format (decision 0069). A frame is a big-endian `u32` length of what
 //! follows, a `u8` type and the body. Bodies that describe things are JSON. Pane bytes are raw:
-//! a `u8` id length, the remote's pane id, then the bytes. `FromRemote` and `FromLocal` share
+//! a `u8` id length, the machine's pane id, then the bytes. `FromMachine` and `FromLocal` share
 //! one encoder and one decoder through `Frame`.
 //!
 //! `LINK_VERSION` is its own number, apart from `PROTOCOL_VERSION`. A message of a type this
@@ -17,16 +17,25 @@ use serde_json::Value;
 
 pub const LINK_VERSION: u32 = 1;
 
-/// What this build can do beyond `LINK_VERSION`, named in the hello. None yet.
-pub const LINK_CAPABILITIES: &[&str] = &[];
+/// A machine that names this runs `project.rename` (decision 0072).
+pub const PROJECT_RENAME: &str = "project.rename";
+
+/// A machine that names this reads a `project.add` path that starts with `~` against its own
+/// home (decision 0072).
+pub const PROJECT_ADD_HOME: &str = "project.add.home";
+
+/// What this build can do beyond `LINK_VERSION`, named in the hello. A call that needs one is
+/// refused before it is sent to a machine whose hello did not name it, so a capability is
+/// listed here only once this build does what it names.
+pub const LINK_CAPABILITIES: &[&str] = &[PROJECT_RENAME, PROJECT_ADD_HOME];
 
 pub const MAX_LINK_FRAME: u32 = 64 * 1024 * 1024;
 
-/// How often the local side sends `FromLocal::Keepalive`, so the remote can tell a link whose
+/// How often the local side sends `FromLocal::Keepalive`, so the machine can tell a link whose
 /// other end is gone from one that has nothing to say.
 pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// How long the remote waits for a frame, on a link that has sent a keepalive, before it closes
+/// How long the machine waits for a frame, on a link that has sent a keepalive, before it closes
 /// the link: three keepalives missed. A link from a build that sends none is never timed out,
 /// because nothing tells its silence from a vanished peer.
 pub const KEEPALIVE_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
@@ -47,6 +56,11 @@ pub struct LinkHello {
 }
 
 impl LinkHello {
+    /// Whether the sender said it can do `capability`.
+    pub fn can(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
     pub fn ours() -> LinkHello {
         LinkHello {
             version: crate::VERSION.to_string(),
@@ -56,7 +70,7 @@ impl LinkHello {
     }
 }
 
-/// A control API request for the remote's handler. `seq` pairs it with its reply.
+/// A control API request for the machine's handler. `seq` pairs it with its reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkCall {
     pub seq: u64,
@@ -120,7 +134,7 @@ pub struct FocusRequest {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum FromRemote {
+pub enum FromMachine {
     Hello(LinkHello),
     Tree(Tree),
     /// The pane's screen as Ghostty's formatter wrote it.
@@ -154,7 +168,7 @@ pub enum FromLocal {
     Seen(Seen),
     Colours(TerminalColors),
     /// Nothing but that the local side is still there, every `KEEPALIVE_INTERVAL`. An older
-    /// remote skips it as a type it does not know, so it needs no new link version.
+    /// machine skips it as a type it does not know, so it needs no new link version.
     Keepalive,
 }
 
@@ -199,51 +213,51 @@ struct PaneOnly {
     pane: String,
 }
 
-impl FromRemote {
+impl FromMachine {
     /// The type byte of a tree, which the local side reads on its own: a tree that does not
     /// read is skipped and the copy kept, where any other frame that does not read ends the
     /// link.
     pub const TREE_KIND: u8 = 0x10;
 }
 
-impl Frame for FromRemote {
+impl Frame for FromMachine {
     fn kind(&self) -> u8 {
         match self {
-            FromRemote::Hello(_) => 0x01,
-            FromRemote::Tree(_) => FromRemote::TREE_KIND,
-            FromRemote::Screen { .. } => 0x11,
-            FromRemote::Output { .. } => 0x12,
-            FromRemote::FocusRequest(_) => 0x13,
-            FromRemote::Reply(_) => 0x14,
+            FromMachine::Hello(_) => 0x01,
+            FromMachine::Tree(_) => FromMachine::TREE_KIND,
+            FromMachine::Screen { .. } => 0x11,
+            FromMachine::Output { .. } => 0x12,
+            FromMachine::FocusRequest(_) => 0x13,
+            FromMachine::Reply(_) => 0x14,
         }
     }
 
     fn body(&self) -> Result<Vec<u8>, ProtoError> {
         match self {
-            FromRemote::Hello(m) => json(m),
-            FromRemote::Tree(m) => json(m),
-            FromRemote::Screen { pane, bytes } | FromRemote::Output { pane, bytes } => {
+            FromMachine::Hello(m) => json(m),
+            FromMachine::Tree(m) => json(m),
+            FromMachine::Screen { pane, bytes } | FromMachine::Output { pane, bytes } => {
                 pane_body(pane, bytes)
             }
-            FromRemote::FocusRequest(m) => json(m),
-            FromRemote::Reply(m) => json(m),
+            FromMachine::FocusRequest(m) => json(m),
+            FromMachine::Reply(m) => json(m),
         }
     }
 
     fn from_frame(kind: u8, body: &[u8]) -> Result<Option<Self>, ProtoError> {
         Ok(Some(match kind {
-            0x01 => FromRemote::Hello(from_json(body)?),
-            FromRemote::TREE_KIND => FromRemote::Tree(from_json(body)?),
+            0x01 => FromMachine::Hello(from_json(body)?),
+            FromMachine::TREE_KIND => FromMachine::Tree(from_json(body)?),
             0x11 => {
                 let (pane, bytes) = split_pane_body(body)?;
-                FromRemote::Screen { pane, bytes }
+                FromMachine::Screen { pane, bytes }
             }
             0x12 => {
                 let (pane, bytes) = split_pane_body(body)?;
-                FromRemote::Output { pane, bytes }
+                FromMachine::Output { pane, bytes }
             }
-            0x13 => FromRemote::FocusRequest(from_json(body)?),
-            0x14 => FromRemote::Reply(from_json(body)?),
+            0x13 => FromMachine::FocusRequest(from_json(body)?),
+            0x14 => FromMachine::Reply(from_json(body)?),
             _ => return Ok(None),
         }))
     }
@@ -395,7 +409,7 @@ impl LinkDecoder {
 }
 
 /// Whether `first` can open a frame: the top byte of a length no larger than `MAX_LINK_FRAME`.
-/// Text that a shell startup file printed on the remote before `domux link` ran cannot.
+/// Text that a shell startup file printed on the machine before `domux link` ran cannot.
 pub fn frame_head(first: u8) -> bool {
     u32::from(first) <= MAX_LINK_FRAME >> 24
 }
@@ -412,10 +426,10 @@ mod tests {
     use super::*;
     use crate::facts::Fact;
     use crate::ids::PaneId;
+    use crate::machine::tree::{TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
     use crate::model::{
         AgentKind, AgentState, LayoutNode, Pane, ProjectKind, SplitDir, WorkspaceHandle,
     };
-    use crate::remote::tree::{TreeAgent, TreePane, TreeProject, TreeTab, TreeWorkspace};
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -497,27 +511,27 @@ mod tests {
         }
     }
 
-    fn every_from_remote() -> Vec<FromRemote> {
+    fn every_from_machine() -> Vec<FromMachine> {
         vec![
-            FromRemote::Hello(LinkHello::ours()),
-            FromRemote::Tree(sample_tree()),
-            FromRemote::Screen {
+            FromMachine::Hello(LinkHello::ours()),
+            FromMachine::Tree(sample_tree()),
+            FromMachine::Screen {
                 pane: "p_0001".to_string(),
                 bytes: b"\x1b[2Jscreen".to_vec(),
             },
-            FromRemote::Output {
+            FromMachine::Output {
                 pane: "p_0001".to_string(),
                 bytes: vec![0, 1, 2, 255],
             },
-            FromRemote::Output {
+            FromMachine::Output {
                 pane: "p_0002".to_string(),
                 bytes: Vec::new(),
             },
-            FromRemote::FocusRequest(FocusRequest {
+            FromMachine::FocusRequest(FocusRequest {
                 pane: "p_0001".to_string(),
                 dir: FocusDir::Last,
             }),
-            FromRemote::Reply(LinkReply {
+            FromMachine::Reply(LinkReply {
                 seq: 4,
                 response: Response::ok(json!(4), json!({"ok": true})),
             }),
@@ -587,7 +601,7 @@ mod tests {
     fn text_cannot_open_a_frame_and_a_length_can() {
         for frame in [
             encode(&FromLocal::Keepalive).unwrap(),
-            encode(&FromRemote::Hello(LinkHello::ours())).unwrap(),
+            encode(&FromMachine::Hello(LinkHello::ours())).unwrap(),
         ] {
             assert!(frame_head(frame[0]));
         }
@@ -599,13 +613,13 @@ mod tests {
 
     #[test]
     fn every_message_survives_a_round_trip_split_at_every_byte() {
-        round_trip(&every_from_remote());
+        round_trip(&every_from_machine());
         round_trip(&every_from_local());
     }
 
     #[test]
     fn a_frame_is_a_length_a_type_and_a_body() {
-        let frame = encode(&FromRemote::Output {
+        let frame = encode(&FromMachine::Output {
             pane: "p_0001".to_string(),
             bytes: b"hi".to_vec(),
         })
@@ -627,14 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn this_build_says_it_can_rename_a_project() {
+        assert!(LinkHello::ours().can(PROJECT_RENAME));
+    }
+
+    #[test]
+    fn this_build_says_it_can_expand_home_in_a_project_path() {
+        assert!(LinkHello::ours().can(PROJECT_ADD_HOME));
+    }
+
+    #[test]
     fn a_hello_without_capabilities_reads() {
         let hello: LinkHello = serde_json::from_str(r#"{"version":"0.1.0","link":1}"#).unwrap();
         assert!(hello.capabilities.is_empty());
+        assert!(!hello.can(PROJECT_RENAME));
     }
 
     #[test]
     fn a_frame_of_an_unknown_type_is_skipped() {
-        let output = |bytes: &[u8]| FromRemote::Output {
+        let output = |bytes: &[u8]| FromMachine::Output {
             pane: "p_0001".to_string(),
             bytes: bytes.to_vec(),
         };
@@ -647,18 +672,18 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&stream);
         assert_eq!(
-            decoder.next::<FromRemote>().unwrap(),
+            decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Message(output(b"one")))
         );
         assert_eq!(
-            decoder.next::<FromRemote>().unwrap(),
+            decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Unknown(0x7f))
         );
         assert_eq!(
-            decoder.next::<FromRemote>().unwrap(),
+            decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Message(output(b"two")))
         );
-        assert_eq!(decoder.next::<FromRemote>().unwrap(), None);
+        assert_eq!(decoder.next::<FromMachine>().unwrap(), None);
     }
 
     #[test]
@@ -672,7 +697,7 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&frame);
         assert_eq!(
-            decoder.next::<FromRemote>().unwrap(),
+            decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Unknown(0x20))
         );
     }
@@ -682,11 +707,11 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&(MAX_LINK_FRAME + 1).to_be_bytes());
         assert!(matches!(
-            decoder.next::<FromRemote>(),
+            decoder.next::<FromMachine>(),
             Err(ProtoError::FrameTooLarge(n)) if n == MAX_LINK_FRAME + 1
         ));
         // The frame is not dropped: asking again gives the same error.
-        assert!(decoder.next::<FromRemote>().is_err());
+        assert!(decoder.next::<FromMachine>().is_err());
     }
 
     #[test]
@@ -694,7 +719,7 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&MAX_LINK_FRAME.to_be_bytes());
         decoder.push(&[0x12]);
-        assert_eq!(decoder.next::<FromRemote>().unwrap(), None);
+        assert_eq!(decoder.next::<FromMachine>().unwrap(), None);
     }
 
     #[test]
@@ -714,17 +739,17 @@ mod tests {
     #[test]
     fn a_frame_whose_body_does_not_read_can_be_skipped_whole() {
         let mut stream = 3u32.to_be_bytes().to_vec();
-        stream.extend_from_slice(&[FromRemote::TREE_KIND, b'{', b'x']);
-        let hello = FromRemote::Hello(LinkHello::ours());
+        stream.extend_from_slice(&[FromMachine::TREE_KIND, b'{', b'x']);
+        let hello = FromMachine::Hello(LinkHello::ours());
         stream.extend(encode(&hello).unwrap());
         let mut decoder = LinkDecoder::default();
         decoder.push(&stream);
 
         let (kind, body) = decoder.next_frame().unwrap().unwrap();
-        assert_eq!(kind, FromRemote::TREE_KIND);
-        assert!(FromRemote::from_frame(kind, &body).is_err());
+        assert_eq!(kind, FromMachine::TREE_KIND);
+        assert!(FromMachine::from_frame(kind, &body).is_err());
         assert_eq!(
-            decoder.next::<FromRemote>().unwrap(),
+            decoder.next::<FromMachine>().unwrap(),
             Some(Decoded::Message(hello))
         );
     }
@@ -734,7 +759,7 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&0u32.to_be_bytes());
         assert!(matches!(
-            decoder.next::<FromRemote>(),
+            decoder.next::<FromMachine>(),
             Err(ProtoError::Decode(_))
         ));
     }
@@ -746,7 +771,7 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&stream);
         assert!(matches!(
-            decoder.next::<FromRemote>(),
+            decoder.next::<FromMachine>(),
             Err(ProtoError::Decode(_))
         ));
     }
@@ -759,7 +784,7 @@ mod tests {
         let mut decoder = LinkDecoder::default();
         decoder.push(&stream);
         assert!(matches!(
-            decoder.next::<FromRemote>(),
+            decoder.next::<FromMachine>(),
             Err(ProtoError::Decode(_))
         ));
     }
@@ -779,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_frame_from_a_newer_remote_still_decodes() {
+    fn a_tree_frame_from_a_newer_machine_still_decodes() {
         let body = serde_json::to_vec(&json!({
             "through": 2,
             "projects": [],
@@ -792,7 +817,8 @@ mod tests {
         stream.extend(body);
         let mut decoder = LinkDecoder::default();
         decoder.push(&stream);
-        let Some(Decoded::Message(FromRemote::Tree(tree))) = decoder.next::<FromRemote>().unwrap()
+        let Some(Decoded::Message(FromMachine::Tree(tree))) =
+            decoder.next::<FromMachine>().unwrap()
         else {
             panic!("expected a tree");
         };

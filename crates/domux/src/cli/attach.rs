@@ -70,7 +70,7 @@ pub async fn run() -> anyhow::Result<()> {
         // The offer below still runs. The server this starts seeds the directory it was
         // started in only when its state file holds no project, so a server started over a
         // state file with projects in it can be missing this directory like any running one.
-        super::server::start(super::server::Announce::No).await?;
+        super::server::start(super::server::Announce::No, super::server::Seed::Here).await?;
     }
     // The attach is what was asked for and the offer is an extra, so an offer that stops
     // short says why in one line and the attach goes on.
@@ -837,7 +837,7 @@ mod tests {
             kind: kind.into(),
             default_branch: None,
             workspaces: 1,
-            remote: None,
+            machine: None,
         };
         let workspace = |project: &str, path: &str| WorkspaceInfo {
             id: WorkspaceId("w_0001".into()),

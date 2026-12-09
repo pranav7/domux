@@ -5,9 +5,9 @@ use super::{ok, Ctx};
 use crate::render::sidebar;
 use domux_core::api::{ApiError, ClientParams, FocusRegionParams, FocusResult, FocusStepParams};
 use domux_core::ids::ClientId;
+use domux_core::machine::wire::FocusDir;
 use domux_core::model::layout::{neighbour_by_geometry, solve};
 use domux_core::model::{Direction, Focus, Overlay, RegionKind, RowTarget};
-use domux_core::remote::wire::FocusDir;
 use ratatui::layout::Rect;
 use serde_json::Value;
 

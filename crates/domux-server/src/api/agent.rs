@@ -172,7 +172,7 @@ pub fn info_for(model: &Model, a: &Agent) -> AgentInfo {
         place: context::place_of(model, a),
         started_at: a.started_at.clone(),
         last_activity_at: a.last_activity_at.clone(),
-        remote: a.remote.clone(),
+        machine: a.machine.clone(),
     }
 }
 
@@ -270,8 +270,8 @@ pub fn focus(ctx: &mut Ctx, p: AgentTargetParams) -> Result<Value, ApiError> {
     let events = ctx.model.focus_pane(&pane)?;
     ctx.events.extend(events);
     ctx.view_dirty = true;
-    let remote = ctx.model.remote_of_pane(&pane).map(str::to_string);
-    super::remote::connect_if_down(ctx, remote.as_deref());
+    let machine = ctx.model.machine_of_pane(&pane).map(str::to_string);
+    super::machine::connect_if_down(ctx, machine.as_deref());
     let focus = ctx
         .model
         .client(&client)

@@ -117,7 +117,7 @@ pub trait PtyHandle: Send {
     /// child has already exited.
     fn hand_over(self: Box<Self>) -> Option<HandedPty>;
     /// Whether this server's emulator answers the program's queries, such as device attributes
-    /// or a colour. A remote pane's program talks to the remote's emulator, which answers it,
+    /// or a colour. A machine's pane's program talks to the machine's emulator, which answers it,
     /// so a second answer from here would reach the program too (decision 0069).
     fn answers_queries(&self) -> bool {
         true
@@ -796,7 +796,7 @@ pub struct PaneRuntime {
     /// The programs in this pane that claimed its passthrough keys (decision 0054). They end
     /// with the pane and are never written to the state file; an upgrade carries them.
     pub claims: crate::claims::Claims,
-    /// A remote pane that has asked its link for a screen and has not had it yet. Output that
+    /// A machine's pane that has asked its link for a screen and has not had it yet. Output that
     /// arrives meanwhile is dropped, because the screen already holds it (decision 0069).
     pub awaiting_screen: bool,
     responses: Vec<u8>,

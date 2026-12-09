@@ -412,21 +412,59 @@ async fn adding_an_empty_path_says_a_path_is_needed_and_registers_nothing() {
     );
 }
 
-/// A path that starts with `~` was written for a shell, which expands it before a command
-/// sees it. A key binding or `domux api` sends it as written, and the server expands nothing,
-/// so calling it a relative path the server cannot place names the wrong problem.
+/// `~/...` is read against the home of the user the server runs as, which every shell means by
+/// it, so a key binding or `domux api` that sends it as written registers the folder a shell
+/// would have (decision 0072).
 #[tokio::test]
-async fn adding_a_path_that_starts_with_a_tilde_says_only_a_shell_expands_it() {
+async fn adding_a_path_under_tilde_registers_the_folder_in_the_servers_home() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    let folder = h.home().join("code/app");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let added = h
+        .api("project.add", json!({"path": "~/code/app"}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        added["root"],
+        json!(folder.canonicalize().unwrap()),
+        "{added}"
+    );
+    assert!(
+        project_names(&h.api("project.list", json!({})).await.unwrap())
+            .contains(&"app".to_string())
+    );
+}
+
+/// `~` alone is the home itself.
+#[tokio::test]
+async fn adding_a_lone_tilde_registers_the_servers_home() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+
+    let added = h.api("project.add", json!({"path": "~"})).await.unwrap();
+
+    assert_eq!(
+        added["root"],
+        json!(h.home().canonicalize().unwrap()),
+        "{added}"
+    );
+}
+
+/// `~name` is another user's home in a shell. The server expands only its own, so it says so
+/// rather than guessing.
+#[tokio::test]
+async fn adding_a_path_that_starts_with_tilde_and_a_name_is_refused() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
     let before = project_names(&h.api("project.list", json!({})).await.unwrap());
     let err = h
-        .api("project.add", json!({"path": "~/code/app"}))
+        .api("project.add", json!({"path": "~someone/code"}))
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidParams, "{err}");
     assert_eq!(
         err.message,
-        "~/code/app starts with ~, which only a shell expands; give the full path, with the home directory written out"
+        "~someone/code starts with ~ and a name, which the server does not expand; write ~/ for its home, or give the full path"
     );
     assert_eq!(
         project_names(&h.api("project.list", json!({})).await.unwrap()),
@@ -1434,6 +1472,203 @@ async fn x_in_the_switcher_asks_the_same_question_over_the_overlay_it_was_presse
     assert!(
         project_names(&h.api("project.list", json!({})).await.unwrap()).contains(&name),
         "and the project is still there"
+    );
+    h.stop().await;
+}
+
+// ---------------------------------------------------------------- project rename
+
+/// A project takes the name it is given, and the Navigator draws it (decision 0072).
+#[tokio::test]
+async fn project_rename_names_the_project_and_the_navigator_draws_it() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    h.api(
+        "project.rename",
+        json!({"project": "proj", "name": "  home  "}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["home"],
+        "the name is trimmed"
+    );
+    h.api("sidebar.show", json!({})).await.unwrap();
+    h.wait_for(
+        h.client.clone(),
+        |f| f.contains("HOME"),
+        Duration::from_secs(2),
+    )
+    .await;
+    h.stop().await;
+}
+
+/// A blank name gives the project back the name of its folder.
+#[tokio::test]
+async fn project_rename_with_a_blank_name_gives_back_the_folder_name() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    h.api("project.rename", json!({"project": "proj", "name": "home"}))
+        .await
+        .unwrap();
+
+    h.api("project.rename", json!({"project": "home", "name": "   "}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["proj"]
+    );
+    h.stop().await;
+}
+
+/// Two projects may have the same name, as two workspaces may: the resolver says the name is
+/// ambiguous, and an id still names each one.
+#[tokio::test]
+async fn project_rename_to_a_name_another_project_has_is_allowed() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    h.git_project_with_two_slots().await;
+
+    h.api(
+        "project.rename",
+        json!({"project": "audrey-app", "name": "proj"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["proj", "proj"]
+    );
+    let refused = h
+        .api("project.rename", json!({"project": "proj", "name": "x"}))
+        .await
+        .expect_err("the name names two projects");
+    assert_eq!(refused.code, ErrorCode::Ambiguous);
+    h.stop().await;
+}
+
+/// A name that reads as a project id can never find the project it was given to, because the
+/// resolver tries ids before names, so `project remove pr_3f2a` would reach another project.
+#[tokio::test]
+async fn project_rename_to_a_name_that_reads_as_a_project_id_is_refused() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+
+    let refused = h
+        .api(
+            "project.rename",
+            json!({"project": "proj", "name": " pr_3f2a "}),
+        )
+        .await
+        .expect_err("the name reads as a project id");
+
+    assert_eq!(refused.code, ErrorCode::InvalidParams);
+    assert_eq!(
+        refused.message,
+        "pr_3f2a is a project id, and an id answers first, so nothing could find this project by that name; pick another"
+    );
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["proj"]
+    );
+    h.stop().await;
+}
+
+/// The name is kept in state.json, so a restart keeps it.
+#[tokio::test]
+async fn project_rename_survives_a_restart() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    h.api("project.rename", json!({"project": "proj", "name": "home"}))
+        .await
+        .unwrap();
+
+    h.restart().await;
+
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["home"]
+    );
+    h.stop().await;
+}
+
+/// A shell has no cursor, so a rename that names no project is refused rather than renaming
+/// whichever project the shell is in.
+#[tokio::test]
+async fn project_rename_without_a_project_outside_the_navigator_is_refused() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+
+    let refused = h
+        .api("project.rename", json!({"name": "home"}))
+        .await
+        .expect_err("it names no project");
+
+    assert_eq!(refused.code, ErrorCode::InvalidParams);
+    assert!(
+        refused.message.contains("name a project"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["proj"]
+    );
+    h.stop().await;
+}
+
+/// `project.rename` reports `project.renamed` with the name the project now has.
+#[tokio::test]
+async fn project_rename_reports_project_renamed() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    let mut events = subscribe(h.socket_path(), &["project.*"]).await;
+
+    h.api("project.rename", json!({"project": "proj", "name": "home"}))
+        .await
+        .unwrap();
+
+    let renamed = next_event(&mut events).await;
+    assert_eq!(renamed["event"], "project.renamed");
+    assert_eq!(renamed["project"], h.model().projects[0].id.as_str());
+    assert_eq!(renamed["name"], "home");
+}
+
+/// `N` in the Navigator opens the name box on the project of the row under the cursor, with
+/// the name it has in the field, and Enter saves what was typed.
+#[tokio::test]
+async fn shift_n_in_the_navigator_opens_the_name_box_on_the_project_and_enter_renames_it() {
+    let mut h = Harness::start(Config::default(), 120, 24).await;
+    in_the_sidebar_box(&mut h).await;
+
+    h.key(h.client.clone(), "N").await;
+    let f = h
+        .wait_for(
+            h.client.clone(),
+            |f| f.contains("Name project proj"),
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(f.contains("an empty name uses the folder"), "{f}");
+    assert_eq!(
+        h.model().client(&h.client).map(|v| v.focus.clone()),
+        Some(Focus::Region(RegionKind::Overlay)),
+        "the keys are in the box:\n{f}"
+    );
+
+    for _ in 0..4 {
+        h.key(h.client.clone(), "Backspace").await;
+    }
+    h.type_text(h.client.clone(), "home").await;
+    h.key(h.client.clone(), "Enter").await;
+    h.wait_for(
+        h.client.clone(),
+        |f| !f.contains("Name project"),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(
+        project_names(&h.api("project.list", json!({})).await.unwrap()),
+        ["home"]
     );
     h.stop().await;
 }

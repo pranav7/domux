@@ -104,8 +104,8 @@ pub fn poll(model: &mut Model, reader: &mut SessionIndexReader, manifests: &Regi
     let reading: Vec<(AgentId, PathBuf, String)> = model
         .agents
         .iter()
-        // A remote's record has its name from the remote's tree (decision 0069).
-        .filter(|a| a.remote.is_none())
+        // A machine's record has its name from the machine's tree (decision 0069).
+        .filter(|a| a.machine.is_none())
         .filter(|a| {
             manifests.for_kind(a.kind).map(|m| m.name) == Some(NameSource::CodexSessionIndex)
         })

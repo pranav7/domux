@@ -4,12 +4,12 @@
 pub mod agent;
 pub mod focus;
 pub mod layout;
-pub mod remote;
+pub mod machine;
 
 pub use agent::{transition, Agent, AgentEvent, AgentKind, AgentReport, AgentSource, AgentState};
 pub use focus::{ConfirmKind, Focus, Overlay, PromptKind, RegionKind, RowTarget, TextInput};
 pub use layout::{Direction, LayoutNode, Pane, PaneContent, Rect, SplitDir, SwapDir};
-pub use remote::{Remote, TreeApplied};
+pub use machine::{Machine, TreeApplied};
 
 use crate::api::{ApiError, Event};
 use crate::ids::{AgentId, ClientId, IdGen, PaneId, ProjectId, TabId, WorkspaceId};
@@ -48,7 +48,7 @@ pub struct Model {
     /// The machines this server reaches over ssh, each with its table of ids (decision 0069).
     /// Their projects are in `projects`, marked with the host.
     #[serde(default)]
-    pub remotes: Vec<Remote>,
+    pub machines: Vec<Machine>,
     #[serde(skip, default = "default_idgen")]
     idgen: IdGen,
     /// Counts client inputs so `most_recent_client` has an order. Not persisted.
@@ -100,7 +100,7 @@ impl PartialEq for Model {
             last_workspace,
             sidebar_open,
             stay_awake,
-            remotes,
+            machines,
             idgen: _,
             activity_seq: _,
             retired: _,
@@ -111,7 +111,7 @@ impl PartialEq for Model {
             && *last_workspace == other.last_workspace
             && *sidebar_open == other.sidebar_open
             && *stay_awake == other.stay_awake
-            && *remotes == other.remotes
+            && *machines == other.machines
     }
 }
 
@@ -158,10 +158,10 @@ pub struct Project {
     pub root: PathBuf,
     pub kind: ProjectKind,
     pub workspaces: Vec<Workspace>,
-    /// The host of the remote this project is a copy of, or `None` for a project on this
+    /// The host of the machine this project is a copy of, or `None` for a project on this
     /// machine (decision 0069).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
+    pub machine: Option<String>,
 }
 
 /// The refusal `main` earns, in one spelling. `Model::remove_workspace` is the last guard
@@ -489,7 +489,7 @@ impl Model {
             last_workspace: None,
             sidebar_open: false,
             stay_awake: false,
-            remotes: Vec::new(),
+            machines: Vec::new(),
             idgen: IdGen::from_seed(seed),
             activity_seq: 0,
             retired: VecDeque::new(),
@@ -570,11 +570,11 @@ impl Model {
                 })
         }) || self.clients.iter().any(|c| c.id.as_str() == id)
             || self.agents.iter().any(|a| a.id.as_str() == id)
-            // A remote's table holds the local id of every object it has named, including
+            // A machine's table holds the local id of every object it has named, including
             // agents, which the state file does not keep. An id waiting for its record to come
             // back in the next tree is still taken.
             || self
-                .remotes
+                .machines
                 .iter()
                 .any(|r| r.ids.values().any(|local| local == id))
     }
@@ -593,10 +593,7 @@ impl Model {
         root: &Path,
         kind: ProjectKind,
     ) -> Result<(ProjectId, WorkspaceId, String), ApiError> {
-        let name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.display().to_string());
+        let name = folder_name(root);
         let pid = ProjectId(self.next_id("pr")?);
         let wid = WorkspaceId(self.next_id("w")?);
         self.projects.push(Project {
@@ -612,7 +609,7 @@ impl Model {
                 tabs: Vec::new(),
                 last_tab: None,
             }],
-            remote: None,
+            machine: None,
         });
         if self.last_workspace.is_none() {
             self.last_workspace = Some(wid.clone());
@@ -1316,12 +1313,12 @@ impl Model {
     }
 
     /// A project of this machine already registered at `root`, so `project.add` is
-    /// idempotent. A remote's project is never one: its root is a path on another machine, and
+    /// idempotent. A machine's project is never one: its root is a path on another machine, and
     /// a local project at the same path is a different project (decision 0069).
     pub fn project_at(&self, root: &Path) -> Option<&Project> {
         self.projects
             .iter()
-            .find(|p| p.remote.is_none() && p.root == root)
+            .find(|p| p.machine.is_none() && p.root == root)
     }
 
     pub fn project(&self, id: &ProjectId) -> Option<&Project> {
@@ -1413,6 +1410,27 @@ impl Model {
                 path,
             }],
         ))
+    }
+
+    /// Gives a project a name. A blank name gives it back its folder's name, the name it was
+    /// registered with (decision 0072). Another project may have the same name: the resolver
+    /// says such a name is ambiguous, and an id still names each one.
+    pub fn rename_project(&mut self, id: &ProjectId, name: &str) -> Result<Vec<Event>, ApiError> {
+        let p = self
+            .project_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no project with id {id}")))?;
+        let name = match name.trim() {
+            "" => folder_name(&p.root),
+            name => name.to_string(),
+        };
+        if p.name == name {
+            return Ok(Vec::new());
+        }
+        p.name = name.clone();
+        Ok(vec![Event::ProjectRenamed {
+            project: id.clone(),
+            name,
+        }])
     }
 
     /// Sets or clears a workspace's name. An empty or blank name clears it and the handle
@@ -1669,6 +1687,33 @@ impl Model {
         }
     }
 
+    /// Closes each name box whose project or workspace the model no longer holds, as Esc in
+    /// the box would: what it was opened over comes back, and the keys go there or to the pane.
+    ///
+    /// A tree from a machine, `project.remove` and `workspace.delete` can each take the target
+    /// away while its box is open. The box then draws nothing, and left open it would keep the
+    /// keys and save nothing.
+    pub fn close_gone_name_boxes(&mut self) {
+        let gone: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|view| match &view.overlay {
+                Some(Overlay::NameProject(p)) => self.project(p).is_none(),
+                Some(Overlay::NameWorkspace(w)) => self.workspace(w).is_none(),
+                _ => false,
+            })
+            .map(|view| view.id.clone())
+            .collect();
+        for client in gone {
+            let focused = self.client_tab(&client).map(|t| t.focused.clone());
+            if let Some(view) = self.client_mut(&client) {
+                view.pop_overlay();
+                let pane = view.focus_on_pane(focused);
+                view.focus = view.focus_after_pop(pane);
+            }
+        }
+    }
+
     /// Sets the remembered sidebar state and answers with it.
     pub fn set_sidebar_open(&mut self, open: bool) -> bool {
         self.sidebar_open = open;
@@ -1721,17 +1766,17 @@ impl Model {
         self.agents.iter().find(|a| a.pane.as_ref() == Some(pane))
     }
 
-    /// Every project in the order the Navigator lists them: by name without case, and a
-    /// remote's project after this machine's project of the same name (decision 0069). The
+    /// Every project in the order the Navigator lists them: this machine's first, by name without
+    /// case, then each machine's in order of host, by name within it (decision 0072). The
     /// Navigator draws in this order and `navigator_agents` numbers in it, so the two agree.
     pub fn projects_in_order(&self) -> Vec<&Project> {
         let mut projects: Vec<&Project> = self.projects.iter().collect();
-        projects.sort_by_key(|p| (p.name.to_lowercase(), p.remote.clone()));
+        projects.sort_by_key(|p| (p.machine.clone(), p.name.to_lowercase()));
         projects
     }
 
-    /// Every agent in the order the Navigator lists them: projects by name without case,
-    /// workspaces in their own order, and each workspace's agents in the order they started.
+    /// Every agent in the order the Navigator lists them: projects as `projects_in_order` gives
+    /// them, workspaces in their own order, and each workspace's agents in the order they started.
     /// An agent's number is its place here counted from 1, which `D-1` to `D-9` open and the
     /// Navigator writes at the end of its row (decision records 0064 and 0065).
     ///
@@ -2238,6 +2283,14 @@ impl Model {
             }
         }
     }
+}
+
+/// The name a project at `root` is registered with: the folder's last path component, or the
+/// whole path for a root that has none.
+pub fn folder_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
 }
 
 #[cfg(test)]
@@ -3364,6 +3417,36 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_project_reports_it_and_a_blank_name_gives_back_the_folder_name() {
+        let (mut m, pid, _) = git_model();
+        let folder = m.project(&pid).unwrap().name.clone();
+        let events = m.rename_project(&pid, "  web  ").unwrap();
+        assert_eq!(m.project(&pid).unwrap().name, "web", "names are trimmed");
+        assert_eq!(
+            events,
+            vec![Event::ProjectRenamed {
+                project: pid.clone(),
+                name: "web".into()
+            }]
+        );
+        assert_eq!(
+            m.rename_project(&pid, "web").unwrap(),
+            Vec::new(),
+            "the same name again changes nothing"
+        );
+        let events = m.rename_project(&pid, "   ").unwrap();
+        assert_eq!(m.project(&pid).unwrap().name, folder);
+        assert_eq!(
+            events,
+            vec![Event::ProjectRenamed {
+                project: pid.clone(),
+                name: folder
+            }]
+        );
+        assert!(m.rename_project(&ProjectId("pr_gone".into()), "x").is_err());
+    }
+
+    #[test]
     fn naming_a_workspace_reports_it_and_an_empty_name_clears_it() {
         let (mut m, pid, _) = git_model();
         let (w1, _) = m.add_slot(&pid, 1, PathBuf::from("/w1")).unwrap();
@@ -3524,6 +3607,47 @@ mod tests {
             !view.sidebar_visible(),
             "a sidebar you hid stays hidden at any width"
         );
+    }
+
+    /// A name box whose project or workspace left the model draws nothing, so it closes and the
+    /// keys go back to what had them. A box whose target stands stays open.
+    #[test]
+    fn close_gone_name_boxes_closes_only_a_box_whose_target_went() {
+        let mut m = Model::new(7);
+        let (kept, ws, _) = m.add_folder_project(PathBuf::from("/x")).unwrap();
+        let (tab, pane, _) = m.create_tab(&ws, PathBuf::from("/x")).unwrap();
+        let (gone, gone_ws, _) = m.add_folder_project(PathBuf::from("/y")).unwrap();
+        let open = |id: &str, under: Option<Overlay>, overlay: Overlay| {
+            let mut view = client(id, &ws, &tab, &pane);
+            view.overlay = under;
+            view.push_overlay(overlay);
+            view.focus = Focus::Region(RegionKind::Overlay);
+            view
+        };
+        m.clients = vec![
+            open("c_0001", None, Overlay::NameProject(gone.clone())),
+            open(
+                "c_0002",
+                Some(Overlay::Switcher),
+                Overlay::NameWorkspace(gone_ws.clone()),
+            ),
+            open("c_0003", None, Overlay::NameProject(kept.clone())),
+        ];
+        m.remove_project(&gone).unwrap();
+
+        m.close_gone_name_boxes();
+
+        let view = |id: &str| m.client(&ClientId(id.into())).unwrap().clone();
+        assert_eq!(view("c_0001").overlay, None);
+        assert_eq!(view("c_0001").focus, Focus::Pane(pane.clone()));
+        assert_eq!(
+            view("c_0002").overlay,
+            Some(Overlay::Switcher),
+            "what the box was opened over comes back"
+        );
+        assert_eq!(view("c_0002").focus, Focus::Region(RegionKind::Switcher));
+        assert_eq!(view("c_0003").overlay, Some(Overlay::NameProject(kept)));
+        assert_eq!(view("c_0003").focus, Focus::Region(RegionKind::Overlay));
     }
 
     #[test]
@@ -4298,14 +4422,14 @@ mod tests {
         assert!(m.resolve_agent_target("#two").is_err());
     }
 
-    /// A remote's project of the same name as one of this machine's comes after it, wherever
+    /// A machine's project of the same name as one of this machine's comes after it, wherever
     /// it sits in `projects`, so the numbers run down the Navigator (decisions 0065 and 0069).
     #[test]
-    fn a_remote_project_of_the_same_name_comes_after_this_machine_s_and_numbers_after_it() {
+    fn a_machine_project_of_the_same_name_comes_after_this_machine_s_and_numbers_after_it() {
         let mut m = Model::new(7);
         let (_, there, _) = m.add_folder_project(PathBuf::from("/x/audrey")).unwrap();
         let (_, here, _) = m.add_folder_project(PathBuf::from("/y/audrey")).unwrap();
-        m.projects[0].remote = Some("devbox".into());
+        m.projects[0].machine = Some("devbox".into());
         let start = |m: &mut Model, ws: &WorkspaceId, sid: &str| {
             let (_, pane, _) = m.create_tab(ws, PathBuf::from("/x")).unwrap();
             m.report_agent(
@@ -4321,16 +4445,52 @@ mod tests {
         let on_devbox = start(&mut m, &there, "r");
         let on_laptop = start(&mut m, &here, "l");
 
-        let remotes: Vec<Option<&str>> = m
+        let machines: Vec<Option<&str>> = m
             .projects_in_order()
             .iter()
-            .map(|p| p.remote.as_deref())
+            .map(|p| p.machine.as_deref())
             .collect();
-        assert_eq!(remotes, vec![None, Some("devbox")]);
+        assert_eq!(machines, vec![None, Some("devbox")]);
         let order: Vec<AgentId> = m.navigator_agents().iter().map(|a| a.id.clone()).collect();
         assert_eq!(order, vec![on_laptop.clone(), on_devbox.clone()]);
         assert_eq!(m.resolve_agent_target("#1").unwrap(), on_laptop);
         assert_eq!(m.resolve_agent_target("#2").unwrap(), on_devbox);
+    }
+
+    /// This machine's projects first by name, then each machine's, by host and then by name,
+    /// which is the order the Navigator draws them in under their dividers (decision 0072).
+    #[test]
+    fn projects_in_order_is_local_first_then_by_host_then_by_name() {
+        let mut m = Model::new(7);
+        for path in [
+            "/a/zeta", "/a/beta", "/b/alpha", "/b/omega", "/c/gamma", "/d/Alpha",
+        ] {
+            m.add_folder_project(PathBuf::from(path)).unwrap();
+        }
+        let host = |m: &mut Model, name: &str, host: &str| {
+            let p = m.projects.iter_mut().find(|p| p.name == name).unwrap();
+            p.machine = Some(host.into());
+        };
+        host(&mut m, "alpha", "devbox");
+        host(&mut m, "omega", "devbox");
+        host(&mut m, "gamma", "box-a");
+
+        let order: Vec<(Option<&str>, &str)> = m
+            .projects_in_order()
+            .iter()
+            .map(|p| (p.machine.as_deref(), p.name.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (None, "Alpha"),
+                (None, "beta"),
+                (None, "zeta"),
+                (Some("box-a"), "gamma"),
+                (Some("devbox"), "alpha"),
+                (Some("devbox"), "omega"),
+            ]
+        );
     }
 
     #[test]

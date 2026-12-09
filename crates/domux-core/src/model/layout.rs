@@ -114,7 +114,7 @@ pub struct Pane {
     pub pid: Option<u32>,
     #[serde(skip)]
     pub copy_mode: bool,
-    /// True while a program in the pane holds the passthrough keys. Only a remote pane's copy
+    /// True while a program in the pane holds the passthrough keys. Only a machine's pane's copy
     /// sets it, from the tree; a local pane's claim is asked at the key press (decision 0054).
     #[serde(skip)]
     pub holds_keys: bool,

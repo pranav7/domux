@@ -10,6 +10,7 @@ use domux_core::facts::{FactKey, FACT_BRANCH};
 use domux_core::model::{ProjectKind, WorkspaceHandle};
 use domux_server::facts::branch::BranchProvider;
 use domux_server::testing::{git, repo_with_origin, Harness, HarnessOptions};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,5 +151,59 @@ async fn a_worktree_under_the_name_v1_used_before_the_rename_is_adopted_where_it
         .find(|w| w.handle != WorkspaceHandle::Main)
         .expect("the legacy worktree is a slot");
     assert_eq!(slot.path, legacy);
+    h.stop().await;
+}
+
+/// What `project.list` answers. Asked of the server rather than read from the harness's
+/// snapshot, which a server that has not yet run a batch has not published.
+async fn listed(h: &mut Harness) -> serde_json::Value {
+    h.api("project.list", json!({})).await.unwrap()
+}
+
+/// A server that `domux link` started was started by ssh in a home directory nobody chose, so it
+/// starts with no root to seed and registers nothing (decision 0072).
+#[tokio::test]
+async fn a_server_with_no_seed_root_holds_no_projects() {
+    let mut opts = HarnessOptions::new(Config::default(), 80, 24);
+    opts.seed = false;
+    let mut h = Harness::start_with(opts).await;
+    assert_eq!(listed(&mut h).await, json!([]), "nothing was seeded");
+    assert_eq!(
+        h.attach_refusal(80, 24).await,
+        "the server holds no project; run domux open <path> to add one"
+    );
+    h.stop().await;
+}
+
+/// An upgrade is the same server going on, not a new one starting, so a server that held no
+/// projects before it handed over holds none after, whatever directory it runs in.
+#[tokio::test]
+async fn a_handed_over_server_with_no_projects_seeds_nothing() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    h.api("project.remove", json!({"all": true, "yes": true}))
+        .await
+        .unwrap();
+    assert_eq!(listed(&mut h).await, json!([]));
+    h.hand_over().await;
+    assert_eq!(
+        listed(&mut h).await,
+        json!([]),
+        "the new server seeded its directory"
+    );
+    h.stop().await;
+}
+
+/// The same for a server that started with no seed root, which is what `domux link` starts.
+#[tokio::test]
+async fn an_upgrade_of_a_server_with_no_seed_root_seeds_nothing() {
+    let mut opts = HarnessOptions::new(Config::default(), 80, 24);
+    opts.seed = false;
+    let mut h = Harness::start_with(opts).await;
+    h.hand_over().await;
+    assert_eq!(
+        listed(&mut h).await,
+        json!([]),
+        "the new server seeded its directory"
+    );
     h.stop().await;
 }

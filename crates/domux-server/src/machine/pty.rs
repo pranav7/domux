@@ -1,30 +1,30 @@
-//! The PTY of a remote pane (decision 0069). The pane's program runs on the remote, so a write
+//! The PTY of a machine's pane (decision 0069). The pane's program runs on the machine, so a write
 //! is input sent over the link, a resize is the size the link is told, and there is no process
 //! here to signal, wait for or hand over.
 
 use crate::pane::{HandedPty, PtyHandle};
-use domux_core::remote::wire::{FromLocal, PaneSize};
+use domux_core::machine::wire::{FromLocal, PaneSize};
 use domux_term::Size;
 use std::io;
 use std::os::unix::io::RawFd;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::WeakSender;
 
-/// What a remote pane's runtime holds in place of a PTY.
+/// What a machine's pane's runtime holds in place of a PTY.
 ///
 /// It holds the link's queue weakly. `LinkRuntime::tx` is the one sender that keeps a link's
 /// attempt going, and dropping it ends the attempt; a pane on screen must not keep ssh running
 /// after the core has let the link go.
-pub struct RemotePty {
+pub struct MachinePty {
     host: String,
-    /// The remote's id of the pane.
+    /// The machine's id of the pane.
     pane: String,
     tx: WeakSender<FromLocal>,
 }
 
-impl RemotePty {
-    pub fn new(host: String, pane: String, tx: WeakSender<FromLocal>) -> RemotePty {
-        RemotePty { host, pane, tx }
+impl MachinePty {
+    pub fn new(host: String, pane: String, tx: WeakSender<FromLocal>) -> MachinePty {
+        MachinePty { host, pane, tx }
     }
 
     /// Queues `msg` for the link. A full queue is `WouldBlock`, and a link that has ended is
@@ -47,7 +47,7 @@ impl RemotePty {
     }
 }
 
-impl PtyHandle for RemotePty {
+impl PtyHandle for MachinePty {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -88,7 +88,7 @@ impl PtyHandle for RemotePty {
         None
     }
 
-    /// The remote's emulator is the one the program talks to, so it answers the program's
+    /// The machine's emulator is the one the program talks to, so it answers the program's
     /// queries, and this server's answers are dropped.
     fn answers_queries(&self) -> bool {
         false
@@ -100,12 +100,12 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc;
 
-    fn pty(tx: &mpsc::Sender<FromLocal>) -> RemotePty {
-        RemotePty::new("devbox".to_string(), "p_0001".to_string(), tx.downgrade())
+    fn pty(tx: &mpsc::Sender<FromLocal>) -> MachinePty {
+        MachinePty::new("devbox".to_string(), "p_0001".to_string(), tx.downgrade())
     }
 
     #[test]
-    fn a_write_is_input_for_the_remote_s_pane() {
+    fn a_write_is_input_for_the_machine_s_pane() {
         let (tx, mut rx) = mpsc::channel(4);
         let mut pty = pty(&tx);
         pty.write(b"ls\r").unwrap();
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_tells_the_remote_the_pane_s_size() {
+    fn a_resize_tells_the_machine_the_pane_s_size() {
         let (tx, mut rx) = mpsc::channel(4);
         pty(&tx).resize(Size { cols: 90, rows: 30 }).unwrap();
         assert_eq!(
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_pane_answers_no_query_and_has_no_process() {
+    fn a_machine_pane_answers_no_query_and_has_no_process() {
         let (tx, _rx) = mpsc::channel(1);
         let pty = Box::new(pty(&tx));
         assert!(!pty.answers_queries());

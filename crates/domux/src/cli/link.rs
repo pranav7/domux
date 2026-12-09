@@ -1,5 +1,6 @@
-//! `link`: the remote half of a link (decision 0069). ssh runs it on the remote, so its stdio
-//! is the link: it starts the server when none is running, turns a connection to the socket into
+//! `link`: the machine's half of a link (decision 0069). ssh runs it on the machine, so its stdio
+//! is the link: it starts the server when none is running, with `--no-seed` so the home directory
+//! ssh runs it in is not registered (decision 0072), turns a connection to the socket into
 //! a link with `link.open`, and copies bytes both ways until either side ends. It writes nothing
 //! of its own to stdout.
 
@@ -17,7 +18,7 @@ const OPEN: &[u8] = b"{\"id\":1,\"method\":\"link.open\",\"params\":{}}\n";
 pub async fn run() -> anyhow::Result<()> {
     let socket = socket();
     if !control::is_live(&socket).await {
-        super::server::start(super::server::Announce::No).await?;
+        super::server::start(super::server::Announce::No, super::server::Seed::Nothing).await?;
     }
     tokio::task::spawn_blocking(move || carry(&socket)).await?
 }

@@ -3,9 +3,9 @@
 use crate::facts::FactKey;
 use crate::ids::{AgentId, ClientId, PaneId, ProjectId, TabId, WorkspaceId};
 use crate::keymap::Action;
+use crate::machine::LinkState;
 use crate::model::{AgentKind, AgentSource, AgentState, Direction, Focus, RegionKind, SwapDir};
 use crate::names::BIN_NAME;
-use crate::remote::LinkState;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -120,6 +120,9 @@ pub enum Event {
     },
     #[serde(rename = "project.removed")]
     ProjectRemoved { project: ProjectId, name: String },
+    /// The name the project has now, which is its folder's name after a blank rename.
+    #[serde(rename = "project.renamed")]
+    ProjectRenamed { project: ProjectId, name: String },
     #[serde(rename = "workspace.created")]
     WorkspaceCreated {
         project: ProjectId,
@@ -218,16 +221,16 @@ pub enum Event {
     StayAwakeChanged { on: bool },
     #[serde(rename = "agent.unseen_changed")]
     AgentUnseenChanged { agent: AgentId, unseen: bool },
-    // The remote events of decision 0069. `remote` is the host.
-    #[serde(rename = "remote.added")]
-    RemoteAdded { remote: String },
-    #[serde(rename = "remote.removed")]
-    RemoteRemoved { remote: String },
-    /// A tree from the remote changed the copy. Sent once per tree, not once per object.
-    #[serde(rename = "remote.updated")]
-    RemoteUpdated { remote: String },
-    #[serde(rename = "remote.state")]
-    RemoteState { remote: String, state: LinkState },
+    // The machine events of decision 0069. `machine` is the host.
+    #[serde(rename = "machine.added")]
+    MachineAdded { machine: String },
+    #[serde(rename = "machine.removed")]
+    MachineRemoved { machine: String },
+    /// A tree from the machine changed the copy. Sent once per tree, not once per object.
+    #[serde(rename = "machine.updated")]
+    MachineUpdated { machine: String },
+    #[serde(rename = "machine.state")]
+    MachineState { machine: String, state: LinkState },
 }
 
 /// Builds `Event::NAMES` and `Event::name` from one list, so a variant cannot exist
@@ -258,6 +261,7 @@ event_names! {
     Event::ConfigReloaded { .. } => "config.reloaded",
     Event::ProjectAdded { .. } => "project.added",
     Event::ProjectRemoved { .. } => "project.removed",
+    Event::ProjectRenamed { .. } => "project.renamed",
     Event::WorkspaceCreated { .. } => "workspace.created",
     Event::WorkspaceCleared { .. } => "workspace.cleared",
     Event::WorkspaceDeleted { .. } => "workspace.deleted",
@@ -282,10 +286,10 @@ event_names! {
     Event::AgentExited { .. } => "agent.exited",
     Event::AgentUnseenChanged { .. } => "agent.unseen_changed",
     Event::StayAwakeChanged { .. } => "stay_awake.changed",
-    Event::RemoteAdded { .. } => "remote.added",
-    Event::RemoteRemoved { .. } => "remote.removed",
-    Event::RemoteUpdated { .. } => "remote.updated",
-    Event::RemoteState { .. } => "remote.state",
+    Event::MachineAdded { .. } => "machine.added",
+    Event::MachineRemoved { .. } => "machine.removed",
+    Event::MachineUpdated { .. } => "machine.updated",
+    Event::MachineState { .. } => "machine.state",
 }
 
 impl Event {
@@ -878,6 +882,7 @@ methods! {
     ProjectList = "project.list": NoParams => Vec<ProjectInfo>,
     ProjectAdd = "project.add": ProjectAddParams => ProjectAdded,
     ProjectRemove = "project.remove": ProjectRemoveParams => Ack,
+    ProjectRename = "project.rename": ProjectRenameParams => Ack,
     WorkspaceList = "workspace.list": WorkspaceListParams => Vec<WorkspaceInfo>,
     WorkspaceCreate = "workspace.create": WorkspaceCreateParams => WorkspaceCreated,
     WorkspaceClear = "workspace.clear": WorkspaceClearParams => WorkspaceCleared,
@@ -911,12 +916,12 @@ methods! {
     StayAwakeEnable = "stay_awake.enable": NoParams => StayAwakeResult,
     StayAwakeDisable = "stay_awake.disable": NoParams => StayAwakeResult,
     StayAwakeToggle = "stay_awake.toggle": NoParams => StayAwakeResult,
-    // Remotes (decision 0069): another machine's domux server, reached over ssh. No client:
-    // a remote is the server's, as a project is.
-    RemoteAdd = "remote.add": RemoteAddParams => RemoteInfo,
-    RemoteList = "remote.list": NoParams => Vec<RemoteInfo>,
-    RemoteConnect = "remote.connect": RemoteTargetParams => RemoteInfo,
-    RemoteRemove = "remote.remove": RemoteTargetParams => Ack,
+    // Machines (decision 0069): another machine's domux server, reached over ssh. No client:
+    // a machine is the server's, as a project is.
+    MachineAdd = "machine.add": MachineAddParams => MachineInfo,
+    MachineList = "machine.list": NoParams => Vec<MachineInfo>,
+    MachineConnect = "machine.connect": MachineTargetParams => MachineInfo,
+    MachineRemove = "machine.remove": MachineTargetParams => Ack,
 }
 
 /// Replace the running server with `binary`, keeping every pane (decision 0046). A server that
@@ -936,15 +941,21 @@ impl Params for ServerUpgradeParams {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectAddParams {
+    /// A full path, or `~` or `~/...`, which the server reads against its own home.
     pub path: String,
     #[serde(default)]
     pub client: Option<ClientId>,
+    /// The host of the machine to register the folder on, and none for this machine
+    /// (decision 0072). Never sent to the machine itself, which may be an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 impl Params for ProjectAddParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
         Ok(ProjectAddParams {
             path: arg::<String>(args, 0, "path")?,
             client: None,
+            machine: None,
         })
     }
 }
@@ -958,8 +969,8 @@ pub struct ProjectRemoveParams {
     pub project: Option<String>,
     #[serde(default)]
     pub yes: bool,
-    /// Let every project on this machine go at once, for starting over; a remote's projects
-    /// stay until you remove the remote. Names no project, because the answer to "which one"
+    /// Let every project on this machine go at once, for starting over; a machine's projects
+    /// stay until you remove the machine. Names no project, because the answer to "which one"
     /// is all of them.
     #[serde(default)]
     pub all: bool,
@@ -972,6 +983,32 @@ impl Params for ProjectRemoveParams {
             project: args.first().cloned(),
             yes: false,
             all: false,
+        })
+    }
+}
+
+/// `name: None` opens the name box in the calling view; a blank name gives the project back
+/// its folder's name (decision 0072). `project: None` is the project of the row under the
+/// cursor, which is what `N` in the Navigator means.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRenameParams {
+    /// A project id or name.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub client: Option<ClientId>,
+}
+// No arguments opens the name box on the row under the cursor. The first argument names the
+// project, and the rest, joined, is the name.
+impl Params for ProjectRenameParams {
+    fn from_args(args: &[String]) -> Result<Self, ApiError> {
+        Ok(ProjectRenameParams {
+            project: args.first().cloned(),
+            name: (args.len() > 1).then(|| args[1..].join(" ")),
+            client: None,
         })
     }
 }
@@ -1124,9 +1161,9 @@ pub struct ProjectInfo {
     pub kind: String,
     pub default_branch: Option<String>,
     pub workspaces: usize,
-    /// The host of the remote the project is on, absent for a project on this machine.
+    /// The host of the machine the project is on, absent for a project on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
+    pub machine: Option<String>,
 }
 
 /// `adopted` lists the handles of the worktrees `project.add` found on disk, so the CLI's
@@ -1315,10 +1352,10 @@ pub struct AgentInfo {
     pub place: String,
     pub started_at: String,
     pub last_activity_at: String,
-    /// The host of the remote the record is a copy of, absent for a record of this machine
+    /// The host of the machine the record is a copy of, absent for a record of this machine
     /// (decision 0069).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1348,20 +1385,20 @@ pub struct StayAwakeResult {
     pub note: Option<String>,
 }
 
-/// Records a machine as a remote and connects to it in the foreground. The answer comes once
+/// Records a host as a machine and connects to it in the foreground. The answer comes once
 /// the link is live, or with the reason it could not be reached.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RemoteAddParams {
+pub struct MachineAddParams {
     /// The ssh host, as you give it to ssh.
     pub host: String,
-    /// The command ssh runs on the remote before `link`. Absent means `domux`.
+    /// The command ssh runs on the machine before `link`. Absent means `domux`.
     #[serde(default)]
     pub command: Option<String>,
 }
-impl Params for RemoteAddParams {
+impl Params for MachineAddParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
-        Ok(RemoteAddParams {
+        Ok(MachineAddParams {
             host: arg(args, 0, "host")?,
             command: args.get(1).cloned(),
         })
@@ -1370,28 +1407,28 @@ impl Params for RemoteAddParams {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RemoteTargetParams {
-    /// The ssh host the remote was added with.
+pub struct MachineTargetParams {
+    /// The ssh host the machine was added with.
     pub host: String,
 }
-impl Params for RemoteTargetParams {
+impl Params for MachineTargetParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
-        Ok(RemoteTargetParams {
+        Ok(MachineTargetParams {
             host: arg(args, 0, "host")?,
         })
     }
 }
 
-/// One remote as `remote.list` reports it.
+/// One machine as `machine.list` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RemoteInfo {
+pub struct MachineInfo {
     pub host: String,
-    /// The command ssh runs on the remote before `link`.
+    /// The command ssh runs on the machine before `link`.
     pub command: String,
     pub state: LinkState,
     /// The last line ssh printed, or the reason the link ended, when there is one.
     pub last_line: Option<String>,
-    /// How many of the remote's projects the copy holds.
+    /// How many of the machine's projects the copy holds.
     pub projects: usize,
 }
 
@@ -1438,6 +1475,7 @@ mod tests {
         "project.list",
         "project.add",
         "project.remove",
+        "project.rename",
         "workspace.list",
         "workspace.create",
         "workspace.clear",
@@ -1468,10 +1506,10 @@ mod tests {
         "stay_awake.enable",
         "stay_awake.disable",
         "stay_awake.toggle",
-        "remote.add",
-        "remote.list",
-        "remote.connect",
-        "remote.remove",
+        "machine.add",
+        "machine.list",
+        "machine.connect",
+        "machine.remove",
     ];
 
     #[test]
@@ -1643,6 +1681,10 @@ mod tests {
             ("project.list", serde_json::json!({})),
             ("project.add", serde_json::json!({"path": "/x"})),
             ("project.remove", serde_json::json!({"project": "p"})),
+            (
+                "project.rename",
+                serde_json::json!({"project": "p", "name": "x"}),
+            ),
             ("workspace.list", serde_json::json!({})),
             ("workspace.create", serde_json::json!({"project": "p"})),
             ("workspace.clear", serde_json::json!({"workspace": "w"})),
@@ -1682,10 +1724,10 @@ mod tests {
             ("stay_awake.enable", serde_json::json!({})),
             ("stay_awake.disable", serde_json::json!({})),
             ("stay_awake.toggle", serde_json::json!({})),
-            ("remote.add", serde_json::json!({"host": "devbox"})),
-            ("remote.list", serde_json::json!({})),
-            ("remote.connect", serde_json::json!({"host": "devbox"})),
-            ("remote.remove", serde_json::json!({"host": "devbox"})),
+            ("machine.add", serde_json::json!({"host": "devbox"})),
+            ("machine.list", serde_json::json!({})),
+            ("machine.connect", serde_json::json!({"host": "devbox"})),
+            ("machine.remove", serde_json::json!({"host": "devbox"})),
         ];
         assert_eq!(cases.len(), EXPECTED_METHOD_NAMES.len());
         for (name, mut params) in cases {
@@ -1770,6 +1812,10 @@ mod tests {
             ("project.list", serde_json::json!({})),
             ("project.add", serde_json::json!({"path": "/x"})),
             ("project.remove", serde_json::json!({"project": "p"})),
+            (
+                "project.rename",
+                serde_json::json!({"project": "p", "name": "x"}),
+            ),
             ("workspace.list", serde_json::json!({})),
             ("workspace.create", serde_json::json!({"project": "p"})),
             ("workspace.clear", serde_json::json!({"workspace": "w"})),
@@ -1808,13 +1854,17 @@ mod tests {
         // `from_action` goes through `Params::from_args`, which every params type in the table
         // has to implement for the macro to compile at all. This pins the arguments each one
         // takes from a key.
-        let cases: [(&str, &[&str]); 21] = [
+        let cases: [(&str, &[&str]); 23] = [
             ("project.list", &[]),
             ("project.add", &["/x"]),
             ("project.remove", &["audrey-app"]),
             // `X` in the Projects box: the project is the row under the cursor, so the
             // binding names none.
             ("project.remove", &[]),
+            // `N` in the Navigator: the project is the row under the cursor, and the name
+            // box asks for the name.
+            ("project.rename", &[]),
+            ("project.rename", &["audrey-app", "web", "app"]),
             ("workspace.list", &[]),
             ("workspace.create", &["audrey-app"]),
             ("workspace.clear", &[]),
@@ -1877,6 +1927,26 @@ mod tests {
     }
 
     #[test]
+    fn project_rename_from_a_key_names_the_project_first_and_the_rest_is_the_name() {
+        let action = |method: &str, args: &[&str]| Action {
+            method: method.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        };
+        let open = Method::from_action(&action("project.rename", &[])).unwrap();
+        assert!(
+            matches!(&open, Method::ProjectRename(p) if p.project.is_none() && p.name.is_none()),
+            "no arguments opens the name box on the row under the cursor"
+        );
+        let named =
+            Method::from_action(&action("project.rename", &["audrey-app", "web", "app"])).unwrap();
+        assert!(
+            matches!(&named, Method::ProjectRename(p)
+                if p.project.as_deref() == Some("audrey-app") && p.name.as_deref() == Some("web app")),
+            "{named:?}"
+        );
+    }
+
+    #[test]
     fn destructive_methods_default_to_keeping_data() {
         let del = Method::from_request(
             "workspace.delete",
@@ -1906,6 +1976,10 @@ mod tests {
             Event::ProjectRemoved {
                 project: ProjectId("pr_1".into()),
                 name: "x".into(),
+            },
+            Event::ProjectRenamed {
+                project: ProjectId("pr_1".into()),
+                name: "y".into(),
             },
             Event::WorkspaceCreated {
                 project: ProjectId("pr_1".into()),
@@ -1951,7 +2025,7 @@ mod tests {
             assert_eq!(value["event"], e.name());
         }
         assert_eq!(
-            serde_json::to_value(&events[7]).unwrap()["key"],
+            serde_json::to_value(&events[8]).unwrap()["key"],
             "w_1/pr",
             "a fact key is a string on the wire"
         );
@@ -1985,6 +2059,10 @@ mod tests {
             Event::ProjectRemoved {
                 project: ProjectId("pr_1".into()),
                 name: "x".into(),
+            },
+            Event::ProjectRenamed {
+                project: ProjectId("pr_1".into()),
+                name: "y".into(),
             },
             Event::WorkspaceCreated {
                 project: ProjectId("pr_1".into()),
@@ -2090,17 +2168,17 @@ mod tests {
                 unseen: true,
             },
             Event::StayAwakeChanged { on: true },
-            Event::RemoteAdded {
-                remote: "devbox".into(),
+            Event::MachineAdded {
+                machine: "devbox".into(),
             },
-            Event::RemoteRemoved {
-                remote: "devbox".into(),
+            Event::MachineRemoved {
+                machine: "devbox".into(),
             },
-            Event::RemoteUpdated {
-                remote: "devbox".into(),
+            Event::MachineUpdated {
+                machine: "devbox".into(),
             },
-            Event::RemoteState {
-                remote: "devbox".into(),
+            Event::MachineState {
+                machine: "devbox".into(),
                 state: LinkState::Live,
             },
         ];
@@ -2235,7 +2313,7 @@ mod tests {
             kind: "git".into(),
             default_branch: Some("main".into()),
             workspaces: 2,
-            remote: None,
+            machine: None,
         };
         assert_eq!(
             serde_json::to_string(&project).unwrap(),
@@ -2530,21 +2608,21 @@ mod tests {
             place: "audrey-app › workspace-1 › 2".into(),
             started_at: "2026-09-09T12:00:00Z".into(),
             last_activity_at: "2026-09-09T12:05:00Z".into(),
-            remote: None,
+            machine: None,
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
             r#"{"id":"a_5e21","kind":"claude","name":"auth cleanup","session_id":"s1","state":"working","unseen":false,"recap":"ran the tests","reason":null,"cwd":"/x","pane":"p_1234","workspace":"w_1","project":"pr_1","tab":"t_1","place":"audrey-app › workspace-1 › 2","started_at":"2026-09-09T12:00:00Z","last_activity_at":"2026-09-09T12:05:00Z"}"#
         );
-        // A remote's record names its host, and only a remote's record has the key at all
+        // A machine's record names its host, and only a machine's record has the key at all
         // (decision 0069).
         let copied = AgentInfo {
-            remote: Some("devbox".into()),
+            machine: Some("devbox".into()),
             ..info.clone()
         };
         assert!(serde_json::to_string(&copied)
             .unwrap()
-            .ends_with(r#""last_activity_at":"2026-09-09T12:05:00Z","remote":"devbox"}"#));
+            .ends_with(r#""last_activity_at":"2026-09-09T12:05:00Z","machine":"devbox"}"#));
 
         let list = AgentListResult {
             agents: Vec::new(),

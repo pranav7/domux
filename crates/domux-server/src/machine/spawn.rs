@@ -1,10 +1,10 @@
-//! How the local server reaches a remote (decision 0069): the system `ssh`, or a fake that a
+//! How the local server reaches a machine (decision 0069): the system `ssh`, or a fake that a
 //! test routes to another server's socket. The core asks a `LinkSpawner` for a transport and
-//! the link task in `remote` carries frames over it.
+//! the link task in `machine` carries frames over it.
 
-use domux_core::model::remote::Remote;
-use domux_core::remote::wire::{encode, FromRemote, LinkHello};
-use domux_core::remote::{ssh_args, BACKGROUND_ENV};
+use domux_core::machine::wire::{encode, FromMachine, LinkHello};
+use domux_core::machine::{ssh_args, BACKGROUND_ENV};
+use domux_core::model::machine::Machine;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Starts one attempt at a link. `background` is true for an attempt the server makes by
 /// itself, which ssh's environment says with `BACKGROUND_ENV`.
 pub trait LinkSpawner: Send + Sync {
-    fn spawn(&self, remote: &Remote, background: bool) -> std::io::Result<LinkTransport>;
+    fn spawn(&self, machine: &Machine, background: bool) -> std::io::Result<LinkTransport>;
 }
 
 /// The two ends of one link and what ssh says beside it. `child` is the ssh process, which
@@ -35,14 +35,14 @@ pub struct SshSpawner {
 }
 
 impl SshSpawner {
-    /// The one ssh command for a remote: the link's own, and `remote add`'s check and install
+    /// The one ssh command for a machine: the link's own, and `machine add`'s check and install
     /// run with `background` false. A background attempt sets `BACKGROUND_ENV`, and any
     /// other removes it, so a variable left in the server's environment never reaches a
     /// foreground attempt.
-    pub fn command(&self, remote: &Remote, background: bool) -> tokio::process::Command {
+    pub fn command(&self, machine: &Machine, background: bool) -> tokio::process::Command {
         let mut command = self.ssh(background);
         command
-            .args(ssh_args(&remote.host, &remote.command))
+            .args(ssh_args(&machine.host, &machine.command))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -50,8 +50,8 @@ impl SshSpawner {
         command
     }
 
-    /// The ssh command that runs `remote add`'s install line on `host`: `ssh -T -- <host>
-    /// '<line>'`. Only `remote add` runs it, after the user says yes, and always in the
+    /// The ssh command that runs `machine add`'s install line on `host`: `ssh -T -- <host>
+    /// '<line>'`. Only `machine add` runs it, after the user says yes, and always in the
     /// foreground. Its output is the user's to read, so only stdin is set here.
     pub fn install_command(&self, host: &str, line: &str) -> tokio::process::Command {
         let mut command = self.ssh(false);
@@ -76,8 +76,8 @@ impl SshSpawner {
 }
 
 impl LinkSpawner for SshSpawner {
-    fn spawn(&self, remote: &Remote, background: bool) -> std::io::Result<LinkTransport> {
-        let mut child = self.command(remote, background).spawn().map_err(|e| {
+    fn spawn(&self, machine: &Machine, background: bool) -> std::io::Result<LinkTransport> {
+        let mut child = self.command(machine, background).spawn().map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!("{} could not be run: {e}", self.program.display()),
@@ -99,8 +99,9 @@ impl LinkSpawner for SshSpawner {
 /// What the fake does for one host.
 #[derive(Clone)]
 enum Route {
-    /// Connects to a server's socket and opens a link on it, as `domux link` does.
-    Socket(PathBuf),
+    /// Connects to a server's socket and opens a link on it, as `domux link` does. With a
+    /// hello, the server's own hello is replaced by it, so the server reads as another build.
+    Socket(PathBuf, Option<LinkHello>),
     /// Says these lines on stderr, and the link ends with nothing read.
     Refuse(Vec<String>),
     /// Says these lines on stderr, and the link stays open with nothing read, as an ssh that
@@ -123,7 +124,13 @@ pub struct FakeLinkSpawner {
 impl FakeLinkSpawner {
     /// `host` reaches the server listening on `socket`.
     pub fn route(&self, host: &str, socket: PathBuf) {
-        self.set(host, Route::Socket(socket));
+        self.set(host, Route::Socket(socket, None));
+    }
+
+    /// `host` reaches the server listening on `socket`, which says `hello` in place of its
+    /// own: a server of another version, or one that can do less.
+    pub fn route_saying(&self, host: &str, socket: PathBuf, hello: LinkHello) {
+        self.set(host, Route::Socket(socket, Some(hello)));
     }
 
     /// `host` cannot be reached, and ssh says `lines` on the way.
@@ -162,6 +169,26 @@ impl FakeLinkSpawner {
     }
 }
 
+/// What `reader` says, with its first frame, the server's hello, replaced by `hello`.
+fn saying(
+    mut reader: impl AsyncRead + Send + Unpin + 'static,
+    hello: LinkHello,
+) -> std::io::Result<tokio::io::DuplexStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let frame = encode(&FromMachine::Hello(hello)).map_err(std::io::Error::other)?;
+    let (near, mut far) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let mut len = [0u8; 4];
+        reader.read_exact(&mut len).await?;
+        let mut theirs = vec![0u8; u32::from_be_bytes(len) as usize];
+        reader.read_exact(&mut theirs).await?;
+        far.write_all(&frame).await?;
+        tokio::io::copy(&mut reader, &mut far).await?;
+        std::io::Result::Ok(())
+    });
+    Ok(near)
+}
+
 /// A reader that never reads anything and never ends.
 struct Silent;
 
@@ -182,12 +209,12 @@ fn said(lines: &[String]) -> Option<Pin<Box<dyn AsyncRead + Send>>> {
 }
 
 impl LinkSpawner for FakeLinkSpawner {
-    fn spawn(&self, remote: &Remote, background: bool) -> std::io::Result<LinkTransport> {
+    fn spawn(&self, machine: &Machine, background: bool) -> std::io::Result<LinkTransport> {
         self.attempts
             .lock()
             .unwrap()
-            .push((remote.host.clone(), background));
-        let route = self.routes.lock().unwrap().get(&remote.host).cloned();
+            .push((machine.host.clone(), background));
+        let route = self.routes.lock().unwrap().get(&machine.host).cloned();
         let ends = |reader: Pin<Box<dyn AsyncRead + Send>>, stderr| LinkTransport {
             reader,
             writer: Box::pin(tokio::io::sink()),
@@ -195,13 +222,17 @@ impl LinkSpawner for FakeLinkSpawner {
             child: None,
         };
         match route {
-            Some(Route::Socket(socket)) => {
+            Some(Route::Socket(socket, hello)) => {
                 let mut stream = std::os::unix::net::UnixStream::connect(&socket)?;
                 stream.write_all(b"{\"id\":1,\"method\":\"link.open\",\"params\":{}}\n")?;
                 stream.set_nonblocking(true)?;
                 let (reader, writer) = tokio::net::UnixStream::from_std(stream)?.into_split();
+                let reader: Pin<Box<dyn AsyncRead + Send>> = match hello {
+                    Some(hello) => Box::pin(saying(reader, hello)?),
+                    None => Box::pin(reader),
+                };
                 Ok(LinkTransport {
-                    reader: Box::pin(reader),
+                    reader,
                     writer: Box::pin(writer),
                     stderr: None,
                     child: None,
@@ -210,7 +241,7 @@ impl LinkSpawner for FakeLinkSpawner {
             Some(Route::Refuse(lines)) => Ok(ends(Box::pin(tokio::io::empty()), said(&lines))),
             Some(Route::Hang(lines)) => Ok(ends(Box::pin(Silent), said(&lines))),
             Some(Route::Hello(hello)) => {
-                let frame = encode(&FromRemote::Hello(hello)).map_err(std::io::Error::other)?;
+                let frame = encode(&FromMachine::Hello(hello)).map_err(std::io::Error::other)?;
                 Ok(ends(Box::pin(std::io::Cursor::new(frame)), None))
             }
             Some(Route::Frames(bytes)) => {
@@ -228,8 +259,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
 
-    fn remote() -> Remote {
-        Remote {
+    fn machine() -> Machine {
+        Machine {
             host: "devbox".to_string(),
             command: "domux".to_string(),
             ids: BTreeMap::new(),
@@ -249,7 +280,7 @@ mod tests {
         let ssh = SshSpawner {
             program: PathBuf::from("ssh"),
         };
-        let background = ssh.command(&remote(), true);
+        let background = ssh.command(&machine(), true);
         let args: Vec<String> = background
             .as_std()
             .get_args()
@@ -261,7 +292,7 @@ mod tests {
 
         // Removed, not just left unset, so a variable in the server's own environment does not
         // reach ssh.
-        let foreground = ssh.command(&remote(), false);
+        let foreground = ssh.command(&machine(), false);
         assert_eq!(variable(&foreground), Some(None));
     }
 
@@ -270,7 +301,7 @@ mod tests {
         let ssh = SshSpawner {
             program: PathBuf::from("ssh"),
         };
-        let line = domux_core::remote::install_line("0.1.4");
+        let line = domux_core::machine::install_line("0.1.4");
         let install = ssh.install_command("devbox", &line);
         let args: Vec<String> = install
             .as_std()

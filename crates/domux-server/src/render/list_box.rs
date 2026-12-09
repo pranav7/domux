@@ -24,9 +24,13 @@ pub struct ListRow {
     pub key: Option<String>,
     /// What `/` matches against: the row's fields, parted by `fuzzy::FIELD_SEPARATOR`.
     pub filter_text: String,
-    /// Drawn one dimming step past the rest of the box: a row of a remote whose link is not
+    /// Drawn one dimming step past the rest of the box: a row of a machine whose link is not
     /// live (decision 0069). It stays where it is and acts as it always does.
     pub dimmed: bool,
+    /// A row over a section of headers, such as a machine's divider in the Navigator (decision
+    /// 0072). It takes no cursor, as a header does, and the filter keeps it while any row
+    /// under it is kept.
+    pub divider: bool,
 }
 
 impl ListRow {
@@ -36,16 +40,20 @@ impl ListRow {
             key: None,
             filter_text: String::new(),
             dimmed: false,
+            divider: false,
+        }
+    }
+
+    /// A row over the headers that follow it, up to the next divider.
+    pub fn divider(lines: Vec<Line<'static>>) -> ListRow {
+        ListRow {
+            divider: true,
+            ..ListRow::header(lines)
         }
     }
 
     pub fn blank() -> ListRow {
-        ListRow {
-            lines: vec![Line::from("")],
-            key: None,
-            filter_text: String::new(),
-            dimmed: false,
-        }
+        ListRow::header(vec![Line::from("")])
     }
 
     pub fn selectable(
@@ -58,6 +66,7 @@ impl ListRow {
             key: Some(key.into()),
             filter_text: filter_text.into().to_lowercase(),
             dimmed: false,
+            divider: false,
         }
     }
 
@@ -407,8 +416,10 @@ fn draw_line(
 }
 
 /// Keeps the rows whose `filter_text` the filter matches, and drops a header whose rows all
-/// went with it. The match is `domux_core::fuzzy::score`: every term of the filter, its letters
-/// in order, in one field of the row (decision record 0060). M3's Agents box filters the same way.
+/// went with it. A divider is kept the same way, while any row under it is, and it sits straight
+/// over the first header it leads, as the builder writes it. The match is
+/// `domux_core::fuzzy::score`: every term of the filter, its letters in order, in one field of
+/// the row (decision record 0060). M3's Agents box filters the same way.
 ///
 /// The blanks are rebuilt rather than kept, because the blank above a match is usually the
 /// separator that led the group the filter just emptied. They are rebuilt to the grammar the
@@ -420,10 +431,14 @@ pub fn filter_rows(rows: &[ListRow], filter: &str) -> Vec<ListRow> {
         return rows.to_vec();
     }
     let mut out: Vec<ListRow> = Vec::new();
+    let mut divider: Option<ListRow> = None;
     let mut header: Option<ListRow> = None;
     for row in rows {
         if row.key.is_none() {
-            if !row.is_blank() {
+            if row.divider {
+                divider = Some(row.clone());
+                header = None;
+            } else if !row.is_blank() {
                 header = Some(row.clone());
             }
             continue;
@@ -432,12 +447,14 @@ pub fn filter_rows(rows: &[ListRow], filter: &str) -> Vec<ListRow> {
             continue;
         }
         // A header opens a group and takes the blank before it; the first row under it sits
-        // straight beneath. Inside a group the builder's own rule decides.
-        if let Some(h) = header.take() {
+        // straight beneath. A divider takes that blank in its place and the header sits under
+        // it. Inside a group the builder's own rule decides.
+        if divider.is_some() || header.is_some() {
             if !out.is_empty() {
                 out.push(ListRow::blank());
             }
-            out.push(h);
+            out.extend(divider.take());
+            out.extend(header.take());
         } else if out
             .last()
             .is_some_and(|above| needs_gap_between(above, row))
@@ -531,6 +548,62 @@ mod tests {
     fn best_match_is_none_when_nothing_matches() {
         let all = rows(&[("one", "workspace-1")]);
         assert_eq!(best_match(&all, "zzz"), None);
+    }
+
+    fn text_of(row: &ListRow) -> String {
+        row.lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect()
+    }
+
+    /// Two sections, one under a divider: `HERE` and its row, then the divider, `THERE` and
+    /// its two rows, then an empty section's divider and the line under it.
+    fn sectioned() -> Vec<ListRow> {
+        vec![
+            ListRow::header(vec![Line::from("HERE")]),
+            ListRow::selectable("h", "here", vec![Line::from("h")]),
+            ListRow::blank(),
+            ListRow::divider(vec![Line::from("── devbox")]),
+            ListRow::header(vec![Line::from("THERE")]),
+            ListRow::selectable("t1", "audrey", vec![Line::from("t1")]),
+            ListRow::selectable("t2", "billing", vec![Line::from("t2")]),
+            ListRow::blank(),
+            ListRow::divider(vec![Line::from("── empty")]),
+            ListRow::header(vec![Line::from("domux project add empty:<path>")]),
+        ]
+    }
+
+    #[test]
+    fn the_filter_keeps_a_divider_and_its_header_over_a_kept_row() {
+        let kept: Vec<String> = filter_rows(&sectioned(), "billing")
+            .iter()
+            .map(text_of)
+            .collect();
+        assert_eq!(kept, ["── devbox", "THERE", "t2"]);
+    }
+
+    #[test]
+    fn the_filter_drops_a_divider_when_nothing_under_it_is_kept() {
+        let kept: Vec<String> = filter_rows(&sectioned(), "here")
+            .iter()
+            .map(text_of)
+            .collect();
+        assert_eq!(kept, ["HERE", "h"]);
+    }
+
+    #[test]
+    fn the_filter_puts_one_blank_before_a_kept_divider() {
+        let kept: Vec<String> = filter_rows(&sectioned(), "e").iter().map(text_of).collect();
+        assert_eq!(kept, ["HERE", "h", "", "── devbox", "THERE", "t1"]);
+    }
+
+    #[test]
+    fn a_divider_is_not_blank_and_takes_no_cursor() {
+        let divider = ListRow::divider(vec![Line::from("── devbox")]);
+        assert!(!divider.is_blank());
+        assert!(divider.key.is_none());
+        assert!(best_match(&sectioned(), "devbox").is_none());
     }
 
     #[test]

@@ -101,10 +101,10 @@ pub struct AgentEntry {
     /// under (MUX-21). Empty when the model no longer holds the workspace, and a group with an
     /// empty name is drawn with no header rather than a blank one.
     pub project: String,
-    /// The host of the remote the record is a copy of, which its project's header names, or
+    /// The host of the machine the record is a copy of, which its project's header names, or
     /// `None` for a record of this machine (decision 0069).
-    pub remote: Option<String>,
-    /// Whether that remote's link is not live, which draws the row one dimming step past the
+    pub machine: Option<String>,
+    /// Whether that machine's link is not live, which draws the row one dimming step past the
     /// rest (decision 0069).
     pub dimmed: bool,
     pub place_with_tab: String,
@@ -207,15 +207,15 @@ pub fn rows(theme: &Theme, view: &AgentsView, form: RowForm, width: u16) -> Vec<
         }
         return out;
     }
-    // A remote's project is a group apart from this machine's project of the same name.
+    // A machine's project is a group apart from this machine's project of the same name.
     let mut groups: Vec<(&str, Option<&str>)> = Vec::new();
     for a in shown() {
-        let group = (a.project.as_str(), a.remote.as_deref());
+        let group = (a.project.as_str(), a.machine.as_deref());
         if !groups.contains(&group) {
             groups.push(group);
         }
     }
-    for (project, remote) in groups {
+    for (project, machine) in groups {
         // The grammar `projects_box::rows` writes and `filter_rows` rebuilds: a blank before
         // each header but the first, and none under it.
         if !out.is_empty() {
@@ -226,15 +226,15 @@ pub fn rows(theme: &Theme, view: &AgentsView, form: RowForm, width: u16) -> Vec<
             // so it takes no header and no indent rather than a blank one (principle 4).
             0
         } else {
-            let header = projects_box::header(theme, project, remote, width as usize);
-            // Dimmed with the rows under it: every record of a remote shares its link.
-            let dimmed =
-                shown().any(|a| a.project == project && a.remote.as_deref() == remote && a.dimmed);
+            let header = projects_box::header(theme, project, machine, width as usize);
+            // Dimmed with the rows under it: every record of a machine shares its link.
+            let dimmed = shown()
+                .any(|a| a.project == project && a.machine.as_deref() == machine && a.dimmed);
             out.push(if dimmed { header.dimmed() } else { header });
             INDENT
         };
         let mut first = true;
-        for a in shown().filter(|a| a.project == project && a.remote.as_deref() == remote) {
+        for a in shown().filter(|a| a.project == project && a.machine.as_deref() == machine) {
             if !first {
                 out.push(ListRow::blank());
             }
@@ -281,7 +281,7 @@ pub fn one_row(
     row(theme, a, view, form, width)
 }
 
-/// `row`, dimmed when its agent's remote is not live.
+/// `row`, dimmed when its agent's machine is not live.
 fn dimmed_when(a: &AgentEntry, row: ListRow) -> ListRow {
     match a.dimmed {
         true => row.dimmed(),
@@ -765,7 +765,7 @@ mod tests {
             ),
             workspace: WorkspaceId("w_c3a1".into()),
             project: "audrey-app".into(),
-            remote: None,
+            machine: None,
             dimmed: false,
             place_with_tab: "audrey-app › auth cleanup › pr1".into(),
             place_without_tab: "audrey-app › auth cleanup".into(),

@@ -8,9 +8,9 @@ pub mod config;
 pub mod focus;
 pub mod forward;
 pub mod list;
+pub mod machine;
 pub mod pane;
 pub mod project;
-pub mod remote;
 pub mod server;
 pub mod sidebar;
 pub mod stay_awake;
@@ -25,8 +25,8 @@ use crate::pane::PaneRuntime;
 use crate::{CoreDeps, LoadedConfig};
 use domux_core::api::{Ack, ApiError, Event, Method, PaneInfo};
 use domux_core::ids::{ClientId, PaneId, TabId};
+use domux_core::machine::wire::FocusDir;
 use domux_core::model::{Direction, Model, Rect};
-use domux_core::remote::wire::FocusDir;
 use domux_term::Size;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -120,13 +120,13 @@ pub struct Ctx<'a> {
     /// Focus moves a program in a watched pane asked for, which the core sends to each link
     /// that watches the pane.
     pub focus_requests: Vec<(PaneId, FocusDir)>,
-    /// This server's links to its remotes (decision 0069). `remote.list` reads their state and
-    /// `remote.remove` ends one.
-    pub links: &'a mut crate::remote::Links,
+    /// This server's links to its machines (decision 0069). `machine.list` reads their state and
+    /// `machine.remove` ends one.
+    pub links: &'a mut crate::machine::Links,
     /// The links the core connects once the handler returns. One that carries the reply
     /// answers the call when the link is live, with `defer_reply` set.
-    pub connects: Vec<crate::remote::Connect>,
-    /// Calls whose target is a remote's, which the core sends to that remote's handler once
+    pub connects: Vec<crate::machine::Connect>,
+    /// Calls whose target is a machine's, which the core sends to that machine's handler once
     /// `dispatch` returns. The first carries the reply, with `defer_reply` set.
     pub forwards: Vec<forward::Forwarded>,
     /// The links the core forgets once the handler returns: each attempt ends, and every call
@@ -291,8 +291,8 @@ impl Ctx<'_> {
 /// replaced that handler with the real resume; both directions key off the words "is not built
 /// yet", so a method that refuses in words of its own stays off either way.
 ///
-/// A call whose target is a remote's never reaches the match: `forward::route` sends it to the
-/// remote's handler (decision 0069).
+/// A call whose target is a machine's never reaches the match: `forward::route` sends it to the
+/// machine's handler (decision 0069).
 pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
     match forward::route(&method, ctx)? {
         forward::Routed::Local => {}
@@ -300,7 +300,7 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         forward::Routed::Forward(call) => {
             ctx.forwards.push(call);
             ctx.defer_reply = true;
-            // Discarded, as a job's handler value is: the remote's answer is the caller's. A key
+            // Discarded, as a job's handler value is: the machine's answer is the caller's. A key
             // has nobody waiting, and a failure reaches its hint row when the reply arrives.
             return ok(Ack { ok: true });
         }
@@ -354,6 +354,7 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         ProjectList(p) => project::list(ctx, p),
         ProjectAdd(p) => project::add(ctx, p),
         ProjectRemove(p) => project::remove(ctx, p),
+        ProjectRename(p) => project::rename(ctx, p),
         WorkspaceCreate(p) => workspace::create(ctx, p),
         WorkspaceClear(p) => workspace::clear(ctx, p),
         WorkspaceDelete(p) => workspace::delete(ctx, p),
@@ -390,10 +391,10 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         StayAwakeEnable(_) => stay_awake::enable(ctx),
         StayAwakeDisable(_) => stay_awake::disable(ctx),
         StayAwakeToggle(_) => stay_awake::toggle(ctx),
-        RemoteAdd(p) => remote::add(ctx, p),
-        RemoteList(_) => remote::list(ctx),
-        RemoteConnect(p) => remote::connect(ctx, p),
-        RemoteRemove(p) => remote::remove(ctx, p),
+        MachineAdd(p) => machine::add(ctx, p),
+        MachineList(_) => machine::list(ctx),
+        MachineConnect(p) => machine::connect(ctx, p),
+        MachineRemove(p) => machine::remove(ctx, p),
     }
 }
 

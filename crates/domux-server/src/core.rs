@@ -8,12 +8,12 @@ use crate::api::forward::{FollowUp, Forwarded};
 use crate::api::{self, Ctx};
 use crate::client::{ClientConn, Hint, HintKind};
 use crate::facts::FactRegistry;
-use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
-use crate::process::ForegroundProcess;
-use crate::remote::serve::{Served, ServedId};
-use crate::remote::{
+use crate::machine::serve::{Served, ServedId};
+use crate::machine::{
     not_connected, unreadable_tree, Connect, FirstTree, HeldInput, Links, PendingCall,
 };
+use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
+use crate::process::ForegroundProcess;
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
 use crate::worktree_conf;
@@ -23,16 +23,16 @@ use domux_core::api::{ApiError, ErrorCode, Event, Method, Request, Response};
 use domux_core::facts::{Fact, FactKey, FactState};
 use domux_core::ids::{AgentId, ClientId, PaneId, ProjectId, TabId, WorkspaceId};
 use domux_core::keymap::Action;
+use domux_core::machine::wire::{
+    FocusDir, FocusRequest, FromLocal, FromMachine, LinkCall, LinkHello, LinkReply, TabArea, Watch,
+};
+use domux_core::machine::LinkState;
 use domux_core::model::agent::AgentState;
 use domux_core::model::{
     ClientView, ConfirmKind, Focus, Model, Overlay, PaneFacts, Pill, ProjectKind, RegionKind,
     WorkspaceHandle, PILL_SECONDS,
 };
 use domux_core::proto::{ClientMsg, Hello, ServerMsg};
-use domux_core::remote::wire::{
-    FocusDir, FocusRequest, FromLocal, FromRemote, LinkCall, LinkHello, LinkReply, TabArea, Watch,
-};
-use domux_core::remote::LinkState;
 use domux_core::state_file::{self, StateFile};
 use domux_term::{Emulator, GhosttyEmulator, Rgb, Size};
 use std::collections::{HashMap, HashSet};
@@ -106,7 +106,7 @@ pub enum CoreMsg {
     /// A connection asked for a link with `link.open` (decision 0069). `tx` carries what the
     /// link sends; the core answers the link's number.
     ServedOpened {
-        tx: mpsc::Sender<FromRemote>,
+        tx: mpsc::Sender<FromMachine>,
         reply: oneshot::Sender<ServedId>,
     },
     /// A message from the other side of a served link.
@@ -132,25 +132,25 @@ pub enum CoreMsg {
         attempt: u64,
         line: String,
     },
-    /// The remote said a hello this build reads, so the link is live.
+    /// The machine said a hello this build reads, so the link is live.
     LinkOpened {
         host: String,
         attempt: u64,
         hello: LinkHello,
     },
-    /// A message from the remote after its hello.
+    /// A message from the machine after its hello.
     LinkIn {
         host: String,
         attempt: u64,
-        msg: FromRemote,
+        msg: FromMachine,
     },
-    /// The remote's first tree after its hello could not be read. The link stays up.
+    /// The machine's first tree after its hello could not be read. The link stays up.
     LinkTreeUnreadable {
         host: String,
         attempt: u64,
     },
     /// The attempt ended. `reason` is the sentence when this side ended it, and `None` when
-    /// the remote or ssh did, which leaves the last line ssh printed as the reason.
+    /// the machine or ssh did, which leaves the last line ssh printed as the reason.
     LinkEnded {
         host: String,
         attempt: u64,
@@ -163,7 +163,8 @@ pub enum CoreMsg {
 /// travels with it, so the caller waits and the core does not (decision record 0006).
 pub enum CoreJob {
     /// Everything `project.add` needs from git and the filesystem, read off the core task.
-    ReadProject { path: String },
+    /// The path is full: `api::project::add` made it so.
+    ReadProject { path: PathBuf },
     /// The worktree, the branch and the `worktree.conf` setup of one new slot. `base` is
     /// what the caller or the configuration asked for, not the ref it resolves to: reading
     /// `origin/HEAD` is a fork, so `git::base_ref` runs here rather than in the handler.
@@ -341,7 +342,7 @@ struct Dispatched {
     upgrade: Option<PathBuf>,
     /// The links the handler asked to connect.
     connects: Vec<Connect>,
-    /// The calls the handler sent to a remote's handler.
+    /// The calls the handler sent to a machine's handler.
     forwards: Vec<Forwarded>,
 }
 
@@ -564,7 +565,7 @@ pub struct Core {
     jobs_in_flight: usize,
     /// The links other machines' domux opened to this server (decision 0069).
     pub served: Served,
-    /// This server's links to its remotes (decision 0069).
+    /// This server's links to its machines (decision 0069).
     pub links: Links,
 }
 
@@ -611,11 +612,11 @@ impl Core {
         model.reseed(opts.deps.id_seed);
         // Architecture spec section 5: a pane whose directory is gone comes back in the
         // workspace path. Record the fallback so state.json stops naming a missing directory.
-        // A remote's pane names a directory on the remote, which this machine cannot check.
+        // A machine's pane names a directory on the machine, which this machine cannot check.
         let fallbacks: Vec<(PaneId, PathBuf)> = model
             .projects
             .iter()
-            .filter(|p| p.remote.is_none())
+            .filter(|p| p.machine.is_none())
             .flat_map(|p| p.workspaces.iter())
             .flat_map(|w| {
                 w.tabs.iter().flat_map(move |t| {
@@ -696,8 +697,14 @@ impl Core {
         // with `rm -rf` prunes down to nothing, and a server with no workspace refuses every
         // client at `attach`, which leaves it running and unusable with no way back but
         // deleting the state file.
-        if core.model.projects.is_empty() {
-            core.seed_project(&project_root);
+        //
+        // Only at a start. A server an upgrade handed over to is the same server going on, so
+        // one that held no projects still holds none, and a server `domux link` started has
+        // no root to seed (decision 0072).
+        if core.model.projects.is_empty() && handoff.is_none() {
+            if let Some(root) = &project_root {
+                core.seed_project(root);
+            }
         }
         // Last of the three, so it judges the model the server is actually starting with:
         // anything the cache knew about a record the prune took away, and nothing about the
@@ -710,7 +717,7 @@ impl Core {
         match handoff {
             Some((handoff, dir)) => core.take_over(handoff, &dir),
             None => {
-                // A remote pane's program runs on the remote, so nothing starts here for it.
+                // A machine's pane's program runs on the machine, so nothing starts here for it.
                 for pane in core.model.local_pane_ids() {
                     core.spawn_pane(&pane, Size { cols: 80, rows: 24 });
                 }
@@ -772,7 +779,7 @@ impl Core {
     /// that a server always has somewhere to be: refusing it would leave the server running
     /// and unattachable, which is a worse answer than a project with no branch.
     fn seed_project(&mut self, root: &Path) {
-        let (root, default_branch, slots) = match read_project(&root.to_string_lossy()) {
+        let (root, default_branch, slots) = match read_project(root) {
             JobOutcome::ProjectRead {
                 root,
                 default_branch,
@@ -842,13 +849,13 @@ impl Core {
         // writer is the persistence task and `publish_events` does not run until the batch
         // loop, after this returns.
         let mut kept = false;
-        // A remote project's paths are on the remote, so this machine's disk says nothing
+        // A machine's project's paths are on the machine, so this machine's disk says nothing
         // about them (decision 0069).
         let gone_projects: Vec<_> = self
             .model
             .projects
             .iter()
-            .filter(|p| p.remote.is_none() && is_missing(&p.root))
+            .filter(|p| p.machine.is_none() && is_missing(&p.root))
             .map(|p| (p.id.clone(), p.name.clone(), p.root.clone()))
             .collect();
         if !gone_projects.is_empty() {
@@ -869,7 +876,7 @@ impl Core {
             .model
             .projects
             .iter()
-            .filter(|p| p.remote.is_none())
+            .filter(|p| p.machine.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| is_missing(&w.path))
             .map(|w| (w.id.clone(), w.display_name(), w.path.clone()))
@@ -887,14 +894,14 @@ impl Core {
         notes
     }
 
-    /// A remote workspace is left as the remote has it: a tab made here would be one the remote
+    /// A machine's workspace is left as the machine has it: a tab made here would be one the machine
     /// does not hold (decision 0069).
     fn ensure_every_workspace_has_a_tab(&mut self) {
         let empty: Vec<(domux_core::ids::WorkspaceId, PathBuf)> = self
             .model
             .projects
             .iter()
-            .filter(|p| p.remote.is_none())
+            .filter(|p| p.machine.is_none())
             .flat_map(|p| p.workspaces.iter())
             .filter(|w| w.tabs.is_empty())
             .map(|w| (w.id.clone(), w.path.clone()))
@@ -1238,8 +1245,8 @@ impl Core {
             }
             let mut waiting = HashSet::new();
             for (id, rt) in self.panes.iter_mut() {
-                // A remote pane's reader is the link, which the upgrade drops.
-                if rt.exited.is_none() && self.model.remote_of_pane(id).is_none() {
+                // A machine's pane's reader is the link, which the upgrade drops.
+                if rt.exited.is_none() && self.model.machine_of_pane(id).is_none() {
                     rt.pty.pause_reader();
                     waiting.insert(id.clone());
                 }
@@ -1311,8 +1318,8 @@ impl Core {
         // file.
         let mut screens = Vec::new();
         for (id, rt) in &self.panes {
-            // A remote pane is the remote's, and the new server watches it again.
-            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
+            // A machine's pane is the machine's, and the new server watches it again.
+            if rt.exited.is_some() || self.model.machine_of_pane(id).is_some() {
                 continue;
             }
             match rt.emulator.encode_snapshot() {
@@ -1341,7 +1348,7 @@ impl Core {
         let agents = serde_json::to_value(&self.model.agents).unwrap_or_default();
         let mut panes = Vec::new();
         for (id, rt) in self.panes.iter_mut() {
-            if rt.exited.is_some() || self.model.remote_of_pane(id).is_some() {
+            if rt.exited.is_some() || self.model.machine_of_pane(id).is_some() {
                 continue;
             }
             let size = rt.size();
@@ -1742,7 +1749,7 @@ impl Core {
         if self.config.themes.reads_terminal(hello.desktop) {
             let _ = tx.try_send(ServerMsg::FollowColors(true));
         }
-        // The newest client's terminal is the one a program on a remote is most likely shown
+        // The newest client's terminal is the one a program on a machine is most likely shown
         // on, so its colours answer that program's colour query from now on.
         self.colours_to_links(&hello.caps.colors);
         self.clients.insert(
@@ -1805,7 +1812,7 @@ impl Core {
             self.view_dirty = true;
             return;
         }
-        // Input bound for a remote's pane waits while a call that moves where input lands is in
+        // Input bound for a machine's pane waits while a call that moves where input lands is in
         // flight there, so a key typed straight after a split or a focus move reaches the pane
         // the call leaves behind (decision 0069). It keeps the tab it was typed in, and goes to
         // that tab's focused pane when the reply arrives.
@@ -1849,10 +1856,10 @@ impl Core {
                             self.type_into(&pane, &out);
                         }
                         None => {
-                            self.refuses_remote_input(&pane);
+                            self.refuses_machine_input(&pane);
                         }
                     }
-                    if !self.remote_input_refused(&pane) {
+                    if !self.machine_input_refused(&pane) {
                         self.seen_by_input(&pane);
                     }
                 }
@@ -1885,14 +1892,14 @@ impl Core {
         }
     }
 
-    /// The remote whose calls `msg` waits behind: one bound for a pane on that remote, while a
+    /// The machine whose calls `msg` waits behind: one bound for a pane on that machine, while a
     /// call that moves where input lands is in flight there. A key the leader, a chord, a box,
     /// an overlay or a global binding takes never waits, and nor does a click on the chrome.
     fn waits_for(&mut self, client: &ClientId, msg: &ClientMsg) -> Option<String> {
         let host = self
             .model
             .client(client)
-            .and_then(|view| self.model.remote_of_tab(&view.tab))?
+            .and_then(|view| self.model.machine_of_tab(&view.tab))?
             .to_string();
         let holds = self
             .links
@@ -1942,7 +1949,7 @@ impl Core {
         let aimed_at = self.focused_pane(client);
         let route = crate::input::route_key(self, client, key);
         if press && route == crate::input::Route::Pane {
-            if let Some(pane) = aimed_at.filter(|pane| !self.remote_input_refused(pane)) {
+            if let Some(pane) = aimed_at.filter(|pane| !self.machine_input_refused(pane)) {
                 self.seen_by_input(&pane);
             }
         }
@@ -1956,9 +1963,9 @@ impl Core {
         if bytes.is_empty() {
             return;
         }
-        // Before the runtime: a remote pane nobody has watched since its link went down has
+        // Before the runtime: a machine's pane nobody has watched since its link went down has
         // none, and a key typed into it is refused just the same.
-        if self.refuses_remote_input(pane) {
+        if self.refuses_machine_input(pane) {
             return;
         }
         let Some(rt) = self.panes.get_mut(pane) else {
@@ -1979,21 +1986,21 @@ impl Core {
         );
     }
 
-    /// Whether input to `pane` is refused: the pane is a remote's and its link is not live.
+    /// Whether input to `pane` is refused: the pane is a machine's and its link is not live.
     /// Input that is refused reaches nobody, so it clears no `unseen` either.
-    fn remote_input_refused(&self, pane: &PaneId) -> bool {
+    fn machine_input_refused(&self, pane: &PaneId) -> bool {
         self.model
-            .remote_of_pane(pane)
+            .machine_of_pane(pane)
             .is_some_and(|host| self.links.state(host) != LinkState::Live)
     }
 
-    /// Whether input to `pane` is refused because the pane is a remote's and its link is not
+    /// Whether input to `pane` is refused because the pane is a machine's and its link is not
     /// live. A toast says so, with the last line ssh printed under it (decision 0069).
-    pub(crate) fn refuses_remote_input(&mut self, pane: &PaneId) -> bool {
-        if !self.remote_input_refused(pane) {
+    pub(crate) fn refuses_machine_input(&mut self, pane: &PaneId) -> bool {
+        if !self.machine_input_refused(pane) {
             return false;
         }
-        let Some(host) = self.model.remote_of_pane(pane) else {
+        let Some(host) = self.model.machine_of_pane(pane) else {
             return false;
         };
         let mut toast =
@@ -2216,8 +2223,8 @@ impl Core {
     /// the key press rather than read from the once-a-second observation, so the key after a
     /// `C-z` is already domux's. A pane nobody claimed costs one map lookup.
     pub fn claim_holds(&self, pane: &PaneId) -> bool {
-        // A remote pane's claims are the remote's, and its tree says whether one holds.
-        if self.model.remote_of_pane(pane).is_some() {
+        // A machine's pane's claims are the machine's, and its tree says whether one holds.
+        if self.model.machine_of_pane(pane).is_some() {
             return self.model.pane(pane).is_some_and(|p| p.holds_keys);
         }
         let Some(runtime) = self.panes.get(pane) else {
@@ -2281,13 +2288,13 @@ impl Core {
             };
             self.start_job(job, carried, client.clone());
         }
-        // A call whose target is a remote's is answered by the remote (decision 0069).
+        // A call whose target is a machine's is answered by the machine (decision 0069).
         for call in done.forwards {
             let carried = reply.take().map(|tx| JobReply { id: id.clone(), tx });
             self.send_forwarded(call, carried);
         }
-        // A connect that carries the answer takes it when no job did: `remote.add` and
-        // `remote.connect` are answered once the link is live (decision 0069).
+        // A connect that carries the answer takes it when no job did: `machine.add` and
+        // `machine.connect` are answered once the link is live (decision 0069).
         for connect in done.connects {
             let carried = match connect.carries_reply {
                 true => reply.take().map(|tx| JobReply { id: id.clone(), tx }),
@@ -3183,7 +3190,7 @@ impl Core {
         self.serve_trees();
         let panes = &self.panes;
         self.served
-            .flush(|pane| crate::remote::serve::screen(panes.get(pane)));
+            .flush(|pane| crate::machine::serve::screen(panes.get(pane)));
         // A drag held past a pane's edge keeps scrolling while the pointer stays still, so the
         // step is the ticker's rather than the pointer's (MUX-56).
         self.view_dirty |= crate::mouse::drag_scroll_tick(self);
@@ -3197,9 +3204,9 @@ impl Core {
         let mut changed = false;
         let mut seen: Vec<PaneProcess> = Vec::with_capacity(self.panes.len());
         for (id, pane) in &self.panes {
-            // A remote pane's process is on the remote, and its facts come in the tree
+            // A machine's pane's process is on the machine, and its facts come in the tree
             // (decision 0069).
-            if self.model.remote_of_pane(id).is_some() {
+            if self.model.machine_of_pane(id).is_some() {
                 continue;
             }
             let (facts, foreground) = self.observe_pane(pane);
@@ -3396,11 +3403,11 @@ impl Core {
         self.advance_upgrade();
         self.reset_respawn_guards_for_surviving_panes();
         self.close_exited_panes();
-        // Before the events go: a seen is sent for each dot this batch cleared on a remote.
+        // Before the events go: a seen is sent for each dot this batch cleared on a machine.
         self.send_seen();
-        self.sync_remote_focus();
+        self.sync_machine_focus();
         self.publish_events();
-        self.sync_remote_watches();
+        self.sync_machine_watches();
         self.sync_pane_sizes();
         // Before the frames, not after: `render` does not touch the model, and publishing
         // first means a reader that has seen a frame is reading a model at least as new as
@@ -3632,7 +3639,7 @@ impl Core {
                     | Event::ClientDetached { .. }
                     | Event::ServerStarted { .. }
                     | Event::TabSelected { .. }
-                    | Event::RemoteState { .. }
+                    | Event::MachineState { .. }
             )
         });
         self.subscribers.retain(|(filter, tx)| {
@@ -3996,7 +4003,7 @@ fn delete_workspace(
 /// then the project's `worktree.conf` read, parsed and applied.
 ///
 /// Everything here forks or touches the filesystem, and `git worktree add` fetches from a
-/// remote, which is the whole reason the create is a job rather than a handler.
+/// machine, which is the whole reason the create is a job rather than a handler.
 ///
 /// A failure adds nothing to the model, so there is never a half-made workspace record. What
 /// it could leave is a half-made worktree, and it does not: once `worktree_add` has worked,
@@ -4084,12 +4091,12 @@ fn rolled_back(
 /// Three forks (`git rev-parse`, `git symbolic-ref`, `git worktree list`) and a handful of
 /// syscalls. The syscalls could run on the core task; they are here so one place owns the
 /// whole answer and the handler has one thing to queue.
-fn read_project(path: &str) -> JobOutcome {
+fn read_project(path: &Path) -> JobOutcome {
     let root = match std::fs::canonicalize(path) {
         Ok(root) => root,
         Err(_) => {
             return JobOutcome::Failed {
-                message: format!("{path} does not exist"),
+                message: format!("{} does not exist", path.display()),
                 code: ErrorCode::NotFound,
             }
         }
@@ -4163,7 +4170,7 @@ pub(crate) fn agents_view(
     model: &Model,
     facts: &FactRegistry,
     state: &mut crate::agents::AgentsState,
-    links: &HashMap<String, domux_core::remote::LinkState>,
+    links: &HashMap<String, domux_core::machine::LinkState>,
     now: DateTime<Local>,
 ) -> crate::render::agents_box::AgentsView {
     use crate::render::agents_box::{AgentEntry, AgentsView};
@@ -4201,8 +4208,8 @@ pub(crate) fn agents_view(
             recap: a.recap.clone(),
             workspace: a.workspace.clone(),
             project: crate::agents::context::project_of(model, a),
-            remote: a.remote.clone(),
-            dimmed: crate::render::remote_down(links, a.remote.as_deref()),
+            machine: a.machine.clone(),
+            dimmed: crate::render::machine_down(links, a.machine.as_deref()),
             place_with_tab: crate::agents::context::place_of(model, a),
             place_without_tab: crate::agents::context::place_without_tab(model, a),
             place_in_project: crate::agents::context::place_in_project(model, a),
@@ -4286,6 +4293,7 @@ fn param_client(method: &Method) -> Option<ClientId> {
         ProjectAdd(p) => p.client.clone(),
         WorkspaceCreate(p) => p.client.clone(),
         WorkspaceRename(p) => p.client.clone(),
+        ProjectRename(p) => p.client.clone(),
         WorkspaceFocus(p) => p.client.clone(),
         SwitcherOpen(p) | SwitcherClose(p) | SidebarToggle(p) | SidebarShow(p) | SidebarHide(p)
         | ListDown(p) | ListUp(p) | ListActivate(p) | ListFilter(p) | AgentsOpen(p)
@@ -4315,10 +4323,10 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | StayAwakeToggle(_)
         | PaneClaimPassthrough(_)
         | PaneReleasePassthrough(_)
-        | RemoteAdd(_)
-        | RemoteList(_)
-        | RemoteConnect(_)
-        | RemoteRemove(_) => None,
+        | MachineAdd(_)
+        | MachineList(_)
+        | MachineConnect(_)
+        | MachineRemove(_) => None,
     }
 }
 
@@ -4372,7 +4380,7 @@ mod tests {
             socket_path: dir.join("s.sock"),
             state_dir: dir.join("state"),
             config: load_config(&dir.join("none.toml")),
-            project_root: project,
+            project_root: Some(project),
             providers,
             theme: None,
             handoff: None,
@@ -4385,7 +4393,8 @@ mod tests {
                 exec: Arc::new(crate::testing::FakeExec::default()),
                 id_seed: 7,
                 platform: "macos".into(),
-                links: Arc::new(crate::remote::spawn::FakeLinkSpawner::default()),
+                links: Arc::new(crate::machine::spawn::FakeLinkSpawner::default()),
+                home: Some(std::env::temp_dir()),
             },
         };
         let core = Core::new(
@@ -6532,16 +6541,16 @@ mod tests {
         )
     }
 
-    /// The tick asks nothing about a remote's copy: the inspector's answer for a pane is about a
-    /// local process, and the copy's facts and records come in the remote's tree (decision
-    /// 0069). The copy's pane has a runtime here, as a remote pane has once a link watches it,
+    /// The tick asks nothing about a machine's copy: the inspector's answer for a pane is about a
+    /// local process, and the copy's facts and records come in the machine's tree (decision
+    /// 0069). The copy's pane has a runtime here, as a machine's pane has once a link watches it,
     /// and the inspector puts an agent in front of every pane, so a tick that walked the copy
     /// would write that agent's name over the tree's command and bind a local process to the
-    /// remote's record. The record's transcript is eleven minutes still, so a quiet check that
+    /// machine's record. The record's transcript is eleven minutes still, so a quiet check that
     /// read it would take the row to `unknown`.
-    // A tokio test, because the tick connects the remote it finds, and a link is a task.
+    // A tokio test, because the tick connects the machine it finds, and a link is a task.
     #[tokio::test]
-    async fn the_tick_leaves_a_remote_record_alone() {
+    async fn the_tick_leaves_a_machine_record_alone() {
         let dir = tempfile::tempdir().unwrap();
         let inspector = Arc::new(FakeInspector::default());
         let (mut core, _rx) = core_from(
@@ -6550,7 +6559,7 @@ mod tests {
             &dir.path().join("missing.json"),
             inspector.clone(),
         );
-        core.model.add_remote("devbox", "domux").unwrap();
+        core.model.add_machine("devbox", "domux").unwrap();
         let tree = serde_json::from_value(serde_json::json!({
             "projects": [{
                 "id": "pr_0001", "name": "api", "root": "/home/me/api",
@@ -6568,7 +6577,7 @@ mod tests {
         }))
         .unwrap();
         core.model.apply_tree("devbox", &tree).unwrap();
-        let ids = core.model.remote("devbox").unwrap().ids.clone();
+        let ids = core.model.machine("devbox").unwrap().ids.clone();
         let (pane, agent) = (
             PaneId(ids["p_0001"].clone()),
             AgentId(ids["a_0001"].clone()),

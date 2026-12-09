@@ -3,6 +3,7 @@
 **Date:** 2026-09-13
 **Status:** Accepted. Amends decision record 0009's rule for which directories are offered.
 Decision records 0006 and 0010 stand.
+Decision record 0072 lets the server expand a leading ~ against its own home.
 **Decision:** The attach offer asks about the repository's top level when it is typed inside a
 repository, and about the directory itself otherwise. That directory is already held, and
 nothing is asked, when the directory attach was typed in is a registered project root or

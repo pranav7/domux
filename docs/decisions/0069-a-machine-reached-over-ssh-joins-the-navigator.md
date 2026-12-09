@@ -5,6 +5,7 @@
 local Navigator like local ones, each remote checkout is a project of its own with a mark, and a
 remote pane's screen reaches the laptop as the pane's raw output. The rest of this record is the
 design that follows from those three.
+Decision record 0071 renames a remote to a machine.
 **Decision:** The local server connects to the domux server on another machine through the
 system `ssh`, keeps a copy of that server's projects, workspaces, tabs, panes and agent records,
 and draws them in its own Navigator, switcher, agents overlay and `peek`, marked with the
