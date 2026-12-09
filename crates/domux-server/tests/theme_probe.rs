@@ -1263,6 +1263,24 @@ async fn every_role_is_drawn_where_the_role_table_says() {
     )
     .await;
 
+    // ---- A machine's row: the chip its globe and its host stand on.
+    let machine = Harness::start(Config::default(), 80, 24).await;
+    h.link_to(&machine, "devbox").await;
+    screen(
+        &mut h,
+        &theme,
+        "a machine's row",
+        |f| f.contains("devbox  ╌"),
+        &[bg(
+            "the chip under a machine's name",
+            text("\u{f0ac} devbox"),
+            MachineBackground,
+        )],
+        &mut failures,
+        &mut covered,
+    )
+    .await;
+
     // ---- Last, because a file that does not parse keeps the config but not the keys this
     // test bound: the config error.
     h.api("sidebar.hide", json!({})).await.unwrap();

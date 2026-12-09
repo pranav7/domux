@@ -394,6 +394,7 @@ mod tests {
             (TopBarBackground, hex(0x231e1e)),
             (ToastBackground, hex(0x231e1e)),
             (Fill, hex(0x413939)),
+            (MachineBackground, hex(0x362f2f)),
             (SidebarBackground, Paint::Default),
             (TabRowBackground, Paint::Default),
             (Rule, hex(0x413939)),

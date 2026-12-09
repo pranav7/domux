@@ -27,10 +27,14 @@ pub struct ListRow {
     /// Drawn one dimming step past the rest of the box: a row of a machine whose link is not
     /// live (decision 0069). It stays where it is and acts as it always does.
     pub dimmed: bool,
-    /// A row over a section of headers, such as a machine's divider in the Navigator (decision
-    /// 0072). It takes no cursor, as a header does, and the filter keeps it while any row
+    /// A machine's row in the Navigator, over the projects that follow it (decisions 0072 and
+    /// 0073). It takes no cursor, as a header does, and the filter keeps it while any row
     /// under it is kept.
-    pub divider: bool,
+    pub machine_row: bool,
+    /// The style of the blank cell the box's pad leaves before the row's text, so a row can
+    /// start its ground one cell left of its text, as a machine's chip does (decision 0073).
+    /// `None` leaves the cell as it was.
+    pub lead: Option<Style>,
 }
 
 impl ListRow {
@@ -40,15 +44,24 @@ impl ListRow {
             key: None,
             filter_text: String::new(),
             dimmed: false,
-            divider: false,
+            machine_row: false,
+            lead: None,
         }
     }
 
-    /// A row over the headers that follow it, up to the next divider.
-    pub fn divider(lines: Vec<Line<'static>>) -> ListRow {
+    /// A row over the headers that follow it, up to the next machine's row.
+    pub fn machine_row(lines: Vec<Line<'static>>) -> ListRow {
         ListRow {
-            divider: true,
+            machine_row: true,
             ..ListRow::header(lines)
+        }
+    }
+
+    /// The same row, with `style` on the blank cell the pad leaves before its text.
+    pub fn with_lead(self, style: Style) -> ListRow {
+        ListRow {
+            lead: Some(style),
+            ..self
         }
     }
 
@@ -66,7 +79,8 @@ impl ListRow {
             key: Some(key.into()),
             filter_text: filter_text.into().to_lowercase(),
             dimmed: false,
-            divider: false,
+            machine_row: false,
+            lead: None,
         }
     }
 
@@ -336,6 +350,9 @@ impl ListBox<'_> {
                         buf[(x, at)].set_style(Style::default().bg(color(theme, Role::Fill)));
                     }
                 }
+                if let Some(lead) = row.lead.filter(|_| n == 0 && self.pad.side > 0) {
+                    buf[(text_x - 1, at)].set_style(lead);
+                }
                 draw_line(theme, line, text_x, at, text_width, fill, buf);
                 if let Some(dim) = self.dim.filter(|_| row.dimmed) {
                     dim.apply(buf, Rect::new(inner.x, at, inner.width, 1));
@@ -416,8 +433,8 @@ fn draw_line(
 }
 
 /// Keeps the rows whose `filter_text` the filter matches, and drops a header whose rows all
-/// went with it. A divider is kept the same way, while any row under it is, and it sits straight
-/// over the first header it leads, as the builder writes it. The match is
+/// went with it. A machine's row is kept the same way, while any row under it is, with a blank
+/// row under it and then the first header it leads, as the builder writes it. The match is
 /// `domux_core::fuzzy::score`: every term of the filter, its letters in order, in one field of
 /// the row (decision record 0060). M3's Agents box filters the same way.
 ///
@@ -431,12 +448,12 @@ pub fn filter_rows(rows: &[ListRow], filter: &str) -> Vec<ListRow> {
         return rows.to_vec();
     }
     let mut out: Vec<ListRow> = Vec::new();
-    let mut divider: Option<ListRow> = None;
+    let mut machine: Option<ListRow> = None;
     let mut header: Option<ListRow> = None;
     for row in rows {
         if row.key.is_none() {
-            if row.divider {
-                divider = Some(row.clone());
+            if row.machine_row {
+                machine = Some(row.clone());
                 header = None;
             } else if !row.is_blank() {
                 header = Some(row.clone());
@@ -447,13 +464,16 @@ pub fn filter_rows(rows: &[ListRow], filter: &str) -> Vec<ListRow> {
             continue;
         }
         // A header opens a group and takes the blank before it; the first row under it sits
-        // straight beneath. A divider takes that blank in its place and the header sits under
-        // it. Inside a group the builder's own rule decides.
-        if divider.is_some() || header.is_some() {
+        // straight beneath. A machine's row takes that blank in its place, a blank row sits
+        // under it, and the header follows. Inside a group the builder's own rule decides.
+        if machine.is_some() || header.is_some() {
             if !out.is_empty() {
                 out.push(ListRow::blank());
             }
-            out.extend(divider.take());
+            if let Some(row) = machine.take() {
+                out.push(row);
+                out.push(ListRow::blank());
+            }
             out.extend(header.take());
         } else if out
             .last()
@@ -557,34 +577,36 @@ mod tests {
             .collect()
     }
 
-    /// Two sections, one under a divider: `HERE` and its row, then the divider, `THERE` and
-    /// its two rows, then an empty section's divider and the line under it.
+    /// Two sections, one under a machine's row: `HERE` and its row, then the machine's row, a
+    /// blank, `THERE` and its two rows, then an empty machine's row, a blank and the line under it.
     fn sectioned() -> Vec<ListRow> {
         vec![
             ListRow::header(vec![Line::from("HERE")]),
             ListRow::selectable("h", "here", vec![Line::from("h")]),
             ListRow::blank(),
-            ListRow::divider(vec![Line::from("── devbox")]),
+            ListRow::machine_row(vec![Line::from("devbox")]),
+            ListRow::blank(),
             ListRow::header(vec![Line::from("THERE")]),
             ListRow::selectable("t1", "audrey", vec![Line::from("t1")]),
             ListRow::selectable("t2", "billing", vec![Line::from("t2")]),
             ListRow::blank(),
-            ListRow::divider(vec![Line::from("── empty")]),
+            ListRow::machine_row(vec![Line::from("empty")]),
+            ListRow::blank(),
             ListRow::header(vec![Line::from("domux project add empty:<path>")]),
         ]
     }
 
     #[test]
-    fn the_filter_keeps_a_divider_and_its_header_over_a_kept_row() {
+    fn the_filter_keeps_a_machine_row_a_blank_and_its_header_over_a_kept_row() {
         let kept: Vec<String> = filter_rows(&sectioned(), "billing")
             .iter()
             .map(text_of)
             .collect();
-        assert_eq!(kept, ["── devbox", "THERE", "t2"]);
+        assert_eq!(kept, ["devbox", "", "THERE", "t2"]);
     }
 
     #[test]
-    fn the_filter_drops_a_divider_when_nothing_under_it_is_kept() {
+    fn the_filter_drops_a_machine_row_when_nothing_under_it_is_kept() {
         let kept: Vec<String> = filter_rows(&sectioned(), "here")
             .iter()
             .map(text_of)
@@ -593,16 +615,16 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_puts_one_blank_before_a_kept_divider() {
+    fn the_filter_puts_one_blank_before_a_kept_machine_row() {
         let kept: Vec<String> = filter_rows(&sectioned(), "e").iter().map(text_of).collect();
-        assert_eq!(kept, ["HERE", "h", "", "── devbox", "THERE", "t1"]);
+        assert_eq!(kept, ["HERE", "h", "", "devbox", "", "THERE", "t1"]);
     }
 
     #[test]
-    fn a_divider_is_not_blank_and_takes_no_cursor() {
-        let divider = ListRow::divider(vec![Line::from("── devbox")]);
-        assert!(!divider.is_blank());
-        assert!(divider.key.is_none());
+    fn a_machine_row_is_not_blank_and_takes_no_cursor() {
+        let machine = ListRow::machine_row(vec![Line::from("devbox")]);
+        assert!(!machine.is_blank());
+        assert!(machine.key.is_none());
         assert!(best_match(&sectioned(), "devbox").is_none());
     }
 

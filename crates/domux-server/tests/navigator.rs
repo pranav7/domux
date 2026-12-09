@@ -466,11 +466,13 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
 
 const DEVBOX: &str = "devbox";
 
-/// The header of the machine's project, as the Navigator draws it under its divider.
-const MACHINE_HEADER: &str = "AUDREY-APP ─";
+/// The header of the machine's project, as the Navigator draws it under the machine's row, moved
+/// in two cells (decision 0073).
+const MACHINE_HEADER: &str = "  AUDREY-APP ─";
 
-/// The divider over the machine's projects (decision 0072).
-const DIVIDER: &str = "── \u{f0ac} devbox ─";
+/// The machine's row: the chip with the globe and the host, a blank, then the dashed rule
+/// (decision 0073).
+const MACHINE_ROW: &str = "\u{f0ac} devbox  ╌";
 
 const MACHINE_STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#;
 
@@ -527,6 +529,14 @@ fn fg_of(buf: &Buffer, y: usize, needle: &str) -> Rgb {
     }
 }
 
+/// The background of the first cell of `needle` on screen row `y`, as a colour value.
+fn bg_of(buf: &Buffer, y: usize, needle: &str) -> Rgb {
+    match buf[(col_in(buf, y, needle), y as u16)].bg {
+        Color::Rgb(r, g, b) => Rgb { r, g, b },
+        other => panic!("{needle:?} on row {y} has no background colour value: {other:?}"),
+    }
+}
+
 /// The machine's state as `machine.list` gives it, once it is `state`.
 async fn wait_for_link(h: &mut Harness, state: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -543,12 +553,14 @@ async fn wait_for_link(h: &mut Harness, state: &str) {
     }
 }
 
-/// A machine's projects come after this machine's, under a divider that names the machine: a rule
-/// in `Rule`, the globe in `dim_text` and the host in `soft_text`, not bold and on no ground of
-/// its own. The header under it drops the globe and the host, which the divider says once
-/// (decision 0072).
+/// A machine's projects come after this machine's, under the machine's row: a chip in
+/// `machine_background` that holds the globe in `dim_text` and the host in `soft_text`, not bold,
+/// then a dashed rule in `Rule` to the box's edge. The globe stands where a project header's name
+/// does. The projects move in two cells, so the host starts where their names do, and a blank row
+/// parts them from the machine's row. The header drops the globe and the host, which the row says
+/// once (decision 0073).
 #[tokio::test]
-async fn a_machine_project_draws_under_its_divider_after_this_machine_s_projects() {
+async fn a_machine_project_draws_in_under_its_machine_row_after_this_machine_s_projects() {
     let (mut local, _machine, _dir) = linked_to_devbox().await;
     local.api("sidebar.show", json!({})).await.unwrap();
     let f = local
@@ -556,17 +568,27 @@ async fn a_machine_project_draws_under_its_divider_after_this_machine_s_projects
         .await;
 
     let here = row_with(&f, "PROJ ─");
-    let divider = row_with(&f, DIVIDER);
+    let machine = row_with(&f, MACHINE_ROW);
     let header = row_with(&f, MACHINE_HEADER);
-    assert!(here < divider, "this machine's projects come first:\n{f}");
+    let blank = |y: usize| {
+        row(&f, y)
+            .trim_matches(|c| c == '|' || c == '│' || c == ' ')
+            .is_empty()
+    };
+    assert!(here < machine, "this machine's projects come first:\n{f}");
     assert_eq!(
         header,
-        divider + 1,
-        "the header sits under its divider:\n{f}"
+        machine + 2,
+        "a blank row parts the header from the machine's row:\n{f}"
+    );
+    assert!(blank(machine + 1), "{f}");
+    assert!(
+        blank(machine - 1),
+        "one blank before the machine's row:\n{f}"
     );
     assert!(
         !row(&f, header).contains('\u{f0ac}') && !row(&f, header).contains(DEVBOX),
-        "the header under a divider takes no mark:\n{f}"
+        "the header under the machine's row takes no mark:\n{f}"
     );
     assert!(
         !row(&f, here).contains('\u{f0ac}'),
@@ -578,38 +600,43 @@ async fn a_machine_project_draws_under_its_divider_after_this_machine_s_projects
         "this machine's workspace sits under its own header:\n{f}"
     );
     assert!(
-        row(&f, header + 1).contains("  main"),
-        "the machine's workspace sits under it:\n{f}"
-    );
-    assert!(
-        row(&f, divider - 1)
-            .trim_matches(|c| c == '|' || c == '│' || c == ' ')
-            .is_empty(),
-        "one blank before the divider:\n{f}"
+        row(&f, header + 1).contains("    main"),
+        "the machine's workspace sits in under its header:\n{f}"
     );
 
     let buf = local.buffer(&local.client);
-    let y = divider as u16;
+    let y = machine as u16;
     let theme = Theme::domux();
-    let rule = col_in(&buf, divider, "──");
-    let globe = col_in(&buf, divider, "\u{f0ac}");
-    let host = col_in(&buf, divider, "devbox");
-    assert_eq!(globe, rule + 3, "{f}");
-    assert_eq!(host, globe + 2, "{f}");
-    assert_eq!(buf[(rule, y)].fg, color(theme, Role::Rule), "{f}");
-    assert_eq!(buf[(globe, y)].fg, color(theme, Role::DimText), "{f}");
+    let globe = col_in(&buf, machine, "\u{f0ac}");
+    let host = col_in(&buf, machine, "devbox");
     assert_eq!(
-        buf[(host + 6 + 1, y)].fg,
-        color(theme, Role::Rule),
-        "a rule runs on after the host:\n{f}"
+        globe,
+        col_in(&buf, here, "PROJ"),
+        "the globe stands where a project header's name does:\n{f}"
     );
-    let ground = buf[(rule, y)].bg;
-    for x in rule..host + "devbox".len() as u16 {
+    assert_eq!(host, globe + 2, "{f}");
+    assert_eq!(
+        host,
+        col_in(&buf, header, "AUDREY-APP"),
+        "the host starts where the machine's project names start:\n{f}"
+    );
+    let chip = color(theme, Role::MachineBackground);
+    for x in globe - 1..=host + 6 {
+        assert_eq!(buf[(x, y)].bg, chip, "column {x} of the chip:\n{f}");
+    }
+    assert_ne!(
+        buf[(host + 7, y)].bg,
+        chip,
+        "a blank parts the chip from the rule:\n{f}"
+    );
+    assert_eq!(buf[(host + 8, y)].symbol(), "╌", "{f}");
+    assert_eq!(buf[(host + 8, y)].fg, color(theme, Role::Rule), "{f}");
+    assert_eq!(buf[(globe, y)].fg, color(theme, Role::DimText), "{f}");
+    for x in globe..=host + 6 {
         assert!(
             !buf[(x, y)].modifier.contains(Modifier::BOLD),
-            "column {x} of the divider is bold:\n{f}"
+            "column {x} of the machine's row is bold:\n{f}"
         );
-        assert_eq!(buf[(x, y)].bg, ground, "column {x}:\n{f}");
     }
     for x in host..host + "devbox".len() as u16 {
         assert_eq!(
@@ -620,10 +647,11 @@ async fn a_machine_project_draws_under_its_divider_after_this_machine_s_projects
     }
 }
 
-/// A machine that holds no project still has its divider, and the line under it says how to add
-/// one. The line takes no cursor, and a click on it or on the divider changes nothing.
+/// A machine that holds no project still has its row, and the line under it, after a blank row,
+/// says how to add one, in the cell where a project's header would start. The line takes no cursor,
+/// and a click on it or on the machine's row changes nothing.
 #[tokio::test]
-async fn a_machine_with_no_projects_draws_its_divider_and_how_to_add_one() {
+async fn a_machine_with_no_projects_draws_its_machine_row_and_how_to_add_one() {
     let mut opts = HarnessOptions::new(Config::default(), 80, 24);
     opts.seed = false;
     let machine = Harness::start_with(opts).await;
@@ -631,12 +659,16 @@ async fn a_machine_with_no_projects_draws_its_divider_and_how_to_add_one() {
     local.link_to(&machine, DEVBOX).await;
     local.api("sidebar.show", json!({})).await.unwrap();
     let f = local
-        .wait_for(local.client.clone(), |f| f.contains(DIVIDER), WAIT)
+        .wait_for(local.client.clone(), |f| f.contains(MACHINE_ROW), WAIT)
         .await;
 
-    let divider = row_with(&f, DIVIDER);
+    let machine_row = row_with(&f, MACHINE_ROW);
     let add = row_with(&f, "domux project add devbox:");
-    assert_eq!(add, divider + 1, "{f}");
+    assert_eq!(
+        add,
+        machine_row + 2,
+        "a blank row parts the line from the machine's row:\n{f}"
+    );
     assert!(
         row(&f, add).contains("domux project add devbox:<path>"),
         "{f}"
@@ -644,13 +676,18 @@ async fn a_machine_with_no_projects_draws_its_divider_and_how_to_add_one() {
     let buf = local.buffer(&local.client);
     let x = col_in(&buf, add, "domux");
     assert_eq!(
+        x,
+        col_in(&buf, machine_row, "devbox"),
+        "the line starts where a project's header would:\n{f}"
+    );
+    assert_eq!(
         buf[(x, add as u16)].fg,
         color(Theme::domux(), Role::FaintText),
         "the line is in the colour of the box's own empty state:\n{f}"
     );
 
     let before = local.model().client(&local.client).unwrap().clone();
-    for y in [divider, add] {
+    for y in [machine_row, machine_row + 1, add] {
         local
             .mouse(local.client.clone(), MouseAction::Press, 5, y as u16, 1)
             .await;
@@ -676,23 +713,23 @@ async fn two_machines_draw_their_sections_in_order_of_host() {
     let f = local
         .wait_for(
             local.client.clone(),
-            |f| f.contains("\u{f0ac} abox ─") && f.contains("\u{f0ac} zbox ─"),
+            |f| f.contains("\u{f0ac} abox  ╌") && f.contains("\u{f0ac} zbox  ╌"),
             WAIT,
         )
         .await;
 
-    let a = row_with(&f, "\u{f0ac} abox ─");
-    let z = row_with(&f, "\u{f0ac} zbox ─");
+    let a = row_with(&f, "\u{f0ac} abox  ╌");
+    let z = row_with(&f, "\u{f0ac} zbox  ╌");
     let here = row_with(&f, "PROJ ─");
     assert!(here < a && a < z, "{f}");
-    assert!(row(&f, a + 1).contains("PROJ ─"), "{f}");
-    assert!(row(&f, z + 1).contains("PROJ ─"), "{f}");
+    assert!(row(&f, a + 2).contains("PROJ ─"), "{f}");
+    assert!(row(&f, z + 2).contains("PROJ ─"), "{f}");
 }
 
-/// The switcher draws the same rows, so it draws the divider too, and its filter keeps the
-/// divider while a row under it is kept and drops it when none is.
+/// The switcher draws the same rows, so it draws the machine's row too, and its filter keeps the
+/// row while a row under it is kept and drops it when none is.
 #[tokio::test]
-async fn the_switcher_draws_the_divider_and_its_filter_keeps_it_with_its_rows() {
+async fn the_switcher_draws_the_machine_row_and_its_filter_keeps_it_with_its_rows() {
     let (mut local, _machine, _dir) = linked_to_devbox().await;
     local.api("switcher.open", json!({})).await.unwrap();
     let f = local
@@ -700,7 +737,7 @@ async fn the_switcher_draws_the_divider_and_its_filter_keeps_it_with_its_rows() 
         .await;
     assert_eq!(
         row_with(&f, MACHINE_HEADER),
-        row_with(&f, DIVIDER) + 1,
+        row_with(&f, MACHINE_ROW) + 2,
         "{f}"
     );
 
@@ -710,8 +747,8 @@ async fn the_switcher_draws_the_divider_and_its_filter_keeps_it_with_its_rows() 
         .await;
     assert_eq!(
         row_with(&f, MACHINE_HEADER),
-        row_with(&f, DIVIDER) + 1,
-        "the divider stays over the row it kept:\n{f}"
+        row_with(&f, MACHINE_ROW) + 2,
+        "the machine's row stays over the row it kept:\n{f}"
     );
 
     for _ in 0.."audrey".len() {
@@ -723,8 +760,8 @@ async fn the_switcher_draws_the_divider_and_its_filter_keeps_it_with_its_rows() 
         .await;
     assert!(f.contains("PROJ ─"), "{f}");
     assert!(
-        !f.contains(DIVIDER),
-        "a divider with nothing kept under it goes:\n{f}"
+        !f.contains(MACHINE_ROW),
+        "a machine's row with nothing kept under it goes:\n{f}"
     );
 }
 
@@ -742,7 +779,7 @@ async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
         .wait_for(client.clone(), |f| f.contains("└ claude"), WAIT)
         .await;
     let header = row_with(&before, MACHINE_HEADER);
-    let divider = row_with(&before, DIVIDER);
+    let machine_row = row_with(&before, MACHINE_ROW);
     let agent = row_with(&before, "└ claude");
     let here = row_with(&before, "PROJ ─");
     let live = local.buffer(&client);
@@ -761,7 +798,7 @@ async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
     let after = local.frame(client.clone()).await;
 
     assert_eq!(row_with(&after, MACHINE_HEADER), header, "{after}");
-    assert_eq!(row_with(&after, DIVIDER), divider, "{after}");
+    assert_eq!(row_with(&after, MACHINE_ROW), machine_row, "{after}");
     assert_eq!(row_with(&after, "└ claude"), agent, "{after}");
     assert_eq!(row_with(&after, "PROJ ─"), here, "{after}");
     let down = local.buffer(&client);
@@ -773,14 +810,19 @@ async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
         "the header:\n{after}"
     );
     assert_eq!(
-        fg_of(&down, divider, "devbox"),
-        one_more(fg_of(&live, divider, "devbox")),
-        "the divider's host:\n{after}"
+        fg_of(&down, machine_row, "devbox"),
+        one_more(fg_of(&live, machine_row, "devbox")),
+        "the machine row's host:\n{after}"
     );
     assert_eq!(
-        fg_of(&down, divider, "\u{f0ac}"),
-        one_more(fg_of(&live, divider, "\u{f0ac}")),
-        "the divider's globe:\n{after}"
+        fg_of(&down, machine_row, "\u{f0ac}"),
+        one_more(fg_of(&live, machine_row, "\u{f0ac}")),
+        "the machine row's globe:\n{after}"
+    );
+    assert_eq!(
+        bg_of(&down, machine_row, "devbox"),
+        one_more(bg_of(&live, machine_row, "devbox")),
+        "the machine row's chip:\n{after}"
     );
     assert_eq!(
         fg_of(&down, header + 1, "main"),
@@ -819,7 +861,7 @@ async fn a_machine_agent_draws_under_its_workspace_in_the_navigator() {
     assert_eq!(agent, header + 2, "under the machine's main:\n{f}");
     assert!(row(&f, agent - 1).contains("  main"), "{f}");
     assert!(
-        row_with(&f, "PROJ ─") < row_with(&f, DIVIDER),
+        row_with(&f, "PROJ ─") < row_with(&f, MACHINE_ROW),
         "the machine's section comes after this machine's projects:\n{f}"
     );
     let model = local.model();

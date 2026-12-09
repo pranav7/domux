@@ -119,8 +119,9 @@ pub struct Rows {
 }
 
 /// Every row, in the order drawn: this machine's projects alphabetically (interface spec
-/// 12.15), then each machine's, in order of host under a divider that names it (decision 0072),
-/// with `main` first inside each project and then the slots by number. `filled` is the key of
+/// 12.15), then each machine's, in order of host, under a row that names it and with the
+/// projects moved in by `INDENT` (decisions 0072 and 0073), with `main` first inside each
+/// project and then the slots by number. `filled` is the key of
 /// the row that carries the fill, which is the cursor when focus is in the box and the current
 /// workspace otherwise (5.3).
 ///
@@ -135,7 +136,7 @@ pub struct Rows {
 /// record 0060); a project whose workspaces all fail it disappears with its header.
 ///
 /// Every project holds `main`, so no header here is left without rows under it. A machine with
-/// no project has its divider and one line under it that says how to add one.
+/// no project has its row and, after a blank row, one line that says how to add one.
 pub fn rows(
     theme: &Theme,
     model: &Model,
@@ -147,7 +148,7 @@ pub fn rows(
 ) -> Rows {
     let mut out: Vec<ListRow> = Vec::new();
     // The order `navigator_agents` numbers the agents in, so the numbers run down the box:
-    // this machine's projects, then each machine's under its divider (decision 0072).
+    // this machine's projects, then each machine's under its row (decision 0072).
     let projects = model.projects_in_order();
     for project in projects.iter().filter(|p| p.machine.is_none()) {
         if !out.is_empty() {
@@ -171,18 +172,29 @@ pub fn rows(
         }
         let dims = extras.dims(Some(host));
         let dim = |row: ListRow| if dims { row.dimmed() } else { row };
-        out.push(dim(divider(theme, host, extras.width)));
+        out.push(dim(machine_row(theme, host, extras.width)));
+        // A blank row parts the machine's row from the projects it leads.
+        out.push(ListRow::blank());
+        // The projects sit in under the machine's row, so the host starts in the cell their
+        // names start in. Each row builds to the room it has left and then moves in.
+        let inset = Extras {
+            width: extras.width.saturating_sub(INDENT),
+            ..extras
+        };
         let mut first = true;
         for project in projects
             .iter()
             .filter(|p| p.machine.as_deref() == Some(host))
         {
-            // The first header sits straight under the divider, which leads it.
             if !first {
                 out.push(ListRow::blank());
             }
             first = false;
-            out.extend(project_rows(theme, project, facts, filled, extras, agents));
+            out.extend(
+                project_rows(theme, project, facts, filled, inset, agents)
+                    .into_iter()
+                    .map(indented_row),
+            );
         }
         if first {
             out.push(dim(add_line(theme, host, extras.width)));
@@ -207,8 +219,8 @@ fn project_rows(
 ) -> Vec<ListRow> {
     let dims = extras.dims(project.machine.as_deref());
     let dim = |row: ListRow| if dims { row.dimmed() } else { row };
-    // No mark on the header: a machine's project sits under the divider that names the machine
-    // (decision 0072).
+    // No mark on the header: a machine's project sits under the row that names the machine
+    // (decisions 0072 and 0073).
     let mut out = vec![dim(header(theme, &project.name, None, extras.width))];
     // No blank after the header, and none between two workspaces that each say one line.
     // `needs_gap_between` is the whole rule, and `filter_rows` rebuilds to the same one.
@@ -233,49 +245,45 @@ fn project_rows(
     out
 }
 
-/// `── <globe> devbox ─────────`: the row over a machine's projects (decision 0072). The rule is
-/// in `Rule`, the globe in `dim_text` and the host in `soft_text`, the roles a machine's mark
-/// takes everywhere else, and nothing is bold. A box too narrow for all of it shortens the host,
-/// then drops it, then drops the leading rule, and the globe is the last thing to go. It is never
-/// wider than `width`.
-pub(crate) fn divider(theme: &Theme, host: &str, width: usize) -> ListRow {
-    let rule = Style::default().fg(color(theme, Role::Rule));
-    let lead = ("── ".to_string(), rule);
-    let globe = (
-        MACHINE_MARK.to_string(),
-        Style::default().fg(color(theme, Role::DimText)),
-    );
-    let measure = |parts: &[(String, Style)]| -> usize {
-        parts.iter().map(|(text, _)| display_width(text)).sum()
-    };
-    let head = vec![lead, globe.clone()];
-    // The host's room, after the rule, the globe and the blank before it.
-    let room = width.saturating_sub(measure(&head) + 1);
-    let host = truncate_with_ellipsis(host, room);
+/// `<globe> devbox ╌╌╌╌╌╌╌╌╌`: the row over a machine's projects (decision 0073). The globe, a
+/// blank, the host and a blank sit on a chip in `machine_background`. The chip starts in the
+/// blank cell the box keeps at its left edge, so the globe stands where a project header's name
+/// does, and the dashed rule, in `Rule`, runs from it to the box's edge. The globe is in
+/// `dim_text` and the host in `soft_text`, the roles a machine's mark takes everywhere else, and
+/// nothing is bold. A box too narrow for all of it drops the rule, then shortens the host, then
+/// drops it, and the globe is the last thing to go. It is never wider than `width`.
+pub(crate) fn machine_row(theme: &Theme, host: &str, width: usize) -> ListRow {
+    let ground = color(theme, Role::MachineBackground);
+    let chip = Style::default().bg(ground);
+    let globe = chip.fg(color(theme, Role::DimText));
+    let mark = display_width(MACHINE_MARK);
+    // The host's room, after the globe, the blank before it and the blank after it.
+    let host = truncate_with_ellipsis(host, width.saturating_sub(mark + 2));
+    let mut spans: Vec<Span<'static>> = Vec::new();
     // A host cut to nothing but its ellipsis says nothing, so it goes whole.
-    let mut parts = if !host.is_empty() && host != "…" {
-        let mut parts = head;
-        parts.push((format!(" {host}"), host_style(theme)));
-        parts
-    } else if measure(&head) <= width {
-        head
-    } else if display_width(&globe.0) <= width {
-        vec![globe]
-    } else {
-        Vec::new()
-    };
-    let rest = width.saturating_sub(measure(&parts));
-    if rest >= 2 {
-        parts.push((format!(" {}", "─".repeat(rest - 1)), rule));
+    if !host.is_empty() && host != "…" {
+        let rule = width.saturating_sub(mark + 2 + display_width(&host) + 1);
+        spans.push(Span::styled(MACHINE_MARK, globe));
+        spans.push(Span::styled(" ", chip));
+        spans.push(Span::styled(host, host_style(theme).bg(ground)));
+        spans.push(Span::styled(" ", chip));
+        if rule > 0 {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                "╌".repeat(rule),
+                Style::default().fg(color(theme, Role::Rule)),
+            ));
+        }
+    } else if mark < width {
+        spans.push(Span::styled(MACHINE_MARK, globe));
+        spans.push(Span::styled(" ", chip));
+    } else if mark == width {
+        spans.push(Span::styled(MACHINE_MARK, globe));
     }
-    let spans: Vec<Span<'static>> = parts
-        .into_iter()
-        .map(|(text, style)| Span::styled(text, style))
-        .collect();
-    ListRow::divider(vec![Line::from(spans)])
+    ListRow::machine_row(vec![Line::from(spans)]).with_lead(chip)
 }
 
-/// The line under the divider of a machine that holds no project: the command that adds one,
+/// The line under the row of a machine that holds no project: the command that adds one,
 /// in the faint colour of the box's own empty state. It takes no cursor and never wraps.
 fn add_line(theme: &Theme, host: &str, width: usize) -> ListRow {
     let text = format!("{} project add {host}:<path>", domux_core::names::BIN_NAME);
@@ -333,7 +341,7 @@ pub fn rows_at(
 /// brighter, as plain text with no ground of its own. The host is written as given, because an
 /// ssh name is case sensitive (decision 0069). A header too narrow for all of it is shortened
 /// by `machine_label`: the host goes first, then the name is shortened, and the globe goes last.
-/// The Navigator passes no machine, because its divider names the machine (decision 0072).
+/// The Navigator passes no machine, because the machine's row names it (decisions 0072 and 0073).
 pub(crate) fn header(theme: &Theme, name: &str, machine: Option<&str>, width: usize) -> ListRow {
     let dim_text = Style::default().fg(color(theme, Role::DimText));
     let bold = dim_text.add_modifier(Modifier::BOLD);
@@ -785,38 +793,52 @@ mod tests {
         assert_eq!(width, 30, "the rule ends at the box's edge");
     }
 
-    /// The divider: a rule in `Rule`, the globe in `dim_text`, the host in `soft_text`, and a
-    /// rule to the box's edge. Only the host is bright, and nothing is bold.
+    /// The machine's row: the globe, a blank, the host and a blank on a chip, then a dashed rule
+    /// to the box's edge. The chip starts one cell before the text. Only the host is bright, and
+    /// nothing is bold.
     #[test]
-    fn a_divider_reads_rule_globe_host_rule_to_the_edge() {
+    fn a_machine_row_reads_a_chip_with_the_globe_and_host_then_a_dashed_rule_to_the_edge() {
         let theme = Theme::domux();
-        let row = divider(theme, "devbox", 24);
-        assert_eq!(text(&row), "── \u{f0ac} devbox ────────────");
-        assert!(row.divider && row.key.is_none());
+        let row = machine_row(theme, "devbox", 24);
+        assert_eq!(text(&row), "\u{f0ac} devbox  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌");
+        assert!(row.machine_row && row.key.is_none());
+        let chip = Some(color(theme, Role::MachineBackground));
+        assert_eq!(
+            row.lead.and_then(|style| style.bg),
+            chip,
+            "the chip starts in the blank cell before the globe"
+        );
         let spans = &row.lines[0].spans;
-        let fg = |i: usize| spans[i].style.fg;
-        assert_eq!(spans[0].content, "── ");
-        assert_eq!(fg(0), Some(color(theme, Role::Rule)));
-        assert_eq!(spans[1].content, "\u{f0ac}");
-        assert_eq!(fg(1), Some(color(theme, Role::DimText)));
-        assert_eq!(spans[2].content, " devbox");
-        assert_eq!(fg(2), Some(color(theme, Role::SoftText)));
-        assert_eq!(fg(3), Some(color(theme, Role::Rule)));
+        assert_eq!(spans.len(), 6);
+        for span in &spans[..4] {
+            assert_eq!(span.style.bg, chip, "{:?}", span.content);
+        }
+        assert_eq!(spans[0].content, "\u{f0ac}");
+        assert_eq!(spans[0].style.fg, Some(color(theme, Role::DimText)));
+        assert_eq!(spans[2].content, "devbox");
+        assert_eq!(spans[2].style.fg, Some(color(theme, Role::SoftText)));
+        assert_eq!(
+            spans[4].style.bg, None,
+            "a blank parts the chip from the rule"
+        );
+        assert_eq!(spans[5].style.fg, Some(color(theme, Role::Rule)));
+        assert_eq!(spans[5].style.bg, None);
         assert!(spans.iter().all(|s| !bold(s)));
     }
 
-    /// Too narrow for the host: it is shortened, then it goes, and the globe is the last thing
-    /// to go. The divider is never wider than the box.
+    /// Too narrow for all of it: the rule goes first, then the host is shortened, then it goes,
+    /// and the globe is the last thing to go. The row is never wider than the box.
     #[test]
-    fn a_narrow_divider_shortens_the_host_then_drops_it_and_keeps_the_globe() {
+    fn a_narrow_machine_row_drops_the_rule_shortens_the_host_then_drops_it_and_keeps_the_globe() {
         let theme = Theme::domux();
-        let at = |width: usize| text(&divider(theme, "devbox", width));
-        assert_eq!(at(11), "── \u{f0ac} devbox");
-        assert_eq!(at(10), "── \u{f0ac} devb…");
-        assert_eq!(at(7), "── \u{f0ac} d…");
-        assert_eq!(at(6), "── \u{f0ac} ─");
-        assert_eq!(at(4), "── \u{f0ac}");
-        assert_eq!(at(3), "\u{f0ac} ─");
+        let at = |width: usize| text(&machine_row(theme, "devbox", width));
+        assert_eq!(at(11), "\u{f0ac} devbox  ╌");
+        assert_eq!(at(10), "\u{f0ac} devbox ");
+        assert_eq!(at(9), "\u{f0ac} devbox ");
+        assert_eq!(at(8), "\u{f0ac} devb… ");
+        assert_eq!(at(5), "\u{f0ac} d… ");
+        assert_eq!(at(4), "\u{f0ac} ");
+        assert_eq!(at(2), "\u{f0ac} ");
         assert_eq!(at(1), "\u{f0ac}");
         assert_eq!(at(0), "");
         for width in 0..40 {
