@@ -178,8 +178,11 @@ both machines.
 ### Do not wake a stopped machine
 
 When domux tries again by itself, `ssh` runs with `DOMUX_BACKGROUND_RECONNECT=1` in its
-environment. `machine add`, `machine connect` and anything else you start yourself run `ssh`
-without it. A ProxyCommand can read it to leave a stopped machine stopped until you ask for it:
+environment. `machine add`, `machine connect`, selecting a row of a machine that is down and
+anything else you start yourself run `ssh` with `DOMUX_USER_CONNECT=1` in its place. domux
+runs `ssh` with no terminal, so a ProxyCommand that wakes a machine only for a terminal can
+wake it for `DOMUX_USER_CONNECT` too. Either variable lets it leave a stopped machine stopped
+until you ask for it:
 
 ```
 Host devbox

@@ -43,6 +43,11 @@ pub const FALLBACK_COMMAND: &str = "~/.local/bin/domux";
 /// that answers ssh's prompts can tell it from one the user started.
 pub const BACKGROUND_ENV: &str = "DOMUX_BACKGROUND_RECONNECT";
 
+/// Set to `1` in ssh's environment for an attempt the user started, so a ProxyCommand can wake a
+/// stopped machine for it. A program with no terminal of its own cannot be told apart from
+/// another app by `BACKGROUND_ENV` being unset, so this says it outright.
+pub const USER_ENV: &str = "DOMUX_USER_CONNECT";
+
 /// The longest wait between two attempts.
 pub const RETRY_CEILING: Duration = Duration::from_secs(120);
 

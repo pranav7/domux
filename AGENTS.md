@@ -150,7 +150,7 @@ Read them before changing any of it.
   from being read as an option, and `Model::add_machine` refuses a command that starts with `-`
   or holds a control character. An attempt the server
   makes by itself sets `DOMUX_BACKGROUND_RECONNECT=1` in ssh's environment; one the user starts
-  removes it.
+  removes it and sets `DOMUX_USER_CONNECT=1`, which a ProxyCommand reads to wake a machine.
 - `LINK_VERSION` and the capability list in the hello are how the link changes. It is its own
   number, apart from `PROTOCOL_VERSION`, and a change to the tree's shape is a change to the link.
 - A forwarded call that an older machine cannot run needs a capability, a constant in
