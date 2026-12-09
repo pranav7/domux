@@ -92,6 +92,7 @@ impl Core {
         runtime.first_tree = FirstTree::Waiting;
         runtime.foreground = foreground;
         runtime.next_at = None;
+        runtime.said_why = false;
         runtime.waiters.extend(waiter);
         self.pending_events.push(Event::MachineState {
             machine: host.to_string(),
@@ -131,11 +132,20 @@ impl Core {
     /// A line ssh printed. It is kept as the reason a failure gives, and a foreground attempt
     /// shows it as a toast while it connects, after the host. A background attempt shows
     /// nothing, so a machine that is asleep does not toast on every retry.
+    ///
+    /// ssh's own sign-off, such as `Connection closed by UNKNOWN port 65535`, says only that
+    /// the connection ended, so it does not replace a line of this attempt that said why: a
+    /// ProxyCommand that fails prints its reason before it.
     pub(super) fn link_line(&mut self, host: &str, attempt: u64, line: String) {
         let now = self.deps.clock.now();
         let Some(runtime) = self.links.current(host, attempt) else {
             return;
         };
+        let sign_off = domux_core::machine::ssh_sign_off(&line);
+        if sign_off && runtime.said_why {
+            return;
+        }
+        runtime.said_why |= !sign_off;
         let toast = runtime.foreground && runtime.state == LinkState::Connecting;
         runtime.last_line = Some(line.clone());
         if toast {
@@ -464,7 +474,10 @@ impl Core {
             runtime.next_at = Some(now + chrono::Duration::from_std(wait).unwrap_or_default());
         }
         let said = match &runtime.last_line {
-            Some(line) => format!("{host} could not be reached: {line}"),
+            Some(line) => format!(
+                "{host} could not be reached: {}",
+                crate::machine::after_host(host, line)
+            ),
             None => format!("{host} could not be reached"),
         };
         runtime.refuse_waiters(&ApiError::unavailable(said.clone()));

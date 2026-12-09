@@ -91,9 +91,22 @@ pub const STAYED_LIVE: Duration = Duration::from_secs(30);
 /// The refusal for a call to a machine whose link is not live, with the last line ssh printed.
 pub fn not_connected(host: &str, last_line: Option<&str>) -> ApiError {
     ApiError::unavailable(match last_line {
-        Some(line) => format!("{host} is not connected: {line}"),
+        Some(line) => format!("{host} is not connected: {}", after_host(host, line)),
         None => format!("{host} is not connected"),
     })
+}
+
+/// `line` without the host in front of it, for a sentence that names the host already. A
+/// ProxyCommand often starts its lines with the host, as `devbox: stopped`, and
+/// `devbox could not be reached: devbox: stopped` would say it twice.
+pub fn after_host<'a>(host: &str, line: &'a str) -> &'a str {
+    let machine = host.rsplit('@').next().unwrap_or(host);
+    [host, machine]
+        .iter()
+        .find_map(|name| line.strip_prefix(name)?.strip_prefix(':'))
+        .map(str::trim_start)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(line)
 }
 
 /// What the core knows about one machine's link.
@@ -119,6 +132,9 @@ pub struct LinkRuntime {
     pub next_at: Option<DateTime<Local>>,
     /// The last line ssh printed, or the reason the link ended.
     pub last_line: Option<String>,
+    /// The current attempt printed a line that says why, rather than only ssh's sign-off
+    /// (`ssh_sign_off`), so a sign-off after it does not take its place.
+    pub said_why: bool,
     /// What the link task writes to ssh. Dropping it ends the attempt: the task kills ssh.
     pub tx: Option<mpsc::Sender<FromLocal>>,
     /// The link task, which owns ssh.
@@ -172,6 +188,7 @@ impl LinkRuntime {
             unreadable_said: false,
             next_at: None,
             last_line: None,
+            said_why: false,
             tx: None,
             child_task: None,
             seq: 0,
@@ -1110,6 +1127,22 @@ mod tests {
         assert!(
             !runtime.holds_input(),
             "a call given up on holds no more input"
+        );
+    }
+
+    #[test]
+    fn after_host_drops_the_host_a_line_starts_with() {
+        assert_eq!(after_host("devbox", "devbox: stopped"), "stopped");
+        assert_eq!(after_host("you@devbox", "devbox: stopped"), "stopped");
+        assert_eq!(after_host("you@devbox", "you@devbox: stopped"), "stopped");
+        assert_eq!(
+            after_host("devbox", "devboxes: stopped"),
+            "devboxes: stopped"
+        );
+        assert_eq!(after_host("devbox", "devbox:"), "devbox:");
+        assert_eq!(
+            after_host("devbox", "Connection closed by UNKNOWN port 65535"),
+            "Connection closed by UNKNOWN port 65535"
         );
     }
 

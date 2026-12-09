@@ -138,6 +138,30 @@ impl<'a> RenderInput<'a> {
         }
     }
 
+    /// Whether the row the Projects box or the Navigator has its cursor on belongs to a machine
+    /// whose link is not live. Enter there connects to the machine (`api::machine::connect_if_down`),
+    /// so the hint row says `connect` rather than `open`.
+    pub fn cursor_on_down_machine(&self) -> bool {
+        let workspace_machine = |w: &domux_core::ids::WorkspaceId| {
+            self.model
+                .project_of_workspace(w)
+                .and_then(|p| p.machine.as_deref())
+        };
+        let machine = match self.navigator {
+            true => match self.view.navigator_cursor.as_ref() {
+                Some(RowTarget::Workspace(w)) => workspace_machine(w),
+                Some(RowTarget::Agent(a)) => self.model.agent(a).and_then(|a| a.machine.as_deref()),
+                None => None,
+            },
+            false => self
+                .view
+                .projects_cursor
+                .as_ref()
+                .and_then(workspace_machine),
+        };
+        machine_down(self.links, machine)
+    }
+
     /// The step that dims a machine whose link is not live, over any dimming the region already
     /// has: `dim_unfocused`, or its default when that is off, so a down machine still reads as
     /// down with the unfocused dimming turned off (decision 0069).

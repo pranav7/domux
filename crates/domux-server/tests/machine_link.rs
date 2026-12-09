@@ -141,6 +141,53 @@ async fn a_machine_whose_link_fails_is_down_with_the_last_line_ssh_printed() {
     assert_eq!(info.projects, 0);
 }
 
+/// A ProxyCommand that fails prints why, and ssh then prints its sign-off. The reason is the
+/// line the machine keeps, and the sentence does not name the host twice.
+#[tokio::test]
+async fn a_failed_link_keeps_the_proxy_s_reason_over_ssh_s_sign_off() {
+    let mut local = harness().await;
+    local.links.refuse(
+        HOST,
+        &[
+            "devbox: AWS sign-in expired, run: aws sso login",
+            "Connection closed by UNKNOWN port 65535",
+        ],
+    );
+
+    let err = local
+        .api("machine.add", json!({"host": HOST}))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err.message,
+        "devbox could not be reached: AWS sign-in expired, run: aws sso login"
+    );
+    assert_eq!(
+        machine_info(&mut local).await.last_line.as_deref(),
+        Some("devbox: AWS sign-in expired, run: aws sso login")
+    );
+}
+
+/// A sign-off with nothing before it is all ssh said, so it is still the reason.
+#[tokio::test]
+async fn a_failed_link_keeps_ssh_s_sign_off_when_nothing_said_why() {
+    let mut local = harness().await;
+    local
+        .links
+        .refuse(HOST, &["Connection closed by UNKNOWN port 65535"]);
+
+    let err = local
+        .api("machine.add", json!({"host": HOST}))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err.message,
+        "devbox could not be reached: Connection closed by UNKNOWN port 65535"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_link_is_tried_again_after_two_seconds_then_four() {
     let mut local = harness().await;
