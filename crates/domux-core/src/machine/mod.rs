@@ -43,6 +43,11 @@ pub const FALLBACK_COMMAND: &str = "~/.local/bin/domux";
 /// that answers ssh's prompts can tell it from one the user started.
 pub const BACKGROUND_ENV: &str = "DOMUX_BACKGROUND_RECONNECT";
 
+/// Set to `1` in ssh's environment for an attempt the user started, so a ProxyCommand can wake a
+/// stopped machine for it. A program with no terminal of its own cannot be told apart from
+/// another app by `BACKGROUND_ENV` being unset, so this says it outright.
+pub const USER_ENV: &str = "DOMUX_USER_CONNECT";
+
 /// The longest wait between two attempts.
 pub const RETRY_CEILING: Duration = Duration::from_secs(120);
 
@@ -106,6 +111,20 @@ pub fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(2u64 << doublings).min(RETRY_CEILING)
 }
 
+/// Whether `line` is one of the lines ssh prints as a connection ends, which say that it ended
+/// and not why. A ProxyCommand that fails prints its reason first and ssh prints one of these
+/// after it, so a link keeps the line before rather than this one.
+pub fn ssh_sign_off(line: &str) -> bool {
+    const SIGN_OFFS: [&str; 5] = [
+        "Connection closed by ",
+        "Connection reset by ",
+        "Connection to ",
+        "kex_exchange_identification: ",
+        "banner exchange: ",
+    ];
+    SIGN_OFFS.iter().any(|start| line.starts_with(start))
+}
+
 /// The install line for this build, exactly as `install.sh` documents it. It runs over ssh
 /// only after the user says yes.
 pub fn install_line(version: &str) -> String {
@@ -152,6 +171,33 @@ pub fn version_mismatch(host: &str, theirs: &LinkHello) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_sign_off_is_true_for_the_lines_ssh_prints_as_a_connection_ends() {
+        for line in [
+            "Connection closed by UNKNOWN port 65535",
+            "Connection closed by 10.0.0.4 port 22",
+            "Connection reset by 10.0.0.4 port 22",
+            "Connection to devbox closed by remote host.",
+            "kex_exchange_identification: Connection closed by remote host",
+            "banner exchange: Connection to UNKNOWN port 65535: Broken pipe",
+        ] {
+            assert!(ssh_sign_off(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn ssh_sign_off_is_false_for_a_line_that_says_why() {
+        for line in [
+            "devbox: AWS sign-in expired, run: aws sso login",
+            "devbox: stopped, not starting it",
+            "ssh: connect to host devbox port 22: Connection refused",
+            "ssh: Could not resolve hostname devbox: nodename nor servname provided",
+            "Permission denied (publickey).",
+        ] {
+            assert!(!ssh_sign_off(line), "{line}");
+        }
+    }
 
     #[test]
     fn the_machine_mark_keeps_the_host_s_own_spelling() {

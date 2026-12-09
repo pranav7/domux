@@ -398,10 +398,19 @@ pub fn hint_for(input: &RenderInput) -> Vec<Piece> {
         // The Navigator adds the key that removes the project under the cursor, which the row
         // did not say until decision 0072. In the Agents box the key names no project and is
         // refused, so the row does not offer it there.
+        //
+        // On a row of a machine that is down, Enter connects to the machine while you watch
+        // (decision 0069), so the row says that instead of `open`.
         Some(RegionKind::SidebarProjects) => pieces(
             input.theme,
             &[
-                (input.keymap.list_key_for("list.activate"), "open"),
+                (
+                    input.keymap.list_key_for("list.activate"),
+                    match input.cursor_on_down_machine() {
+                        true => "connect",
+                        false => "open",
+                    },
+                ),
                 (input.keymap.list_key_for("help"), "more"),
                 (input.keymap.list_key_for("project.remove"), "remove"),
             ],
@@ -703,13 +712,23 @@ mod tests {
 
     /// The hint row drawn into `area` of a buffer the caller has already prepared.
     fn hint_into(view: &ClientView, area: Rect, buf: &mut Buffer) {
-        let model = Model::new(1);
+        hint_into_with(view, &Model::new(1), &HashMap::new(), area, buf);
+    }
+
+    /// `hint_into` over `model`, with the machines' links standing as `links` says.
+    fn hint_into_with(
+        view: &ClientView,
+        model: &Model,
+        links: &HashMap<String, domux_core::machine::LinkState>,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
         let facts = crate::facts::FactRegistry::new();
         let panes = HashMap::new();
         let keymap = Keymap::defaults();
         let agents = crate::render::agents_box::AgentsView::empty(chrono::Local::now());
         let input = RenderInput {
-            model: &model,
+            model,
             facts: &facts,
             panes: &panes,
             agents: &agents,
@@ -724,7 +743,7 @@ mod tests {
             navigator: false,
             theme: domux_core::theme::Theme::domux(),
             dim_unfocused: 0,
-            links: &std::collections::HashMap::new(),
+            links,
         };
         hint_row(&input, area, buf);
     }
@@ -761,6 +780,33 @@ mod tests {
         let mut v = view(120, 24);
         v.focus = Focus::Region(RegionKind::SidebarProjects);
         assert_eq!(row_of(&v), " ⏎ open · ? more · X remove           ");
+    }
+
+    /// Enter on a row of a machine that is down connects to it (decision 0069), so the row
+    /// says `connect` there, and `open` once the link is live.
+    #[test]
+    fn the_hint_row_says_connect_on_a_row_of_a_machine_that_is_down() {
+        use domux_core::machine::LinkState;
+        let mut model = Model::new(1);
+        let (project, workspace, _) = model.add_folder_project("/w".into()).unwrap();
+        model.project_mut(&project).unwrap().machine = Some("devbox".into());
+        let mut v = view(120, 24);
+        v.focus = Focus::Region(RegionKind::SidebarProjects);
+        v.projects_cursor = Some(workspace);
+        let row = |links: &HashMap<String, LinkState>| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 38, 1));
+            hint_into_with(&v, &model, links, Rect::new(0, 0, 38, 1), &mut buf);
+            line_of(&buf, 0)
+        };
+
+        assert_eq!(
+            row(&HashMap::new()),
+            " ⏎ connect · ? more · X remove        "
+        );
+        let down = HashMap::from([("devbox".to_string(), LinkState::Down)]);
+        assert_eq!(row(&down), " ⏎ connect · ? more · X remove        ");
+        let live = HashMap::from([("devbox".to_string(), LinkState::Live)]);
+        assert_eq!(row(&live), " ⏎ open · ? more · X remove           ");
     }
 
     /// A result displaces the keys until it clears (interface spec 12.12).

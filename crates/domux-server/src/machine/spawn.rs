@@ -3,7 +3,7 @@
 //! the link task in `machine` carries frames over it.
 
 use domux_core::machine::wire::{encode, FromMachine, LinkHello};
-use domux_core::machine::{ssh_args, BACKGROUND_ENV};
+use domux_core::machine::{ssh_args, BACKGROUND_ENV, USER_ENV};
 use domux_core::model::machine::Machine;
 use std::collections::HashMap;
 use std::io::Write;
@@ -62,15 +62,16 @@ impl SshSpawner {
         command
     }
 
-    /// The program, with `BACKGROUND_ENV` set for a background attempt and removed for any
-    /// other.
+    /// The program, with `BACKGROUND_ENV` set for a background attempt and `USER_ENV` for any
+    /// other, each removed when the other is set, so a variable left in the server's
+    /// environment never says the wrong one.
     fn ssh(&self, background: bool) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
-        if background {
-            command.env(BACKGROUND_ENV, "1");
-        } else {
-            command.env_remove(BACKGROUND_ENV);
-        }
+        let (set, removed) = match background {
+            true => (BACKGROUND_ENV, USER_ENV),
+            false => (USER_ENV, BACKGROUND_ENV),
+        };
+        command.env(set, "1").env_remove(removed);
         command
     }
 }
@@ -268,10 +269,14 @@ mod tests {
     }
 
     fn variable(command: &tokio::process::Command) -> Option<Option<String>> {
+        named(command, BACKGROUND_ENV)
+    }
+
+    fn named(command: &tokio::process::Command, name: &str) -> Option<Option<String>> {
         command
             .as_std()
             .get_envs()
-            .find(|(name, _)| *name == OsStr::new(BACKGROUND_ENV))
+            .find(|(n, _)| *n == OsStr::new(name))
             .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
@@ -294,6 +299,19 @@ mod tests {
         // reach ssh.
         let foreground = ssh.command(&machine(), false);
         assert_eq!(variable(&foreground), Some(None));
+    }
+
+    /// A ProxyCommand wakes a stopped machine on `USER_ENV`, so only an attempt the user
+    /// started sets it, and a background one removes it.
+    #[test]
+    fn the_ssh_command_sets_the_user_variable_only_for_an_attempt_the_user_started() {
+        let ssh = SshSpawner {
+            program: PathBuf::from("ssh"),
+        };
+        let foreground = ssh.command(&machine(), false);
+        assert_eq!(named(&foreground, USER_ENV), Some(Some("1".to_string())));
+        let background = ssh.command(&machine(), true);
+        assert_eq!(named(&background, USER_ENV), Some(None));
     }
 
     #[test]

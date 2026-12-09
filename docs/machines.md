@@ -163,7 +163,16 @@ minutes. A link that ends after it has been live for 30 seconds is tried again a
 ends sooner counts as a failed try. Select a row of a machine that is down, in the Navigator, the
 switcher or the agents overlay, and domux connects to it now, while you watch: what `ssh` prints
 shows in a toast, after the host. A line that already starts with the host and a colon, as a
-ProxyCommand's own lines can, is shown as it is.
+ProxyCommand's own lines can, is shown as it is. While the Navigator's cursor is on a row of a
+machine that is down, the hint row says `⏎ connect` in place of `⏎ open`.
+
+The reason a link failed is the last line `ssh` printed that says why. A line `ssh` prints as
+the connection ends, such as `Connection closed by UNKNOWN port 65535`, says only that it
+ended, so it does not take the place of the line a ProxyCommand printed before it:
+
+```
+devbox could not be reached: AWS sign-in expired, run: aws sso login
+```
 
 When the machine sends its projects in a form this build cannot read, the link stays up and the
 machine's rows stay as they were last. A toast says so, and `domux machine list` says it under
@@ -173,8 +182,11 @@ both machines.
 ### Do not wake a stopped machine
 
 When domux tries again by itself, `ssh` runs with `DOMUX_BACKGROUND_RECONNECT=1` in its
-environment. `machine add`, `machine connect` and anything else you start yourself run `ssh`
-without it. A ProxyCommand can read it to leave a stopped machine stopped until you ask for it:
+environment. `machine add`, `machine connect`, selecting a row of a machine that is down and
+anything else you start yourself run `ssh` with `DOMUX_USER_CONNECT=1` in its place. domux
+runs `ssh` with no terminal, so a ProxyCommand that wakes a machine only for a terminal can
+wake it for `DOMUX_USER_CONNECT` too. Either variable lets it leave a stopped machine stopped
+until you ask for it:
 
 ```
 Host devbox
