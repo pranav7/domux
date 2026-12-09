@@ -7,7 +7,7 @@ overlay_background = "#1e1e2e"
 top_bar_background = "#181825"
 toast_background = "#181825"
 fill = "#313244"
-machine_background = "#282839"
+machine_background = "#37384a"
 sidebar_background = "default"
 tab_row_background = "default"
 

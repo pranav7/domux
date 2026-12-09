@@ -114,7 +114,7 @@ roles! {
         TopBarBackground,
         TabRowBackground,
     ];
-    /// An unfocused box's border and flag, the new tab plus, and the toast's border.
+    /// An unfocused box's border and flag, the new tab plus, the toast's border, a machine's dashes.
     Border = "border", Line on [
         OverlayBackground,
         SidebarBackground,

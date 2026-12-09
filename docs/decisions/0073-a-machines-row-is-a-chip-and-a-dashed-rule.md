@@ -1,13 +1,16 @@
-# 0073: A machine's row is a chip and a dashed rule, and its projects move in
+# 0073: A machine's row is a chip and a dashed rule
 
 **Date:** 2026-12-09
 **Status:** Accepted. The author chose the layout from `0073-data/machine-row.html`. Changes the
 divider of decision record 0072 into the machine's row, and adds the role `machine_background`.
-The order of the sections, the globe and the host, and the dimming stay as 0072 has them.
+The order of the sections, the globe and the host, and the dimming stay as 0072 has them. The
+author then saw it in a Navigator and revised three things the same day: the chip is lighter, the
+dashes are in `border`, and the projects do not move in. The sections below give the revised
+design, and the artboard shows it.
 **Decision:** The row over a machine's projects in the Navigator and the switcher is the machine's
 row. It is left aligned: the globe, a blank, the host and a blank sit on a chip in the new ground
-`machine_background`, and a dashed rule in `Rule` runs from the chip to the edge. A blank row sits
-under it. The machine's projects, with their workspaces and agents, move in by two cells.
+`machine_background`, and a dashed rule in `Border` runs from the chip to the edge. A blank row
+sits under it. The machine's projects start in the same column as this machine's projects.
 
 ## Context
 
@@ -31,9 +34,9 @@ The layout the author chose, at 34 cells:
 
      devbox  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
-      AUDREY-APP ─────────────────────
-        main
-        └ remote-ssh-updates ◉         5
+    AUDREY-APP ───────────────────────
+      main
+      └ remote-ssh-updates ◉           5
 
 - The chip is the globe, a blank, the host and a blank. It starts in the blank cell that the box
   keeps at its left edge, so the globe stands in the first cell of a header's text, as the
@@ -41,7 +44,7 @@ The layout the author chose, at 34 cells:
   that cell.
 - The globe is in `dim_text` and the host in `soft_text`, the roles a machine's mark takes
   everywhere else. Nothing is bold.
-- A blank on no ground and then the rule follow the chip. The rule is `╌` (U+254C) in `Rule`, as
+- A blank on no ground and then the rule follow the chip. The rule is `╌` (U+254C) in `Border`, as
   many as fill the row.
 - A box too narrow for all of it drops the rule first. Then the host is shortened with `…`, then
   it goes, and the globe is the last cell to go. The chip keeps the blank after the globe while
@@ -51,27 +54,30 @@ The layout the author chose, at 34 cells:
 - A machine with no project keeps its row. After a blank row, one line in `faint_text` says
   `domux project add devbox:<path>`, in the cell where a project's header starts.
 
-## The blank row and the indent
+## The blank row and the column
 
-One blank row sits under the machine's row, and the projects of the machine move in by
-`INDENT`, two cells, as a workspace moves in under its header. The host starts in the same cell
-as the names of those projects, so the machine reads as their parent. Under the divider of 0072,
-a second project on the machine looked like a local one.
-
-The rows build to the room they have left, which is the box's width less two, and then move in,
-so every text keeps its own budget. A filter keeps the machine's row and the blank row under it
-while it keeps any row under them (`filter_rows`).
+One blank row sits under the machine's row. The projects of the machine start in the column where
+this machine's projects start, and so does the globe, so everything in the Navigator is left
+aligned and a machine's project has the whole width of the box. The first version moved those
+projects in by `INDENT`, two cells, so the host stood over their names. The author saw it in a
+Navigator and asked for everything to be left aligned. The chip, the blank row and the dashes
+part the section from the projects above it. A filter keeps the machine's row and the blank row
+under it while it keeps any row under them (`filter_rows`).
 
 ## The ground
 
-The chip needs a ground that is lighter than the sidebar and darker than the selected row.
-`machine_background` is a new role: a ground that the guards keep a step from
-`overlay_background`, as they do for `fill`. In the built-in `domux` theme it is `#282839`. In
-`terminal` it is `blend 1/18`, half of `fill`'s `blend 1/9`.
+The chip needs a ground that shows on the sidebar. `machine_background` is a new role: a ground
+that the guards keep a step from `overlay_background`, as they do for `fill`. In the built-in
+`domux` theme it is `#37384a`. In `terminal` it is `blend 1/7`, a little lighter than `fill`'s
+`blend 1/9`.
+
+The first value was half of `fill`: `#282839` and `blend 1/18`. In the author's terminal that is
+four steps of colour from the sidebar's ground, and the chip did not show.
 
 Two existing grounds do not fit:
 
-- `fill` is the selected row's ground. A chip on it looks selected.
+- `fill` is the selected row's ground, and a theme sets it for that. The chip has a role of its
+  own so that a theme can part the two.
 - `top_bar_background` is `shade 1/5` in the built-in themes, but a theme can set it to the
   sidebar's own ground, and in a screenshot the author sent the top row has the same ground as
   the sidebar. The chip would not show.
@@ -84,6 +90,10 @@ The chip sits a small step from the ground they are held on.
 The rule is dashed, not solid, so the machine's row and the project header under it do not read
 as a ladder of the same line. `╌` is a box drawing character, so every terminal that draws `─`
 draws it, and it needs no change to the protocol.
+
+It is in `border`, not in `rule`. The first version used `rule`, which is `blend 1/9` in the
+`terminal` theme, and a glyph that thin in a colour that near the ground did not show. `border`
+is `blend 3/9`. No role was added for it.
 
 ## What was not chosen
 
@@ -109,6 +119,5 @@ draws it, and it needs no change to the protocol.
   lists the role.
 - The switcher draws the same rows on `overlay_background`, so the guard keeps the chip a step
   from that ground too.
-- A machine's project has two cells less width in the Navigator.
 - `docs/decisions/0073-data/machine-row.html` is the artboard the author reviewed. Where it and
   this record disagree, the artboard shows what the author chose to see.

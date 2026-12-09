@@ -38,8 +38,8 @@ notes, and a missing or empty section stops the release. Versions follow
   the project under the cursor.
 - The Navigator and the switcher list your own projects first, then each machine's projects
   under a row that names the machine, in order of host. The row is a chip with the globe and
-  the host, left aligned, and a dashed rule runs after it. The machine's projects sit in under
-  it by two cells and no longer carry the globe and the host. A machine with no project shows
+  the host, left aligned, and a dashed rule runs after it. The machine's projects start in the
+  same column as your own and no longer carry the globe and the host. A machine with no project shows
   its row and the command that adds one. The agent numbers follow the new order. The top bar,
   `domux peek`, `domux agent list` and the agents overlay still mark a machine's project. A theme
   sets the chip's colour with the new role `machine_background`.

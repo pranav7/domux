@@ -8,7 +8,7 @@ way it does.
 
 Your own projects come first in the Navigator, by name, as they always did. After them, each
 machine has a section of its own, in order of host. The section opens with the machine's row,
-and its projects follow by name, moved in by two cells:
+and its projects follow by name, in the same column as your own:
 
 ```
 AUDREY ─────────────────────
@@ -16,16 +16,16 @@ AUDREY ─────────────────────
 
  devbox  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
-  AUDREY-APP ───────────────
-    main
-    └ claude ◉
+AUDREY-APP ─────────────────
+  main
+  └ claude ◉
 ```
 
 The globe is the Nerd Font glyph U+F0AC. Ghostty bundles the Nerd Font symbols; another terminal
 needs a font that has them, or it draws a box in that cell. The host follows in plain text, one
 step brighter than the globe, written as you gave it to `ssh`. The globe and the host sit on a chip
-with a subtle ground, left aligned with the project names above, and a dashed rule runs from the
-chip to the edge. A project under the row does not repeat the host. When the Navigator is too
+with a ground a little lighter than the selected row's, left aligned with the project names, and a
+dashed rule runs from the chip to the edge. A project under the row does not repeat the host. When the Navigator is too
 narrow for the whole row, the rule goes first, then the host is shortened, then it goes, and the
 globe goes last. A machine with no project still has its row, with the command that adds one
 under it: `domux project add devbox:<path>`. The switcher draws the same sections. A filter keeps

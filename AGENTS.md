@@ -177,14 +177,14 @@ Read them before changing any of it.
 - **The Navigator and the switcher draw a machine as a section** (`0072`, `0073`): this machine's
   projects first with no heading, then each machine in order of host. A section opens with the
   machine's row (`render::projects_box::machine_row`): the globe, a blank, the host and a blank on
-  a chip in `machine_background`, left aligned, then a dashed rule `╌` in `Rule` to the edge. A
-  blank row follows, and then the machine's projects by name, moved in by `INDENT`, with no mark
-  on their headers. A machine with no project keeps its row and, after a blank row, one keyless
-  line, `domux project add devbox:<path>`, in `faint_text`. The chip starts in the blank cell the
-  box keeps at its left edge, through `ListRow.lead`. `ListRow.machine_row` is how `filter_rows`
-  keeps the machine's row, with the blank row under it, while any row under it is kept.
-  `Model::projects_in_order` gives the same order, so the agent numbers (`0065`) follow it.
-  With no machines, every frame is what it was.
+  a chip in `machine_background`, left aligned, then a dashed rule `╌` in `Border` to the edge. A
+  blank row follows, and then the machine's projects by name, in the same column as this
+  machine's own, with no mark on their headers. A machine with no project keeps its row and,
+  after a blank row, one keyless line, `domux project add devbox:<path>`, in `faint_text`. The
+  chip starts in the blank cell the box keeps at its left edge, through `ListRow.lead`.
+  `ListRow.machine_row` is how `filter_rows` keeps the machine's row, with the blank row under it,
+  while any row under it is kept. `Model::projects_in_order` gives the same order, so the agent
+  numbers (`0065`) follow it. With no machines, every frame is what it was.
 - Everywhere else a machine's project is named on its own, it carries the mark after its name:
   the top bar, `peek` (`<globe> devbox`), `agent list` and the agents overlay, which orders by
   attention. A header too narrow for it drops the host first, then shortens the name, and drops
