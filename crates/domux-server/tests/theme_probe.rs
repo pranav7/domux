@@ -1271,11 +1271,14 @@ async fn every_role_is_drawn_where_the_role_table_says() {
         &theme,
         "a machine's row",
         |f| f.contains("devbox  ╌"),
-        &[bg(
-            "the chip under a machine's name",
-            text("\u{f0ac} devbox"),
-            MachineBackground,
-        )],
+        &[
+            bg(
+                "the chip under a machine's name",
+                text("\u{f0ac} devbox"),
+                MachineBackground,
+            ),
+            fg("the dashes of a machine's row", text("╌"), Border),
+        ],
         &mut failures,
         &mut covered,
     )

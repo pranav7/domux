@@ -466,9 +466,9 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
 
 const DEVBOX: &str = "devbox";
 
-/// The header of the machine's project, as the Navigator draws it under the machine's row, moved
-/// in two cells (decision 0073).
-const MACHINE_HEADER: &str = "  AUDREY-APP ─";
+/// The header of the machine's project, as the Navigator draws it under the machine's row, in the
+/// column where the header of a project of this machine starts (decision 0073).
+const MACHINE_HEADER: &str = "AUDREY-APP ─";
 
 /// The machine's row: the chip with the globe and the host, a blank, then the dashed rule
 /// (decision 0073).
@@ -555,10 +555,10 @@ async fn wait_for_link(h: &mut Harness, state: &str) {
 
 /// A machine's projects come after this machine's, under the machine's row: a chip in
 /// `machine_background` that holds the globe in `dim_text` and the host in `soft_text`, not bold,
-/// then a dashed rule in `Rule` to the box's edge. The globe stands where a project header's name
-/// does. The projects move in two cells, so the host starts where their names do, and a blank row
-/// parts them from the machine's row. The header drops the globe and the host, which the row says
-/// once (decision 0073).
+/// then a dashed rule in `Border` to the box's edge. The globe stands where a project header's name
+/// does, and so does the header of the machine's project, so everything is left aligned. A blank
+/// row parts the projects from the machine's row. The header drops the globe and the host, which
+/// the row says once (decision 0073).
 #[tokio::test]
 async fn a_machine_project_draws_in_under_its_machine_row_after_this_machine_s_projects() {
     let (mut local, _machine, _dir) = linked_to_devbox().await;
@@ -600,8 +600,8 @@ async fn a_machine_project_draws_in_under_its_machine_row_after_this_machine_s_p
         "this machine's workspace sits under its own header:\n{f}"
     );
     assert!(
-        row(&f, header + 1).contains("    main"),
-        "the machine's workspace sits in under its header:\n{f}"
+        row(&f, header + 1).contains("  main"),
+        "the machine's workspace sits under its header:\n{f}"
     );
 
     let buf = local.buffer(&local.client);
@@ -616,9 +616,14 @@ async fn a_machine_project_draws_in_under_its_machine_row_after_this_machine_s_p
     );
     assert_eq!(host, globe + 2, "{f}");
     assert_eq!(
-        host,
+        globe,
         col_in(&buf, header, "AUDREY-APP"),
-        "the host starts where the machine's project names start:\n{f}"
+        "the machine's project name starts where this machine's do:\n{f}"
+    );
+    assert_eq!(
+        col_in(&buf, header + 1, "main"),
+        col_in(&buf, here + 1, "main"),
+        "the machine's workspace is as far in as this machine's:\n{f}"
     );
     let chip = color(theme, Role::MachineBackground);
     for x in globe - 1..=host + 6 {
@@ -630,7 +635,7 @@ async fn a_machine_project_draws_in_under_its_machine_row_after_this_machine_s_p
         "a blank parts the chip from the rule:\n{f}"
     );
     assert_eq!(buf[(host + 8, y)].symbol(), "╌", "{f}");
-    assert_eq!(buf[(host + 8, y)].fg, color(theme, Role::Rule), "{f}");
+    assert_eq!(buf[(host + 8, y)].fg, color(theme, Role::Border), "{f}");
     assert_eq!(buf[(globe, y)].fg, color(theme, Role::DimText), "{f}");
     for x in globe..=host + 6 {
         assert!(
@@ -677,7 +682,7 @@ async fn a_machine_with_no_projects_draws_its_machine_row_and_how_to_add_one() {
     let x = col_in(&buf, add, "domux");
     assert_eq!(
         x,
-        col_in(&buf, machine_row, "devbox"),
+        col_in(&buf, machine_row, "\u{f0ac}"),
         "the line starts where a project's header would:\n{f}"
     );
     assert_eq!(

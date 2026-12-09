@@ -63,7 +63,7 @@ overlay_background = "background"
 top_bar_background = "shade 1/5"
 toast_background = "shade 1/5"
 fill = "blend 1/9"
-machine_background = "blend 1/18"
+machine_background = "blend 1/7"
 sidebar_background = "default"
 tab_row_background = "default"
 rule = "blend 1/9"
@@ -199,7 +199,7 @@ theme's. A role `terminal` does not set keeps the domux value.
 | `top_bar_background` | the top bar's row | `#181825` | `shade 1/5` |
 | `toast_background` | the toast's cells | `#181825` | `shade 1/5` |
 | `fill` | the selected row in a box | `#313244` | `blend 1/9` |
-| `machine_background` | the chip under a machine's name in the Navigator and the switcher | `#282839` | `blend 1/18` |
+| `machine_background` | the chip under a machine's name in the Navigator and the switcher | `#37384a` | `blend 1/7` |
 | `sidebar_background` | the sidebar column, its boxes and its hint row | `default` | `default` |
 | `tab_row_background` | the row the tabs take while the sidebar is shown, every cell of it from the left edge to the right | `default` | `default` |
 
@@ -214,7 +214,7 @@ column too, and the sidebar starts on the row under it (decision record 0067).
 |---|---|---|---|
 | `rule` | the rule under a project header, the `│` between tabs and the tab row's `…` | `#313244` | `blend 1/9` |
 | `separator` | ` · ` and ` › ` between words: in the tab row, the top bar's right end, the hint row, the footer, line 2 of a row, an agent row's tail and copy mode's keys | `#45475a` | `blend 2/9` |
-| `border` | an unfocused box's border and flag, the new tab `+`, and the toast's border | `#585b70` | `blend 3/9` |
+| `border` | an unfocused box's border and flag, the new tab `+`, the toast's border, and the dashes of a machine's row | `#585b70` | `blend 3/9` |
 
 In the tab row, the `│` between tabs is `rule` and the ` · ` between words is `separator`.
 

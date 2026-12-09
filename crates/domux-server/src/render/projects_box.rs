@@ -119,11 +119,10 @@ pub struct Rows {
 }
 
 /// Every row, in the order drawn: this machine's projects alphabetically (interface spec
-/// 12.15), then each machine's, in order of host, under a row that names it and with the
-/// projects moved in by `INDENT` (decisions 0072 and 0073), with `main` first inside each
-/// project and then the slots by number. `filled` is the key of
-/// the row that carries the fill, which is the cursor when focus is in the box and the current
-/// workspace otherwise (5.3).
+/// 12.15), then each machine's, in order of host, under a row that names it (decisions 0072
+/// and 0073), with `main` first inside each project and then the slots by number. `filled` is
+/// the key of the row that carries the fill, which is the cursor when focus is in the box and
+/// the current workspace otherwise (5.3).
 ///
 /// The blank rows say what belongs to what. One goes before each header, and under it only
 /// where `needs_gap_between` asks for one, so a project's one-line slots read as one block
@@ -175,12 +174,6 @@ pub fn rows(
         out.push(dim(machine_row(theme, host, extras.width)));
         // A blank row parts the machine's row from the projects it leads.
         out.push(ListRow::blank());
-        // The projects sit in under the machine's row, so the host starts in the cell their
-        // names start in. Each row builds to the room it has left and then moves in.
-        let inset = Extras {
-            width: extras.width.saturating_sub(INDENT),
-            ..extras
-        };
         let mut first = true;
         for project in projects
             .iter()
@@ -190,11 +183,7 @@ pub fn rows(
                 out.push(ListRow::blank());
             }
             first = false;
-            out.extend(
-                project_rows(theme, project, facts, filled, inset, agents)
-                    .into_iter()
-                    .map(indented_row),
-            );
+            out.extend(project_rows(theme, project, facts, filled, extras, agents));
         }
         if first {
             out.push(dim(add_line(theme, host, extras.width)));
@@ -248,7 +237,7 @@ fn project_rows(
 /// `<globe> devbox ╌╌╌╌╌╌╌╌╌`: the row over a machine's projects (decision 0073). The globe, a
 /// blank, the host and a blank sit on a chip in `machine_background`. The chip starts in the
 /// blank cell the box keeps at its left edge, so the globe stands where a project header's name
-/// does, and the dashed rule, in `Rule`, runs from it to the box's edge. The globe is in
+/// does, and the dashed rule, in `Border`, runs from it to the box's edge. The globe is in
 /// `dim_text` and the host in `soft_text`, the roles a machine's mark takes everywhere else, and
 /// nothing is bold. A box too narrow for all of it drops the rule, then shortens the host, then
 /// drops it, and the globe is the last thing to go. It is never wider than `width`.
@@ -271,7 +260,7 @@ pub(crate) fn machine_row(theme: &Theme, host: &str, width: usize) -> ListRow {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 "╌".repeat(rule),
-                Style::default().fg(color(theme, Role::Rule)),
+                Style::default().fg(color(theme, Role::Border)),
             ));
         }
     } else if mark < width {
@@ -288,10 +277,10 @@ pub(crate) fn machine_row(theme: &Theme, host: &str, width: usize) -> ListRow {
 fn add_line(theme: &Theme, host: &str, width: usize) -> ListRow {
     let text = format!("{} project add {host}:<path>", domux_core::names::BIN_NAME);
     let line = Line::from(Span::styled(
-        truncate_with_ellipsis(&text, width.saturating_sub(INDENT)),
+        truncate_with_ellipsis(&text, width),
         Style::default().fg(color(theme, Role::FaintText)),
     ));
-    ListRow::header(vec![indented(line)])
+    ListRow::header(vec![line])
 }
 
 /// `rows`, with the fill on the cursor when there is one, and otherwise on the workspace this
@@ -821,7 +810,7 @@ mod tests {
             spans[4].style.bg, None,
             "a blank parts the chip from the rule"
         );
-        assert_eq!(spans[5].style.fg, Some(color(theme, Role::Rule)));
+        assert_eq!(spans[5].style.fg, Some(color(theme, Role::Border)));
         assert_eq!(spans[5].style.bg, None);
         assert!(spans.iter().all(|s| !bold(s)));
     }
