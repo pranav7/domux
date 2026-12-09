@@ -20,11 +20,11 @@ use crossterm::event::{Event, EventStream, MouseEventKind};
 // the server writing one and this crate reading it are one string rather than two literals a
 // reword could part.
 use domux_core::proto::{
-    encode, Capabilities, ClientMsg, Decoder, Hello, ServerMsg, PROTOCOL_VERSION, SERVER_STOPPED,
-    SERVER_UPGRADING,
+    encode, Capabilities, ClientMsg, Decoder, Hello, PasteInstead, ServerMsg, PROTOCOL_VERSION,
+    SERVER_STOPPED, SERVER_UPGRADING,
 };
 use domux_core::theme::{Desktop, TerminalColors};
-use domux_term::{Mods, MouseAction, MouseButton, MouseEvent};
+use domux_term::{Key, KeyAction, Mods, MouseAction, MouseButton, MouseEvent};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, CrosstermBackend};
 use std::future::Future;
@@ -115,6 +115,11 @@ struct Session<B: Backend> {
     focused: bool,
     /// What the server was last told about the super key, or `None` before the first look.
     super_sent: Option<bool>,
+    /// Whether the server said a ctrl+v from here would reach an agent on a machine, with
+    /// `TakesImages`. Only then is the clipboard read for an image (decision 0074).
+    takes_images: bool,
+    /// Reads the images of a paste. A field for the reason `copy` is one.
+    read_images: clipboard::ReadImagesFn,
 }
 
 impl<B: Backend> Session<B>
@@ -179,7 +184,11 @@ where
                 event = events.next() => {
                     match event {
                         Some(Ok(event)) => {
-                            if let Some(msg) = self.on_event(event) {
+                            let msg = match self.image_source(&event) {
+                                Some((source, instead)) => Some(self.paste_images(source, instead).await),
+                                None => self.on_event(event),
+                            };
+                            if let Some(msg) = msg {
                                 // The socket is healthy, so `ConnectionLost` would be a lie and
                                 // ending the session over one oversized input would be
                                 // disproportionate. Drop the input that could not be framed
@@ -305,6 +314,7 @@ where
             }
             // The poll stops. The last read stays, so following again sends only a difference.
             ServerMsg::FollowColors(false) => self.following = false,
+            ServerMsg::TakesImages(takes) => self.takes_images = takes,
         }
         Ok(None)
     }
@@ -374,6 +384,55 @@ where
         }
         self.super_sent = Some(held);
         Some(ClientMsg::SuperHeld(held))
+    }
+
+    /// Where the images of a paste would come from, when `event` is one and the focused pane
+    /// takes images: ctrl+v and an empty paste read the clipboard, and a paste of image paths
+    /// reads those files. With it, the message the event is without images (decision 0074).
+    fn image_source(&self, event: &Event) -> Option<(clipboard::ImageSource, PasteInstead)> {
+        if !self.takes_images {
+            return None;
+        }
+        match event {
+            Event::Key(key) => {
+                let key = input::to_key_event(key)?;
+                let ctrl_v = key.key == Key::Char('v')
+                    && key.mods == Mods::CTRL
+                    && key.action == KeyAction::Press;
+                ctrl_v.then_some((clipboard::ImageSource::Clipboard, PasteInstead::Key(key)))
+            }
+            Event::Paste(text) if text.is_empty() => Some((
+                clipboard::ImageSource::Clipboard,
+                PasteInstead::Paste(String::new()),
+            )),
+            Event::Paste(text) => domux_core::image::dropped_paths(text).map(|paths| {
+                (
+                    clipboard::ImageSource::Files(paths),
+                    PasteInstead::Paste(text.clone()),
+                )
+            }),
+            _ => None,
+        }
+    }
+
+    /// The message for a paste that may hold images: the images when there are any, the message
+    /// without them when there are none, and a line for the hint row when they cannot be sent.
+    /// The read runs off the loop's thread, and the loop waits for it, so a key typed after the
+    /// paste still arrives after it.
+    async fn paste_images(
+        &mut self,
+        source: clipboard::ImageSource,
+        instead: PasteInstead,
+    ) -> ClientMsg {
+        let read = self.read_images;
+        let read = tokio::task::spawn_blocking(move || read(&source))
+            .await
+            .unwrap_or_else(|e| Err(format!("could not read the clipboard: {e}")));
+        match read {
+            Ok(images) if !images.is_empty() => ClientMsg::PasteImages { images, instead },
+            Ok(_) => instead.into(),
+            Err(reason) => ClientMsg::Notice(reason),
+        }
     }
 
     /// The message one terminal event becomes, or `None` for an event with nothing to say.
@@ -644,6 +703,8 @@ pub async fn attach(socket: &Path) -> anyhow::Result<AttachOutcome> {
         super_check: Some(super_check),
         focused: true,
         super_sent: None,
+        takes_images: false,
+        read_images: clipboard::read_images,
     };
     let mut events = EventStream::new();
     let stop = async move {
@@ -716,6 +777,23 @@ mod tests {
         follow: Option<omarchy::Follow>,
         check: Option<super_key::Check>,
     ) -> (Events, DuplexStream, Ran) {
+        running_reading(cols, rows, copy, stop, follow, check, no_images)
+    }
+
+    fn no_images(_: &clipboard::ImageSource) -> Result<Vec<domux_core::image::Image>, String> {
+        Ok(Vec::new())
+    }
+
+    /// The same, with the reader of a paste's images in the test's hands.
+    fn running_reading(
+        cols: u16,
+        rows: u16,
+        copy: CopyFn,
+        stop: impl Future<Output = Stop> + Send + 'static,
+        follow: Option<omarchy::Follow>,
+        check: Option<super_key::Check>,
+        read_images: clipboard::ReadImagesFn,
+    ) -> (Events, DuplexStream, Ran) {
         let (client, server) = tokio::io::duplex(1024 * 1024);
         let (mut reader, mut writer) = tokio::io::split(client);
         let (events_tx, mut events_rx) = unbounded();
@@ -732,6 +810,8 @@ mod tests {
             super_check: check.map(|c| tokio::spawn(async move { c })),
             focused: true,
             super_sent: None,
+            takes_images: false,
+            read_images,
         };
         let task = tokio::spawn(async move {
             let outcome = session
@@ -971,6 +1051,155 @@ mod tests {
                 },
                 count: 1,
             },
+        )
+        .await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nred";
+
+    fn ctrl_v() -> Event {
+        Event::Key(CtKey {
+            code: KeyCode::Char('v'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })
+    }
+
+    fn ctrl_v_key() -> KeyEvent {
+        KeyEvent {
+            key: Key::Char('v'),
+            mods: Mods::CTRL,
+            action: domux_term::KeyAction::Press,
+        }
+    }
+
+    fn png() -> domux_core::image::Image {
+        domux_core::image::Image::from_bytes(PNG.to_vec()).unwrap()
+    }
+
+    /// A clipboard that holds an image, and a disk where only `/tmp/a b.png` is one.
+    fn an_image(source: &clipboard::ImageSource) -> Result<Vec<domux_core::image::Image>, String> {
+        match source {
+            clipboard::ImageSource::Clipboard => Ok(vec![png()]),
+            clipboard::ImageSource::Files(paths) if paths == &["/tmp/a b.png".to_string()] => {
+                Ok(vec![png()])
+            }
+            clipboard::ImageSource::Files(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn too_large(_: &clipboard::ImageSource) -> Result<Vec<domux_core::image::Image>, String> {
+        Err("the image is larger than 32 MiB, so it was not pasted".into())
+    }
+
+    fn reading(read: clipboard::ReadImagesFn) -> (Events, DuplexStream, Ran) {
+        running_reading(
+            40,
+            10,
+            clipboard_fails,
+            std::future::pending::<Stop>(),
+            None,
+            None,
+            read,
+        )
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_sends_the_clipboard_image_while_the_pane_takes_images() {
+        let (events, mut server, task) = reading(an_image);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        events.unbounded_send(Ok(ctrl_v())).unwrap();
+        expect_frame(
+            &mut server,
+            &ClientMsg::PasteImages {
+                images: vec![png()],
+                instead: PasteInstead::Key(ctrl_v_key()),
+            },
+        )
+        .await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_is_only_a_key_while_the_pane_does_not_take_images() {
+        let (events, mut server, task) = reading(an_image);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        send_and_settle(&mut server, &ServerMsg::TakesImages(false)).await;
+        events.unbounded_send(Ok(ctrl_v())).unwrap();
+        expect_frame(&mut server, &ClientMsg::Key(ctrl_v_key())).await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_with_no_image_on_the_clipboard_is_the_key() {
+        let (events, mut server, task) = reading(no_images);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        events.unbounded_send(Ok(ctrl_v())).unwrap();
+        expect_frame(&mut server, &ClientMsg::Key(ctrl_v_key())).await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    /// Cmd+v with only an image on the clipboard reaches the client as an empty paste.
+    #[tokio::test]
+    async fn an_empty_paste_sends_the_clipboard_image_while_the_pane_takes_images() {
+        let (events, mut server, task) = reading(an_image);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        events
+            .unbounded_send(Ok(Event::Paste(String::new())))
+            .unwrap();
+        expect_frame(
+            &mut server,
+            &ClientMsg::PasteImages {
+                images: vec![png()],
+                instead: PasteInstead::Paste(String::new()),
+            },
+        )
+        .await;
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pasted_image_path_sends_the_file_and_other_text_is_a_paste() {
+        let (events, mut server, task) = reading(an_image);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        let dropped = "/tmp/a\\ b.png".to_string();
+        events
+            .unbounded_send(Ok(Event::Paste(dropped.clone())))
+            .unwrap();
+        expect_frame(
+            &mut server,
+            &ClientMsg::PasteImages {
+                images: vec![png()],
+                instead: PasteInstead::Paste(dropped),
+            },
+        )
+        .await;
+        // A path that is no image file here, and plain text, are pasted as they are.
+        for text in ["/tmp/elsewhere.png", "hello"] {
+            events
+                .unbounded_send(Ok(Event::Paste(text.into())))
+                .unwrap();
+            expect_frame(&mut server, &ClientMsg::Paste(text.into())).await;
+        }
+        drop(server);
+        task.await.unwrap().0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_sent_says_why_on_the_hint_row() {
+        let (events, mut server, task) = reading(too_large);
+        send_and_settle(&mut server, &ServerMsg::TakesImages(true)).await;
+        events.unbounded_send(Ok(ctrl_v())).unwrap();
+        expect_frame(
+            &mut server,
+            &ClientMsg::Notice("the image is larger than 32 MiB, so it was not pasted".into()),
         )
         .await;
         drop(server);

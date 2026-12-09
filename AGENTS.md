@@ -199,6 +199,11 @@ Read them before changing any of it.
   machine expands `~` and `~/...` against `CoreDeps.home`, the home of the user its server
   runs as; `~name` and a relative path are still refused (`api::project::full_path`). A `~`
   path needs the capability `project.add.home`; a full path goes to a 0.1.4 machine as it is.
+- **An image pasted into an agent on a machine is uploaded** (`0074`). The client reads the local
+  clipboard only while the server's `TakesImages` says a ctrl+v would reach a pane holding an
+  agent on a machine, and only on ctrl+v, an empty paste (cmd+v) or a paste of image paths. The
+  machine saves the images under `pasted/` and pastes their paths (`pasted::save`). Every other
+  ctrl+v is the key, and a machine without `pane.paste_images` is refused through `Links::lacks`.
 - `machine add` is the only thing that installs on a machine, and only after a yes. Never run it
   against the author's machines without the author saying so, and never run
   `scripts/dev/machine-check.sh` with a host other than `localhost` without the same.

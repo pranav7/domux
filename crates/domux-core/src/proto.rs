@@ -1,6 +1,7 @@
 //! The attach protocol. Task 9 fills this file; the Model needs `Capabilities` first.
 
 use crate::ids::ClientId;
+use crate::image::Image;
 use crate::theme::{Desktop, TerminalColors};
 use domux_term::{CursorShape, KeyEvent, MouseEvent};
 use schemars::JsonSchema;
@@ -24,8 +25,9 @@ pub struct Capabilities {
 /// 3 added `ClientMsg::Mouse` (decision 0014). 4 carries the terminal's palette and the
 /// desktop in the hello, and adds `ClientMsg::Colors` and `ServerMsg::FollowColors` (decision
 /// 0042). 5 adds `ClientMsg::SuperHeld` (decision 0065), 6 `ClientMsg::Notice` (decision
-/// 0066), and 7 `ServerMsg::ClipboardFromPane` (decision 0070).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// 0066), 7 `ServerMsg::ClipboardFromPane` (decision 0070), and 8 `ClientMsg::PasteImages` and
+/// `ServerMsg::TakesImages` (decision 0074).
+pub const PROTOCOL_VERSION: u32 = 8;
 /// A frame larger than this is a bug or an attack, never a screen. The value is also what
 /// keeps the two protocols on one socket apart: see `is_control_api_first_byte`.
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
@@ -121,6 +123,31 @@ pub enum ClientMsg {
     /// terminal that keeps cmd and a number for itself. It stands until the reader's next key,
     /// like a clipboard failure, and is not the reader's activity (decision 0066).
     Notice(String),
+    /// Images for the focused pane, read from the local clipboard on the reader's ctrl+v or
+    /// from the files they dragged onto the terminal, sent only while the server says the pane
+    /// takes them (`ServerMsg::TakesImages`). `instead` is what the client would have sent
+    /// without them, and the server handles it as that message when the pane no longer takes
+    /// images (decision 0074).
+    PasteImages {
+        images: Vec<Image>,
+        instead: PasteInstead,
+    },
+}
+
+/// The message a `ClientMsg::PasteImages` stands in for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasteInstead {
+    Key(KeyEvent),
+    Paste(String),
+}
+
+impl From<PasteInstead> for ClientMsg {
+    fn from(instead: PasteInstead) -> ClientMsg {
+        match instead {
+            PasteInstead::Key(key) => ClientMsg::Key(key),
+            PasteInstead::Paste(text) => ClientMsg::Paste(text),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +210,10 @@ pub enum ServerMsg {
     /// Whether this client's theme reads the terminal, so whether to follow a desktop theme
     /// change. Sent after `Welcome`, and after a config reload that changes it.
     FollowColors(bool),
+    /// Whether a ctrl+v from this client would reach an agent on a machine, so whether the
+    /// client reads the local clipboard for an image on that key, and the files a dragged path
+    /// names. Sent when it changes; a client starts out with `false` (decision 0074).
+    TakesImages(bool),
 }
 
 /// The reason the server sends when the whole server is going away, rather than one view. Both

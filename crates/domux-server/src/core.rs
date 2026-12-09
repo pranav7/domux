@@ -1882,6 +1882,15 @@ impl Core {
                     }
                 }
             }
+            ClientMsg::PasteImages { images, instead } => match self.image_target(&client) {
+                Some((pane, host)) => {
+                    self.clear_action_hint(&client);
+                    self.paste_images(&pane, &host, images);
+                }
+                // The focus moved off the agent before the images arrived: the message is
+                // what the client would have sent without them.
+                None => self.client_input(client, instead.into()),
+            },
             ClientMsg::Detach => self.detach(&client, Some("detached")),
             ClientMsg::ClipboardFailed(reason) => {
                 if let Some(conn) = self.clients.get_mut(&client) {
@@ -1912,7 +1921,7 @@ impl Core {
         let on_a_pane = |hit: Option<render::Hit>| matches!(hit, Some(render::Hit::Pane { .. }));
         let bound = match msg {
             ClientMsg::Key(key) => crate::input::bound_for_pane(self, client, key),
-            ClientMsg::Paste(_) => true,
+            ClientMsg::Paste(_) | ClientMsg::PasteImages { .. } => true,
             ClientMsg::Scroll { column, row, .. } => on_a_pane(self.hit_at(client, *column, *row)),
             ClientMsg::Mouse { event, .. } => {
                 // A drag or a release belongs to the pane its press went to.
@@ -1973,6 +1982,86 @@ impl Core {
         };
         rt.write(bytes);
         self.note_input();
+    }
+
+    /// The pane a ctrl+v from `client` would reach, and its machine, when that pane holds an
+    /// agent on a machine: the one place an image paste goes over the link (decision 0074). A
+    /// pane of this machine needs nothing, since its agent reads the clipboard itself.
+    pub(crate) fn image_target(&self, client: &ClientId) -> Option<(PaneId, String)> {
+        let ctrl_v = domux_term::KeyEvent {
+            key: domux_term::Key::Char('v'),
+            mods: domux_term::Mods::CTRL,
+            action: domux_term::KeyAction::Press,
+        };
+        if !crate::input::bound_for_pane(self, client, &ctrl_v) {
+            return None;
+        }
+        let pane = self.focused_pane(client)?;
+        let host = self.model.machine_of_pane(&pane)?.to_string();
+        self.model.agent_on_pane(&pane)?;
+        Some((pane, host))
+    }
+
+    /// Sends pasted images to the machine that holds `pane`, which saves them and pastes their
+    /// paths (decision 0074). A machine whose link is down, or whose build cannot read them, is
+    /// said in a toast.
+    fn paste_images(&mut self, pane: &PaneId, host: &str, images: Vec<domux_core::image::Image>) {
+        if self.refuses_machine_input(pane) {
+            return;
+        }
+        let failure = match self.links.lacks(
+            host,
+            domux_core::machine::wire::PASTE_IMAGES,
+            "paste an image",
+        ) {
+            Some(refusal) => Some(refusal.message),
+            None => {
+                let (Some(theirs), Some(runtime)) = (
+                    self.model.machine_id(host, pane.as_str()),
+                    self.links.runtimes.get(host),
+                ) else {
+                    return;
+                };
+                let sent = runtime.tx.as_ref().is_some_and(|tx| {
+                    tx.try_send(FromLocal::PasteImages {
+                        pane: theirs,
+                        images,
+                    })
+                    .is_ok()
+                });
+                (!sent).then(|| format!("the link to {host} is busy; paste again"))
+            }
+        };
+        match failure {
+            Some(text) => {
+                self.toast = Some(crate::toast::Toast::new(text, self.deps.clock.now()));
+                self.view_dirty = true;
+            }
+            None => {
+                self.note_input();
+                self.seen_by_input(pane);
+            }
+        }
+    }
+
+    /// Saves images pasted into `pane` from another machine and pastes their paths into it, as
+    /// a terminal pastes a dragged file (decision 0074).
+    pub(crate) fn paste_images_here(&mut self, pane: &PaneId, images: &[domux_core::image::Image]) {
+        let dir = domux_core::paths::pasted_dir_under(&self.state_dir);
+        let paths = match crate::pasted::save(&dir, images, self.deps.clock.now()) {
+            Ok(paths) => paths,
+            Err(err) => {
+                tracing::warn!(%err, dir = %dir.display(), "a pasted image could not be saved");
+                return;
+            }
+        };
+        let Some(p) = self.panes.get_mut(pane) else {
+            return;
+        };
+        let mut out = Vec::new();
+        p.emulator
+            .encode_paste(&crate::pasted::paste_text(&paths), &mut out);
+        self.type_into(pane, &out);
     }
 
     /// Records that input from a person reached a pane now, for `server.info`.
@@ -3740,9 +3829,11 @@ impl Core {
         let links = self.links.states();
         let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         for view in self.model.clients.clone() {
+            let takes_images = self.image_target(&view.id).is_some();
             let Some(conn) = self.clients.get_mut(&view.id) else {
                 continue;
             };
+            conn.send_takes_images(takes_images);
             // Each client's own theme, painted from the chosen one against that client's
             // terminal colours and desktop.
             let theme = match &self.theme {

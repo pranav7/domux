@@ -16,6 +16,7 @@ pub mod machine;
 pub mod migrate;
 pub mod mouse;
 pub mod pane;
+pub mod pasted;
 pub mod persist;
 pub mod process;
 pub mod render;
