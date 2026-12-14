@@ -83,13 +83,18 @@ The other commands:
 - `domux machine remove devbox` forgets the machine and takes its projects out of your Navigator.
   Nothing on the machine changes.
 
-`N` in the Navigator gives the project under the cursor a name, in the same name box `n` opens
+`R` in the Navigator gives the project under the cursor a name, in the same name box `r` opens
 for a workspace, and `domux project rename <project> <name>` does the same from a shell. A
 machine's project is renamed on the machine, so both machines show the new name, and it stays
 after a reconnect. An empty name gives the project back the name of its folder. A name that reads
 as a project id, such as `pr_3f2a`, is refused, because the id would find another project first.
 A machine that runs domux 0.1.4 cannot rename a project, and domux says so, with the version to
 install there.
+
+`domux workspace worktree <path>` on a machine's workspace runs on that machine, whose git lists
+the worktree. A machine that runs domux 0.1.5 or older cannot take on a worktree, and domux says
+so, with the version to install there. A local domux that is older than a machine drops that
+machine's projects that hold an `untitled` workspace until it is upgraded too.
 
 ### Add a project on a machine
 
