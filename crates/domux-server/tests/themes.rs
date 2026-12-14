@@ -291,8 +291,8 @@ async fn kind_colours_keep_their_domux_values_on_ristretto_under_the_terminal_th
     let pane = h.focused_pane(c.clone());
     h.report(pane, AgentKind::Claude, CLAUDE_STARTS).await;
     let (f, buf) = switcher_on(&mut h, &c, RISTRETTO_OVERLAY).await;
-    let (x, y) = find(&buf, "└ claude");
-    assert_eq!(buf[(x + 2, y)].fg, hex(0xde7356), "the claude row:\n{f}");
+    let (x, y) = find(&buf, "└ ■ claude");
+    assert_eq!(buf[(x + 4, y)].fg, hex(0xde7356), "the claude row:\n{f}");
 }
 
 #[tokio::test]
@@ -304,8 +304,8 @@ async fn a_codex_row_is_drawn_darker_on_catppuccin_latte_under_the_terminal_them
     let pane = h.focused_pane(c.clone());
     h.report(pane, AgentKind::Codex, CODEX_STARTS).await;
     let (f, buf) = switcher_on(&mut h, &c, "bg=#eff1f5").await;
-    let (x, y) = find(&buf, "└ codex");
-    assert_eq!(buf[(x + 2, y)].fg, hex(0x6b8cc2), "the codex row:\n{f}");
+    let (x, y) = find(&buf, "└ ■ codex");
+    assert_eq!(buf[(x + 4, y)].fg, hex(0x6b8cc2), "the codex row:\n{f}");
 }
 
 #[tokio::test]

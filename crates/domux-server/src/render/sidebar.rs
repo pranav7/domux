@@ -1306,6 +1306,9 @@ mod tests {
             branch: None,
             pr: None,
             number: None,
+            pane: None,
+            tab: None,
+            mark: None,
         });
         view
     }

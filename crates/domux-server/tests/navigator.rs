@@ -91,12 +91,12 @@ async fn an_agent_is_a_row_under_the_workspace_it_runs_in() {
     one_agent(&mut h).await;
     let f = h.frame(h.client.clone()).await;
     let main = row_with(&f, "  main");
-    let agent = row_with(&f, "└ claude");
+    let agent = row_with(&f, "└ ■ claude");
     assert_eq!(agent, main + 1, "directly under its workspace:\n{f}");
     let line = row(&f, agent);
     assert!(
-        line.starts_with("|│   └ claude "),
-        "two cells of workspace indent, then the arrow, then the label: {line:?}"
+        line.starts_with("|│   └ ■ claude "),
+        "two cells of workspace indent, then the arrow, the pane mark, then the label: {line:?}"
     );
     assert!(
         !line.contains("proj"),
@@ -111,7 +111,7 @@ async fn only_a_waiting_row_draws_a_dot_and_it_follows_the_name() {
     let pane = one_agent(&mut h).await;
     let f = h.frame(h.client.clone()).await;
     assert!(
-        !row(&f, row_with(&f, "└ claude")).contains('◉'),
+        !row(&f, row_with(&f, "└ ■ claude")).contains('◉'),
         "a working row says so with its glyph and its word:\n{f}"
     );
 
@@ -119,9 +119,9 @@ async fn only_a_waiting_row_draws_a_dot_and_it_follows_the_name() {
     let f = h
         .wait_for(h.client.clone(), |f| f.contains("claude ◉"), WAIT)
         .await;
-    let line = row(&f, row_with(&f, "└ claude"));
+    let line = row(&f, row_with(&f, "└ ■ claude"));
     assert!(
-        line.contains("└ claude ◉"),
+        line.contains("└ ■ claude ◉"),
         "the dot is one cell after the label, in the working word's slot: {line:?}"
     );
 
@@ -130,15 +130,15 @@ async fn only_a_waiting_row_draws_a_dot_and_it_follows_the_name() {
         .wait_for(h.client.clone(), |f| !f.contains("claude ◉"), WAIT)
         .await;
     assert!(
-        f.contains("└ claude"),
+        f.contains("└ ■ claude"),
         "an idle row is still there and says nothing:\n{f}"
     );
 }
 
-/// The colour of the dot on the row holding `└ claude`, or a panic naming the frame.
+/// The colour of the dot on the row holding `└ ■ claude`, or a panic naming the frame.
 fn dot_color(h: &Harness, f: &str) -> Color {
     let buf = h.buffer(&h.client);
-    let y = row_with(f, "└ claude") as u16;
+    let y = row_with(f, "└ ■ claude") as u16;
     let x = (0..buf.area.width)
         .find(|x| buf[(*x, y)].symbol() == "◉")
         .unwrap_or_else(|| panic!("no dot on the agent row:\n{f}"));
@@ -185,7 +185,7 @@ async fn a_session_that_ends_takes_its_row_out_of_the_list() {
     let pane = one_agent(&mut h).await;
     h.report(pane, AgentKind::Claude, ENDS).await;
     let f = h
-        .wait_for(h.client.clone(), |f| !f.contains("└ claude"), WAIT)
+        .wait_for(h.client.clone(), |f| !f.contains("└ ■ claude"), WAIT)
         .await;
     assert!(f.contains("  main"), "the workspace stays:\n{f}");
     assert!(h.agents().await.is_empty(), "and the record is gone");
@@ -243,7 +243,7 @@ async fn a_click_on_an_agent_row_opens_the_agents_pane() {
         "the new tab has its own pane"
     );
 
-    let at = row_with(&f, "└ claude") as u16;
+    let at = row_with(&f, "└ ■ claude") as u16;
     h.mouse(h.client.clone(), MouseAction::Press, 5, at, 1)
         .await;
     h.mouse(h.client.clone(), MouseAction::Release, 5, at, 1)
@@ -267,7 +267,7 @@ async fn the_navigator_numbers_an_agent_and_that_number_opens_it() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
     let pane = one_agent(&mut h).await;
     let f = h.frame(h.client.clone()).await;
-    let at = row_with(&f, "└ claude");
+    let at = row_with(&f, "└ ■ claude");
     let line: Vec<char> = row(&f, at).chars().collect();
     // `|`, then the border, the pad and 34 cells of row: the number is the row's last cell.
     assert_eq!(
@@ -329,7 +329,7 @@ async fn agent_numbers_show_only_while_the_super_key_is_held() {
     h.report(pane, AgentKind::Claude, STOPS).await;
     h.super_held(h.client.clone(), false).await;
     let f = h.frame(h.client.clone()).await;
-    let at = row_with(&f, "└ claude");
+    let at = row_with(&f, "└ ■ claude");
     let up: Vec<char> = row(&f, at).chars().collect();
     assert_eq!(up[1 + 35], ' ', "no number while the key is up:\n{f}");
 
@@ -459,7 +459,7 @@ async fn the_switcher_adds_the_tab_and_the_recap_the_sidebar_has_no_room_for() {
         )
         .await;
     assert!(
-        f.contains("└ claude"),
+        f.contains("└ ■ claude"),
         "the recap is a line of the agent's own row:\n{f}"
     );
 }
@@ -781,11 +781,11 @@ async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
         .await;
     let client = client_with_colours(&mut local).await;
     let before = local
-        .wait_for(client.clone(), |f| f.contains("└ claude"), WAIT)
+        .wait_for(client.clone(), |f| f.contains("└ ■ claude"), WAIT)
         .await;
     let header = row_with(&before, MACHINE_HEADER);
     let machine_row = row_with(&before, MACHINE_ROW);
-    let agent = row_with(&before, "└ claude");
+    let agent = row_with(&before, "└ ■ claude");
     let here = row_with(&before, "PROJ ─");
     let live = local.buffer(&client);
     assert_eq!(
@@ -804,7 +804,7 @@ async fn a_machine_that_is_down_draws_its_rows_dimmed_where_they_were() {
 
     assert_eq!(row_with(&after, MACHINE_HEADER), header, "{after}");
     assert_eq!(row_with(&after, MACHINE_ROW), machine_row, "{after}");
-    assert_eq!(row_with(&after, "└ claude"), agent, "{after}");
+    assert_eq!(row_with(&after, "└ ■ claude"), agent, "{after}");
     assert_eq!(row_with(&after, "PROJ ─"), here, "{after}");
     let down = local.buffer(&client);
     let ground = RISTRETTO.bg.unwrap();
@@ -859,10 +859,10 @@ async fn a_machine_agent_draws_under_its_workspace_in_the_navigator() {
 
     local.api("sidebar.show", json!({})).await.unwrap();
     let f = local
-        .wait_for(local.client.clone(), |f| f.contains("└ claude"), WAIT)
+        .wait_for(local.client.clone(), |f| f.contains("└ ■ claude"), WAIT)
         .await;
     let header = row_with(&f, MACHINE_HEADER);
-    let agent = row_with(&f, "└ claude");
+    let agent = row_with(&f, "└ ■ claude");
     assert_eq!(agent, header + 2, "under the machine's main:\n{f}");
     assert!(row(&f, agent - 1).contains("  main"), "{f}");
     assert!(

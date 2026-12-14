@@ -141,6 +141,39 @@ impl PaneContent {
     }
 }
 
+/// Where a pane sits in its tab, as an agent row draws it in one cell (decision record 0076).
+/// The filled part of the square is the pane itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneMark {
+    /// The tab's only pane.
+    Whole,
+    /// The first of two panes side by side.
+    Left,
+    /// The second of two panes side by side.
+    Right,
+    /// The first of two panes one above the other.
+    Top,
+    /// The second of two panes one above the other.
+    Bottom,
+    /// One of three panes or more. One cell cannot draw an L shape, so every pane of such a
+    /// tab draws the same mark.
+    OneOfMany,
+}
+
+impl PaneMark {
+    /// The mark's one cell.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            PaneMark::Whole => "■",
+            PaneMark::Left => "◧",
+            PaneMark::Right => "◨",
+            PaneMark::Top => "⬒",
+            PaneMark::Bottom => "⬓",
+            PaneMark::OneOfMany => "◫",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "node", rename_all = "snake_case")]
 pub enum LayoutNode {
@@ -200,6 +233,33 @@ impl LayoutNode {
 
     pub fn contains(&self, id: &PaneId) -> bool {
         self.pane(id).is_some()
+    }
+
+    /// Where `id` sits in this layout, or `None` when the layout does not hold it. The layout
+    /// and not the zoom: a zoomed pane keeps the mark of its place (decision record 0076).
+    pub fn mark_of(&self, id: &PaneId) -> Option<PaneMark> {
+        if !self.contains(id) {
+            return None;
+        }
+        match self {
+            LayoutNode::Leaf(_) => Some(PaneMark::Whole),
+            LayoutNode::Split {
+                dir, first, second, ..
+            } if matches!(
+                (&**first, &**second),
+                (LayoutNode::Leaf(_), LayoutNode::Leaf(_))
+            ) =>
+            {
+                let is_first = first.contains(id);
+                Some(match (dir, is_first) {
+                    (SplitDir::Right, true) => PaneMark::Left,
+                    (SplitDir::Right, false) => PaneMark::Right,
+                    (SplitDir::Down, true) => PaneMark::Top,
+                    (SplitDir::Down, false) => PaneMark::Bottom,
+                })
+            }
+            LayoutNode::Split { .. } => Some(PaneMark::OneOfMany),
+        }
     }
 
     /// Replaces the leaf `target` with a split holding `target` and `new` at ratio 0.5.
@@ -538,6 +598,78 @@ mod tests {
             pid: None,
             copy_mode: false,
             holds_keys: false,
+        }
+    }
+
+    fn split(dir: SplitDir, first: LayoutNode, second: LayoutNode) -> LayoutNode {
+        LayoutNode::Split {
+            dir,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn leaf(id: &str) -> LayoutNode {
+        LayoutNode::leaf(pane(id))
+    }
+
+    fn mark(tree: &LayoutNode, id: &str) -> Option<PaneMark> {
+        tree.mark_of(&PaneId(id.to_string()))
+    }
+
+    #[test]
+    fn pane_mark_is_whole_for_a_tab_of_one_pane() {
+        assert_eq!(mark(&leaf("p_0001"), "p_0001"), Some(PaneMark::Whole));
+    }
+
+    #[test]
+    fn pane_mark_is_left_and_right_for_a_tab_split_side_by_side() {
+        let tree = split(SplitDir::Right, leaf("p_0001"), leaf("p_0002"));
+        assert_eq!(mark(&tree, "p_0001"), Some(PaneMark::Left));
+        assert_eq!(mark(&tree, "p_0002"), Some(PaneMark::Right));
+    }
+
+    #[test]
+    fn pane_mark_is_top_and_bottom_for_a_tab_split_one_above_the_other() {
+        let tree = split(SplitDir::Down, leaf("p_0001"), leaf("p_0002"));
+        assert_eq!(mark(&tree, "p_0001"), Some(PaneMark::Top));
+        assert_eq!(mark(&tree, "p_0002"), Some(PaneMark::Bottom));
+    }
+
+    #[test]
+    fn pane_mark_is_one_of_many_for_every_pane_of_three_or_more() {
+        let tree = split(
+            SplitDir::Right,
+            leaf("p_0001"),
+            split(SplitDir::Down, leaf("p_0002"), leaf("p_0003")),
+        );
+        for id in ["p_0001", "p_0002", "p_0003"] {
+            assert_eq!(mark(&tree, id), Some(PaneMark::OneOfMany), "{id}");
+        }
+    }
+
+    #[test]
+    fn pane_mark_is_absent_for_a_pane_the_layout_does_not_hold() {
+        let tree = split(SplitDir::Right, leaf("p_0001"), leaf("p_0002"));
+        assert_eq!(mark(&tree, "p_0009"), None);
+        assert_eq!(mark(&leaf("p_0001"), "p_0009"), None);
+    }
+
+    #[test]
+    fn pane_mark_glyphs_are_one_cell_each_and_all_different() {
+        let all = [
+            PaneMark::Whole,
+            PaneMark::Left,
+            PaneMark::Right,
+            PaneMark::Top,
+            PaneMark::Bottom,
+            PaneMark::OneOfMany,
+        ];
+        let glyphs: Vec<&str> = all.iter().map(|m| m.glyph()).collect();
+        assert_eq!(glyphs, vec!["■", "◧", "◨", "⬒", "⬓", "◫"]);
+        for g in &glyphs {
+            assert_eq!(crate::text::display_width(g), 1, "{g}");
         }
     }
 
