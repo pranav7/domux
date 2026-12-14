@@ -29,10 +29,19 @@ pub const PROJECT_ADD_HOME: &str = "project.add.home";
 /// their paths into the pane (decision 0074).
 pub const PASTE_IMAGES: &str = "pane.paste_images";
 
+/// A machine that names this runs `workspace.worktree`: a workspace takes on a worktree of its
+/// project (decision 0077).
+pub const WORKSPACE_WORKTREE: &str = "workspace.worktree";
+
 /// What this build can do beyond `LINK_VERSION`, named in the hello. A call that needs one is
 /// refused before it is sent to a machine whose hello did not name it, so a capability is
 /// listed here only once this build does what it names.
-pub const LINK_CAPABILITIES: &[&str] = &[PROJECT_RENAME, PROJECT_ADD_HOME, PASTE_IMAGES];
+pub const LINK_CAPABILITIES: &[&str] = &[
+    PROJECT_RENAME,
+    PROJECT_ADD_HOME,
+    PASTE_IMAGES,
+    WORKSPACE_WORKTREE,
+];
 
 pub const MAX_LINK_FRAME: u32 = 64 * 1024 * 1024;
 

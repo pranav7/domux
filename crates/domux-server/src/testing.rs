@@ -1309,46 +1309,38 @@ impl Harness {
         repo
     }
 
-    /// A git project with `workspace-1` and `workspace-2` made through `workspace.create`,
-    /// so the worktrees on disk and the records in the model are the ones the server itself
-    /// would have built. Returns the project root and the two workspace ids, in slot order.
-    ///
-    /// It runs two real creates, so it fetches and adds two worktrees: a test that only needs
-    /// a project should call `git_project`.
+    /// A git project with two carried over slots, `workspace-1` and `workspace-2`: worktrees
+    /// under `.domux/worktrees` that `project.add` finds and registers, the way a state file
+    /// written before decision 0077 holds them. domux makes no new ones. Returns the project
+    /// root and the two workspace ids, in slot order.
     pub async fn git_project_with_two_slots(&mut self) -> (PathBuf, WorkspaceId, WorkspaceId) {
-        let root = self.git_project("main").await;
-        // By id, not by name: the harness always holds a second project of its own, and a
-        // create that named neither would build its slot in whichever one the first client
-        // happens to be looking at.
-        let canonical = root.canonicalize().expect("the project root is there");
-        let project = self
-            .model()
-            .project_at(&canonical)
-            .map(|p| p.id.to_string())
-            .expect("git_project registered the repository");
-        let mut made = Vec::new();
-        for _ in 0..2 {
-            let created = self
-                .api(
-                    "workspace.create",
-                    serde_json::json!({ "project": project }),
-                )
-                .await;
-            made.push(created);
+        let (tmp, root) = repo_with_origin("main");
+        self.kept.push(tmp);
+        for n in 1..=2 {
+            let path = crate::git::slot_path(&root, n);
+            worktree_add(&root, &path, &format!("workspace-{n}"), "origin/main")
+                .expect("the slot's worktree");
         }
-        let ids: Vec<WorkspaceId> = made
-            .into_iter()
-            .map(|created| {
-                let created = created.expect("workspace.create");
-                WorkspaceId(
-                    created["id"]
-                        .as_str()
-                        .expect("a create answers with an id")
-                        .to_string(),
-                )
-            })
-            .collect();
-        (root, ids[0].clone(), ids[1].clone())
+        self.api(
+            "project.add",
+            serde_json::json!({ "path": root.to_str().expect("a temp path is utf-8") }),
+        )
+        .await
+        .expect("project.add");
+        let canonical = root.canonicalize().expect("the project root is there");
+        let model = self.model();
+        let slot = |n: u32| {
+            model
+                .project_at(&canonical)
+                .and_then(|p| {
+                    p.workspaces
+                        .iter()
+                        .find(|w| w.handle == domux_core::model::WorkspaceHandle::Slot(n))
+                })
+                .map(|w| w.id.clone())
+                .expect("project.add registered the slot")
+        };
+        (root, slot(1), slot(2))
     }
 
     /// The first pane of a workspace's first tab, for a test that reads what was typed into a
@@ -1627,6 +1619,27 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A worktree of `root` at `path` on a fresh branch from `base`, the way an agent or the
+/// author makes one with `git worktree add`. domux makes none itself (decision 0077); tests
+/// make them to have something to take on or to find. A `Result` so a caller can `unwrap` it
+/// the way it unwraps every other step.
+pub fn worktree_add(root: &Path, path: &Path, branch: &str, base: &str) -> Result<(), String> {
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-track",
+            "-B",
+            branch,
+            path.to_str().ok_or("a temp path is utf-8")?,
+            base,
+        ],
+    );
+    Ok(())
 }
 
 /// A commit with one file, so a repository has history to branch from.

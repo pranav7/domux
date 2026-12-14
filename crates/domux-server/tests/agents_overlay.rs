@@ -500,7 +500,7 @@ async fn agents_close_leaves_another_overlay_alone() {
 /// cursor outlives the switcher, so a plain "the keys are in a box" here would rename a
 /// workspace whose row is nowhere on the screen.
 #[tokio::test]
-async fn n_in_the_agents_overlay_names_the_clients_own_workspace_and_not_a_navigator_row() {
+async fn r_in_the_agents_overlay_names_the_clients_own_workspace_and_not_a_navigator_row() {
     let mut h = Harness::start(Config::default(), 100, 24).await;
     two_agents(&mut h).await;
     let mine = h.model().client(&h.client).unwrap().workspace.clone();
@@ -539,7 +539,7 @@ async fn n_in_the_agents_overlay_names_the_clients_own_workspace_and_not_a_navig
     )
     .await;
     open_overlay(&mut h).await;
-    h.key(h.client.clone(), "n").await;
+    h.key(h.client.clone(), "r").await;
     let f = h
         .wait_for(
             h.client.clone(),

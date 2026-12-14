@@ -225,7 +225,7 @@ In the tab row, the `│` between tabs is `rule` and the ` · ` between words is
 | `text` | ordinary text: the location label, the current tab while keys go elsewhere, session names, typed filter and name text, the Keys overlay's body and headers, confirmation lines, the size notice, the toast's first line | `#cdd6f4` | `foreground` |
 | `soft_text` | the clock, the toast's later lines, the Keys legend and `N more` | `#a6adc8` | `blend 7/9` |
 | `dim_text` | an unfocused box's title, other tabs, project headers, `main` when not selected, a pull request's title, a draft or unknown pull request, the tab and pane in an agent row's tail, the place on line 2 in the agents overlay, the pane mark before an agent's name, a confirmation's identity line | `#7f849c` | `blend 5/9` |
-| `faint_text` | words in the hint row, the footer and the top bar's right end, the `…` that shortens text, empty text, an untouched slot, `unknown`, the `└` corner, the place on line 2 in the sidebar's Agents box, what a confirmation keeps | `#6c7086` | `blend 4/9` |
+| `faint_text` | words in the hint row, the footer and the top bar's right end, the `…` that shortens text, empty text, an untouched slot, an untitled workspace, `unknown`, the `└` corner, the place on line 2 in the sidebar's Agents box, what a confirmation keeps | `#6c7086` | `blend 4/9` |
 | `on_accent` | text on the accent fill: the current tab while keys go to a pane, and the tab name prompt | `#1e1e2e` | `background` |
 | `on_pill` | text on a pill | `#1e1e2e` | `background` |
 

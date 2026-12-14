@@ -24,6 +24,7 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
         .map(|p| p.to_string())
         .unwrap_or_else(|| "no pane".into());
     let peers = model.agents.iter().filter(|a| a.id != agent.id).count();
+    let workspace = workspace_block(model, agent);
     let peer_line = match peers {
         0 => "No other agent is running right now; others may start while you work.".to_string(),
         1 => "One other agent is running right now.".to_string(),
@@ -37,6 +38,8 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
          \x20 {bin} peek      every agent: kind, place, state, recap\n\
          \x20 {bin} whoami    this agent's project, workspace, tab and pane\n\
          \n\
+         {workspace}\
+         \n\
          {product} has no messaging between agents: {bin} send, {bin} wait and {bin} read\n\
          fail with an error.\n",
         product = PRODUCT_NAME,
@@ -47,7 +50,34 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
         cwd = agent.cwd.display(),
         peer_line = peer_line,
         bin = BIN_NAME,
+        workspace = workspace,
     )
+}
+
+/// What the agent is told about its workspace: which one, whether it has a worktree, and the
+/// two commands that change that, with when to use each (decision 0077). A workspace that
+/// cannot take on a worktree, such as `main`, is told only the name command.
+fn workspace_block(model: &Model, agent: &Agent) -> String {
+    let Some(w) = model.workspace(&agent.workspace) else {
+        return String::new();
+    };
+    let name = w.display_name();
+    let mut out = match model.worktree_of(&w.id) {
+        Some(path) => format!(
+            "This workspace, {name}, works in the worktree {}.\n",
+            path.display()
+        ),
+        None => format!("This workspace, {name}, has no worktree.\n"),
+    };
+    if model.can_take_worktree(&w.id).is_ok() {
+        out.push_str(&format!(
+            "\x20 {BIN_NAME} workspace worktree <path>   run once you make a worktree for this work\n"
+        ));
+    }
+    out.push_str(&format!(
+        "\x20 {BIN_NAME} workspace name <name>       run once you know what the work is called\n"
+    ));
+    out
 }
 
 /// `project › workspace › tab`, the domain model's place. The tab is dropped when the record
@@ -137,6 +167,64 @@ mod tests {
         assert_eq!(place_without_tab(&model, &agent), "audrey-app › main");
         assert_eq!(project_of(&model, &agent), "audrey-app");
         assert_eq!(place_in_project(&model, &agent), format!("main › {tab}"));
+    }
+
+    /// The block names the workspace, says whether it has a worktree, and gives the two
+    /// commands; `main`, which never takes one on, is given only the name command.
+    #[test]
+    fn the_context_names_the_workspace_and_the_commands_that_change_it() {
+        let mut model = Model::new(7);
+        let (project, main, _) = model
+            .add_git_project(PathBuf::from("/repo/audrey-app"), "main".into())
+            .unwrap();
+        let (ws, _) = model.add_untitled(&project).unwrap();
+        let (_tab, pane, _) = model
+            .create_tab(&ws, PathBuf::from("/repo/audrey-app"))
+            .unwrap();
+        let agent = |ws: &domux_core::ids::WorkspaceId| {
+            Agent::new(
+                AgentId("a_5e21".into()),
+                AgentKind::Claude,
+                ws.clone(),
+                pane.clone(),
+                PathBuf::from("/repo/audrey-app"),
+                AgentSource::Hook,
+                "2026-09-04T14:32:00+00:00",
+            )
+        };
+        let text = session_start_context(&model, &agent(&ws));
+        assert!(
+            text.contains(
+                "This workspace, untitled, has no worktree.\n\
+                 \x20 domux workspace worktree <path>   run once you make a worktree for this work\n\
+                 \x20 domux workspace name <name>       run once you know what the work is called\n"
+            ),
+            "{text}"
+        );
+        model
+            .take_worktree(
+                &ws,
+                &domux_core::worktree::Worktree {
+                    path: PathBuf::from("/repo/audrey-app/.claude/worktrees/auth"),
+                    branch: Some("feat/auth".into()),
+                },
+            )
+            .unwrap();
+        let text = session_start_context(&model, &agent(&ws));
+        assert!(
+            text.contains(
+                "This workspace, feat/auth, works in the worktree /repo/audrey-app/.claude/worktrees/auth.\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("workspace worktree <path>"), "{text}");
+        let text = session_start_context(&model, &agent(&main));
+        assert!(
+            text.contains("This workspace, main, has no worktree.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("workspace worktree <path>"), "{text}");
+        assert!(text.contains("workspace name <name>"), "{text}");
     }
 
     /// A record whose workspace the model no longer holds has no project to head it and no

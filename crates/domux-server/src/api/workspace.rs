@@ -1,89 +1,141 @@
-//! `workspace.*`: making a slot, and what follows from having made one.
+//! `workspace.*`: making a workspace, naming it, tying it to a worktree and deleting it.
+//! domux makes no worktrees and removes none (decision 0077).
 
 use super::{ok, Ctx};
-use crate::core::{slot_claim, CoreJob};
+use crate::core::CoreJob;
+use crate::facts::FactRegistry;
 use domux_core::api::{
-    Ack, ApiError, Event, WorkspaceClearParams, WorkspaceCreateParams, WorkspaceDeleteParams,
+    Ack, ApiError, Event, WorkspaceCreateParams, WorkspaceCreated, WorkspaceDeleteParams,
     WorkspaceFocusParams, WorkspaceInfo, WorkspaceListParams, WorkspaceRenameParams,
-    WorkspaceTargetParams,
+    WorkspaceTargetParams, WorkspaceWorktreeParams,
 };
 use domux_core::facts::{FactKey, FACT_BRANCH, FACT_PR};
 use domux_core::ids::{ProjectId, WorkspaceId};
 use domux_core::model::{
-    ConfirmKind, Focus, Overlay, ProjectKind, RegionKind, RowTarget, TextInput, WorkspaceHandle,
+    ConfirmKind, Focus, Model, Overlay, RegionKind, RowTarget, TextInput, WorkspaceHandle,
     MAIN_CANNOT_BE_DELETED,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Makes the next slot of a project: a worktree at the lowest free number, on a fresh branch
-/// from the base, with the project's `worktree.conf` applied to it.
+/// Makes an empty workspace in the project's own directory, with the lowest free untitled
+/// handle, and gives it a tab with a shell in that directory (decision 0077). Nothing is made
+/// on disk: the agent makes a worktree when the work needs one, and `workspace.worktree` ties
+/// the workspace to it.
 ///
-/// `git fetch` and `git worktree add` take seconds and nothing that shells out runs on the
-/// core task, so this handler chooses the number and queues the work, and the caller's answer
-/// travels with the job (decision record 0006). Everything it can refuse, it refuses here,
-/// before the job exists: a refusal that arrived after `git worktree add` had run would carry
-/// the same error code as this one and leave a directory and a branch behind it.
-///
-/// The number is the one thing this handler chooses rather than reads, so it claims it.
-/// `lowest_free_slot` answers from the model, the model learns the slot when the job
-/// finishes, and two creates arriving in that gap would otherwise both pick the lowest free
-/// number and both try to build it: one would win and the other would fail inside git, in
-/// git's words about a directory rather than domux's about a slot. With the claim they pick
-/// two different numbers and both work, which is what the caller asked for either way.
+/// A key opens the new workspace's tab. A caller with a command line is answered with the
+/// workspace and moves no screen. Either way the hint row says what was made.
 pub fn create(ctx: &mut Ctx, p: WorkspaceCreateParams) -> Result<Value, ApiError> {
     let project = match &p.project {
         Some(name) => ctx.resolve_project_param(name)?,
         None => ctx.project_of_view()?,
     };
-    // Unreachable: `resolve_project_param` and `project_of_view` both answer with the id of a
-    // project the model holds, and nothing runs between the two. Written out rather than
-    // left as an `expect`, and rather than left silent, so the next reader can tell a
-    // considered choice from an oversight.
-    let target = ctx
+    let (workspace, events) = ctx.model.add_untitled(&project)?;
+    ctx.events.extend(events);
+    // Unreachable: `add_untitled` has just added it. Written out rather than left as an
+    // `expect`, so the next reader can tell a considered choice from an oversight.
+    let w = ctx
         .model
-        .project(&project)
-        .ok_or_else(|| ApiError::not_found(format!("no project with id {project}")))?;
-    let ProjectKind::Git { .. } = &target.kind else {
-        return Err(ApiError::refused(format!(
-            "a plain folder has only main; {} is not a git repository",
-            target.root.display()
-        )));
-    };
-    let root = target.root.clone();
-    let claims = ctx.claims;
-    let slot = ctx
+        .workspace(&workspace)
+        .ok_or_else(|| ApiError::internal(format!("workspace {workspace} went as it was made")))?;
+    let (handle, path) = (w.handle.to_string(), w.path.clone());
+    let (_tab, pane, events) = ctx.model.create_tab(&workspace, path.clone())?;
+    ctx.events.extend(events);
+    ctx.pending_spawns.push(pane);
+    ctx.view_dirty = true;
+    if ctx.from_key {
+        focus(
+            ctx,
+            WorkspaceFocusParams {
+                workspace: workspace.to_string(),
+                client: None,
+            },
+        )?;
+    }
+    ctx.set_pill(created_pill(&handle), true);
+    let tabs = ctx
         .model
-        .lowest_free_slot(&project, |n| claims.contains(&slot_claim(&project, n)))?;
-    ctx.jobs.push(CoreJob::CreateWorkspace {
-        root: root.clone(),
-        slot,
-        path: crate::git::slot_path(&root, slot),
-        branch: crate::git::slot_branch(slot),
-        // What was asked for, not what it resolves to: `git::base_ref` reads `origin/HEAD`
-        // when nothing was asked for, and that is a fork, so it belongs in the job.
-        base: p
-            .base
-            .clone()
-            .or_else(|| ctx.config.config.worktrees.base.clone()),
+        .workspace(&workspace)
+        .map(|w| w.tabs.len())
+        .unwrap_or_default();
+    ok(WorkspaceCreated {
+        id: workspace,
         project,
-    });
-    ctx.defer_reply = true;
-    // Discarded: `defer_reply` means the job's answer is the caller's answer. A key press has
-    // no caller waiting and reads this as "the key did what it says", which is true - the
-    // work has started, and a failure reaches the hint row from `Core::answer`.
-    ok(Ack { ok: true })
+        handle,
+        path,
+        tabs,
+    })
 }
 
-/// What the hint row says once a slot is made, by this machine or by a machine whose slot it is.
-/// One wording, so a key in a machine's project answers in the words a local one does.
+/// What the hint row says once a workspace is made, by this machine or by a machine whose
+/// workspace it is. One wording, so a key in a machine's project answers in the words a local
+/// one does.
 pub fn created_pill(handle: &str) -> String {
     format!("Created {handle}")
 }
 
-/// What the hint row says once a slot is put back at its base, here or on a machine.
-pub fn cleared_pill(name: &str) -> String {
-    format!("Cleared {name}")
+/// Ties the caller's workspace to a worktree of its project (decision 0077). Everything the
+/// model can refuse, it refuses here, before git is asked: `main`, a workspace that has a
+/// worktree already, and a plain folder. Which worktree a path is in is `git worktree list`,
+/// which shells out, so the job asks it and `Core::worktree_read` applies the answer.
+pub fn worktree(ctx: &mut Ctx, p: WorkspaceWorktreeParams) -> Result<Value, ApiError> {
+    let workspace = ctx.resolve_workspace_param(p.workspace.as_deref())?;
+    ctx.model.can_take_worktree(&workspace)?;
+    let path = PathBuf::from(&p.path);
+    if !path.is_absolute() {
+        return Err(ApiError::invalid_params(format!(
+            "{} is not a full path; give the worktree's full path",
+            p.path
+        )));
+    }
+    let root = ctx
+        .model
+        .project_of_workspace(&workspace)
+        .map(|p| p.root.clone())
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace} is in no project")))?;
+    ctx.jobs.push(CoreJob::ReadWorktrees {
+        workspace,
+        root,
+        path,
+        asked: true,
+    });
+    ctx.defer_reply = true;
+    // Discarded: `defer_reply` means the job's answer is the caller's answer.
+    ok(Ack { ok: true })
+}
+
+/// The agent's own working directory, offered as the worktree of its workspace when no agent
+/// said so with `workspace.worktree` (decision 0077). `agent.report` calls it with the cwd a
+/// hook reported. It queues the same job `worktree` does, once for each directory, and a
+/// directory that is not a worktree changes nothing and says nothing.
+pub fn offer_worktree(ctx: &mut Ctx, workspace: &WorkspaceId, cwd: &Path) {
+    let Some(w) = ctx.model.workspace(workspace) else {
+        return;
+    };
+    if w.path == cwd || ctx.model.can_take_worktree(workspace).is_err() {
+        return;
+    }
+    let Some(project) = ctx.model.project_of_workspace(workspace) else {
+        return;
+    };
+    // A machine's copy is the machine's to tie, and its paths are not this machine's.
+    if project.machine.is_some() {
+        return;
+    }
+    let root = project.root.clone();
+    if !ctx
+        .agents
+        .worktree_offers
+        .insert((workspace.clone(), cwd.to_path_buf()))
+    {
+        return;
+    }
+    ctx.jobs.push(CoreJob::ReadWorktrees {
+        workspace: workspace.clone(),
+        root,
+        path: cwd.to_path_buf(),
+        asked: false,
+    });
 }
 
 /// One workspace as the API reports it: what domux decided about it, plus what it observed.
@@ -91,28 +143,29 @@ pub fn cleared_pill(name: &str) -> String {
 /// `branch`, `pr` and `pr_state` are read from the facts and each is absent when its fact is.
 /// A workspace with no pull request answers `null`, never an empty string: a caller that
 /// cannot tell an observation from a blank has been given a guess (principle 4).
-fn info(ctx: &Ctx, id: &WorkspaceId) -> Result<WorkspaceInfo, ApiError> {
-    let project = ctx
-        .model
+pub fn info(
+    model: &Model,
+    facts: &FactRegistry,
+    id: &WorkspaceId,
+) -> Result<WorkspaceInfo, ApiError> {
+    let project = model
         .project_of_workspace(id)
         .map(|p| p.id.clone())
         .ok_or_else(|| ApiError::not_found(format!("no workspace with id {id}")))?;
     // Unreachable: `project_of_workspace` found the project by walking to this workspace, so
     // the model holds it. Written out rather than left as an `expect` message the next
     // reader has to reason about.
-    let w = ctx
-        .model
+    let w = model
         .workspace(id)
         .ok_or_else(|| ApiError::not_found(format!("no workspace with id {id}")))?;
-    let pr = ctx.facts.get(&FactKey::workspace(id, FACT_PR));
+    let pr = facts.get(&FactKey::workspace(id, FACT_PR));
     Ok(WorkspaceInfo {
         id: w.id.clone(),
         project,
         handle: w.handle.to_string(),
         name: w.name.clone(),
         path: w.path.clone(),
-        branch: ctx
-            .facts
+        branch: facts
             .get(&FactKey::workspace(id, FACT_BRANCH))
             .map(|f| f.text.clone()),
         pr: pr.map(|f| f.text.clone()),
@@ -129,7 +182,8 @@ fn info(ctx: &Ctx, id: &WorkspaceId) -> Result<WorkspaceInfo, ApiError> {
 /// list scoped to one project could not show what that search looked at.
 ///
 /// The order is the model's: projects as they were added, and inside a project `main` first
-/// and then the slots in number order, which `Model::add_slot` keeps.
+/// and then the slots and the untitled workspaces in number order, which `Model::add_slot`
+/// and `Model::add_untitled` keep.
 pub fn list(ctx: &mut Ctx, p: WorkspaceListParams) -> Result<Value, ApiError> {
     let ids: Vec<WorkspaceId> = match &p.project {
         Some(name) => {
@@ -147,7 +201,10 @@ pub fn list(ctx: &mut Ctx, p: WorkspaceListParams) -> Result<Value, ApiError> {
             .map(|w| w.id.clone())
             .collect(),
     };
-    let rows: Result<Vec<WorkspaceInfo>, ApiError> = ids.iter().map(|id| info(ctx, id)).collect();
+    let rows: Result<Vec<WorkspaceInfo>, ApiError> = ids
+        .iter()
+        .map(|id| info(ctx.model, ctx.facts, id))
+        .collect();
     ok(rows?)
 }
 
@@ -220,7 +277,7 @@ pub fn focus(ctx: &mut Ctx, p: WorkspaceFocusParams) -> Result<Value, ApiError> 
     // `workspace.switched` names the client it switched and there is none, and no dirty view
     // for the same reason.
     let Some(client) = client else {
-        return ok(info(ctx, &target)?);
+        return ok(info(ctx.model, ctx.facts, &target)?);
     };
     // Nothing writes `last_tab` back, for the reason above: `tab` came from it, so the write
     // would be the identity, and an equivalent line that cannot fail is worse than no line.
@@ -256,7 +313,7 @@ pub fn focus(ctx: &mut Ctx, p: WorkspaceFocusParams) -> Result<Value, ApiError> 
         tab,
     });
     ctx.view_dirty = true;
-    ok(info(ctx, &target)?)
+    ok(info(ctx.model, ctx.facts, &target)?)
 }
 
 /// Gives a workspace a name, which then stands in for its handle on every row and resolves
@@ -280,11 +337,12 @@ pub fn rename(ctx: &mut Ctx, p: WorkspaceRenameParams) -> Result<Value, ApiError
     // pass of `Model::resolve_workspace_with` runs before the name pass and returns as soon as
     // it has one hit, so `workspace-2` would answer with the workspace whose handle that is,
     // and the row would draw the same words in two places. Refusing here is the only place
-    // that can hold the line: `workspace.clear` and `workspace.delete` take their target
-    // through that resolver, so a name nobody can resolve is a worktree removed by mistake.
+    // that can hold the line: `workspace.delete` and `workspace.worktree` take their target
+    // through that resolver, so a name nobody can resolve is a workspace deleted by mistake.
     //
     // The grammar, not a check against the handles the model holds today: a name that is free
-    // now would be shadowed the moment someone made that slot, and nothing would look again.
+    // now would be shadowed the moment someone made that workspace, and nothing would look
+    // again.
     // A name another workspace already has is a different matter and is allowed - two projects
     // can each have an `auth` - because the resolver answers that with an ambiguity naming
     // both, rather than silently picking one.
@@ -354,16 +412,6 @@ pub fn clear_name(ctx: &mut Ctx, p: WorkspaceTargetParams) -> Result<Value, ApiE
     ok(Ack { ok: true })
 }
 
-/// Why `main` is refused by both destructive operations: it is the project's own checkout,
-/// so clearing it would reset the author's own work and deleting it would take the
-/// repository (architecture spec: "path = project root; can't be cleared or deleted").
-///
-/// The delete wording is `domux_core::model::MAIN_CANNOT_BE_DELETED` and not a copy of it:
-/// `Model::remove_workspace` refuses the same thing, and one refusal spelled in two places
-/// is one refusal that can come to say two things.
-const CLEAR_REFUSES_MAIN: &str =
-    "main is the project's checkout and cannot be cleared; clear a workspace-N slot instead";
-
 /// `1 tab` or `2 tabs`, so the question a reader is asked reads as a sentence.
 fn tabs_phrase(count: usize) -> String {
     match count {
@@ -372,54 +420,19 @@ fn tabs_phrase(count: usize) -> String {
     }
 }
 
-/// The branch a delete would remove, as a noun phrase, from the one thing that can know it.
-///
-/// `None` is the branch provider not having answered yet. It says "its local branch" rather
-/// than naming the handle, because the handle is a record and the branch is a fact: a slot
-/// checked out on `feat/auth-cleanup` still has the handle `workspace-1`, and a question
-/// that named the handle would promise to delete a branch this call is not going to touch
-/// (principle 4).
-fn branch_phrase(branch: Option<&str>) -> String {
-    match branch {
-        Some(b) => format!("the local branch {b}"),
-        None => "its local branch".to_string(),
-    }
-}
-
-/// Where a slot sits inside its project, which is what the question calls it. The absolute
-/// path is what the overlay's identity line shows; a caller that named the workspace already
-/// knows the project, so the sentence uses the short form.
-fn relative_to(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
-}
-
 /// The words `workspace.delete` asks its question in, on either surface. One builder, so the
 /// confirmation on the screen and the one a shell prints cannot drift apart (principle 10,
-/// interface spec 7.3 and 12.22).
+/// interface spec 7.3 and 12.22). A delete never touches git (decision 0077), so what stays
+/// is everything on disk.
 pub struct DeletionCopy {
     /// `Delete auth cleanup?`, the confirmation's title and the question's first sentence.
     pub title: String,
-    /// Where the slot is, in full. The one line that tells two `workspace-1`s apart, which
-    /// is why it is the absolute path and not the short form the sentence uses.
+    /// Where the workspace works, in full: the one line that tells two `untitled`s apart.
     pub identity: String,
-    /// `Removes the worktree at .domux/worktrees/workspace-1 and the local branch
-    /// workspace-1 and closes 1 tab.` For a caller that has nothing above the sentence
-    /// saying where the slot is, which is every caller with a command line.
+    /// `Closes 1 tab and ends what runs there.`
     pub removes: String,
-    /// The same sentence without the path, for a surface that draws `identity` over it.
-    ///
-    /// Not a second spelling: both are built in `deletion_copy` from the same `worktree`,
-    /// `branch` and `tabs_phrase`, so they cannot come to disagree about what goes. What
-    /// differs is the one thing that should: the overlay says where the slot is on its own
-    /// line and the sentence would only repeat it, and at 120 columns the repetition is what
-    /// pushes the branch off the end of the box. `confirm::draw` clips rather than wraps, so
-    /// a line that does not fit loses its tail.
-    pub removes_without_the_path: String,
-    /// What domux does not reach. Nothing here talks to a remote.
-    pub keeps: &'static str,
+    /// What stays, without the path, for a surface that draws `identity` over it.
+    pub keeps: String,
     /// The same content as lists, for `ApiError::needs_confirmation`.
     pub removes_list: Vec<String>,
     pub keeps_list: Vec<String>,
@@ -427,219 +440,92 @@ pub struct DeletionCopy {
 
 impl DeletionCopy {
     /// The whole question in one sentence, for a caller that shows messages rather than
-    /// laying out lists.
+    /// laying out lists. It names the worktree in full, because nothing above it does.
     pub fn question(&self) -> String {
-        format!("{} {} {}", self.title, self.removes, self.keeps)
+        let keeps = match self.keeps_list.first() {
+            Some(kept) => format!("{} stay on disk.", capitalised(kept)),
+            None => NOTHING_ON_DISK.to_string(),
+        };
+        format!("{} {} {keeps}", self.title, self.removes)
     }
 }
 
-pub const DELETE_KEEPS: &str = "The remote branch and any pull request stay.";
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
 
-/// The copy for one delete, from the five things it depends on.
+/// What a delete of a workspace with a worktree keeps: the worktree and its branch, for the
+/// agent or for git to remove (decision 0077).
+pub const WORKTREE_STAYS: &str = "The worktree and its branch stay on disk.";
+
+/// What a delete of a workspace with no worktree keeps: it worked in the project's own
+/// directory, which a delete does not reach.
+pub const NOTHING_ON_DISK: &str = "Nothing on disk changes.";
+
+/// The copy for one delete. `worktree` is the workspace's worktree, `None` for one that works
+/// in its project's own directory.
 pub fn deletion_copy(
     name: &str,
-    root: &Path,
     path: &Path,
-    branch: Option<&str>,
+    worktree: Option<&Path>,
     tabs: usize,
 ) -> DeletionCopy {
-    let relative = relative_to(root, path);
-    let worktree = format!("the worktree at {relative}");
-    let branch = branch_phrase(branch);
+    let tabs = tabs_phrase(tabs);
     DeletionCopy {
         title: format!("Delete {name}?"),
         identity: path.display().to_string(),
-        removes: format!(
-            "Removes {worktree} and {branch} and closes {}.",
-            tabs_phrase(tabs)
-        ),
-        removes_without_the_path: format!(
-            "Removes the worktree, {branch} and closes {}.",
-            tabs_phrase(tabs)
-        ),
-        keeps: DELETE_KEEPS,
-        removes_list: vec![worktree, branch],
-        keeps_list: vec!["the remote branch and any pull request".to_string()],
+        removes: format!("Closes {tabs} and ends what runs there."),
+        keeps: match worktree {
+            Some(_) => WORKTREE_STAYS.to_string(),
+            None => NOTHING_ON_DISK.to_string(),
+        },
+        removes_list: vec![format!("the workspace and its {tabs}")],
+        keeps_list: worktree
+            .map(|w| vec![format!("the worktree at {} and its branch", w.display())])
+            .unwrap_or_default(),
     }
 }
 
-/// The words `workspace.clear` asks its question in. Only the overlay asks it: a caller with
-/// a command line is refused by the job, which is the only thing that can know whether there
-/// is anything in the slot to lose.
-pub struct ClearCopy {
-    pub title: String,
-    pub identity: String,
-    pub removes: String,
-    pub keeps: &'static str,
-    /// What a clear does not stop. Principle 10 asks for what is removed, **stopped** and
-    /// preserved, and a clear is the case where the third answer is "nothing": the shell in
-    /// pane 2 is the author's and killing it is not part of putting a branch back.
-    ///
-    /// It is said rather than left to be inferred, because the surprise is the quiet one. A
-    /// dev server running in the slot keeps running, against a tree that changed underneath
-    /// it, and a reader who was told only what goes has no reason to expect that.
-    pub stops: &'static str,
-}
-
-/// The base is not named. Resolving it reads `origin/HEAD`, which is a git call and does not
-/// belong on the core task, and a question that guessed `origin/main` would be a fact nobody
-/// observed (principle 4). The files git ignores are named because that is where a project's
-/// `worktree.conf` setup puts `.env`, and `git::clean` is `-fd` for exactly that reason.
-pub const CLEAR_KEEPS: &str = "The slot, its number, its name and the files git ignores stay.";
-
-/// Nothing in the slot's panes is killed, restarted or told anything. The clause exists
-/// because that is not what a reader expects of a command that empties the directory those
-/// programs are running in.
-pub const CLEAR_STOPS: &str =
-    "Nothing in its panes is stopped, so they keep running against the tree that changed.";
-
-/// The path is not repeated: the overlay is this copy's only reader and its identity line
-/// shows the worktree in full, one line above.
-pub fn clear_copy(name: &str, path: &Path) -> ClearCopy {
-    ClearCopy {
-        title: format!("Clear {name}?"),
-        identity: path.display().to_string(),
-        removes:
-            "Throws away every commit, change and untracked file in it and puts its branch back at its base."
-                .to_string(),
-        keeps: CLEAR_KEEPS,
-        stops: CLEAR_STOPS,
-    }
-}
-
-/// Everything both destructive handlers read off the model before they queue anything.
-///
-/// One reader, because the two must agree about which branch and which project they are
-/// acting on. `refuses_main` is the wording of the `main` refusal, so the two refusals differ
-/// only where they should.
-///
-/// **Which workspace is not decided here.** Each caller resolves its own target and hands the
-/// id in, because that is the one thing the two do differently: a clear with no target means
-/// the caller's own workspace and a delete with no target means the row under the cursor
-/// (decision record 0053).
-fn target_of(
-    ctx: &Ctx,
-    target: WorkspaceId,
-    refuses_main: &str,
-) -> Result<(WorkspaceId, Doomed), ApiError> {
-    // Unreachable: every caller resolves the id from the model, and nothing runs between the
-    // two. Written out rather than left as an `expect` in a handler that removes worktrees,
-    // and rather than left silent, so the next reader can tell a considered choice from an
-    // oversight.
-    let w = ctx
-        .model
-        .workspace(&target)
-        .ok_or_else(|| ApiError::not_found(format!("no workspace with id {target}")))?;
-    if w.handle == WorkspaceHandle::Main {
-        return Err(ApiError::refused(refuses_main));
-    }
-    let doomed = Doomed {
-        name: w.display_name(),
-        path: w.path.clone(),
-        tabs: w.tabs.len(),
-        // What the branch provider observed, not what the handle is called. `None` means it
-        // has not answered; the job reads the branch itself before it removes anything.
-        branch: ctx
-            .facts
-            .get(&FactKey::workspace(&target, FACT_BRANCH))
-            .map(|f| f.text.clone()),
-        root: ctx
-            .model
-            .project_of_workspace(&target)
-            .map(|p| p.root.clone())
-            .ok_or_else(|| ApiError::not_found(format!("workspace {target} is in no project")))?,
-        base: ctx.config.config.worktrees.base.clone(),
-    };
-    Ok((target, doomed))
-}
-
-/// What a destructive handler read, in the shape both the copy and the job need.
-struct Doomed {
-    name: String,
-    root: PathBuf,
-    path: PathBuf,
-    tabs: usize,
-    branch: Option<String>,
-    base: Option<String>,
-}
-
-/// Puts a slot back where it started: its branch at the base, nothing uncommitted, nothing
-/// untracked. The slot, its number, its name and its tabs stay (architecture spec, M2 row).
-///
-/// **It does not ask when there is nothing to lose.** Whether there is anything to lose is
-/// `git::is_dirty`, which shells out, so the question cannot be asked here: the job checks
-/// and refuses. That is the difference from `delete`, which always asks - a delete takes the
-/// slot itself, so even a pristine one is a change the caller may not have meant (interface
-/// spec 12.22 says so for delete and says nothing about clear).
-///
-/// A key press has no `--yes` to add, so from a key it asks on the screen first, every time.
-/// The alternative would be a red pill telling a reader with no command line to use a flag.
-pub fn clear(ctx: &mut Ctx, p: WorkspaceClearParams) -> Result<Value, ApiError> {
-    // A clear that names nothing means this workspace: it puts a branch back, and the one the
-    // caller is standing in is the one they mean. A delete does not read an absent target the
-    // same way; `Ctx::workspace_of_cursor` says why.
-    let target = ctx.resolve_workspace_param(p.workspace.as_deref())?;
-    let (target, doomed) = target_of(ctx, target, CLEAR_REFUSES_MAIN)?;
-    if ctx.from_key && !p.yes {
-        return ask(ctx, ConfirmKind::ClearWorkspace(target));
-    }
-    ctx.jobs.push(CoreJob::ClearWorkspace {
-        workspace: target,
-        name: doomed.name,
-        root: doomed.root,
-        path: doomed.path,
-        base: doomed.base,
-        yes: p.yes,
-    });
-    ctx.defer_reply = true;
-    // Discarded: `defer_reply` means the job's answer is the caller's answer. A key press has
-    // no caller waiting and reads this as "the key did what it says", which is true - the
-    // work has started, and a failure reaches the hint row from `Core::answer`.
-    ok(Ack { ok: true })
-}
-
-/// Removes a slot: the worktree, its local branch and its record, with every tab and pane
-/// under it (interface spec 7.3, 12.22).
+/// Removes a workspace and its tabs, and ends what runs in them (interface spec 7.3, 12.22).
+/// It never touches git: a worktree the workspace worked in stays on disk with its branch, a
+/// carried over `workspace-N` slot's included (decision 0077).
 ///
 /// It asks first on whichever surface the caller is on, and it asks every time: a key opens
 /// the confirmation overlay, and a caller with a command line is refused with the question
-/// and told to add `--yes`. Both refusals leave the model and the disk exactly as they found
-/// them.
-///
-/// **The question names the branch fact; the job reads the branch itself.** Nothing stops the
-/// author checking out `feat/auth-cleanup` in a slot, so the handle cannot be used: deleting
-/// `workspace-1` there would delete a branch nobody asked about and report that it had done
-/// the right thing. The fact answers the question because a handler runs on the core task and
-/// may not call git; the job answers the act, on the blocking task, from the worktree as it is
-/// at that moment.
-///
-/// The two are reconciled where they can be: `expected_branch` carries what the question named
-/// into the job, and the job refuses when the worktree has moved since. **That holds for a key
-/// and not for a shell**, whose `--yes` is a second process with nothing to compare against, so
-/// a shell reader can be told one branch and lose a different one. The one lost is always the
-/// branch the worktree is really on, so this is misinformation rather than misdeletion, and the
-/// result names what went. `CoreJob::DeleteWorkspace::expected_branch` has the whole of it.
+/// and told to add `--yes`. Both refusals leave the model as they found it.
 pub fn delete(ctx: &mut Ctx, p: WorkspaceDeleteParams) -> Result<Value, ApiError> {
     let target = match p.workspace.as_deref() {
         Some(named) => ctx.resolve_workspace_param(Some(named))?,
         // `D` in a Projects box (interface spec 7.3). The cursor is the only target a key
         // carries, and it is a target the reader can see, because the fill is on the row it
         // names. Anywhere else a delete that names nothing stays a mistake rather than
-        // becoming a delete of whichever slot the caller happened to be in.
+        // becoming a delete of whichever workspace the caller happened to be in.
         None => ctx.workspace_of_cursor()?,
     };
-    let (target, doomed) = target_of(ctx, target, MAIN_CANNOT_BE_DELETED)?;
+    // Unreachable: both arms answer with the id of a workspace the model holds. Written out
+    // rather than left as an `expect` in a handler that removes things.
+    let w = ctx
+        .model
+        .workspace(&target)
+        .ok_or_else(|| ApiError::not_found(format!("no workspace with id {target}")))?;
+    if w.handle == WorkspaceHandle::Main {
+        return Err(ApiError::refused(MAIN_CANNOT_BE_DELETED));
+    }
+    let name = w.display_name();
+    // Every pane under the workspace, before the record goes: `remove_workspace` takes the
+    // tabs and the panes with it without passing through `close_pane`, so nothing else would
+    // end these programs.
+    let doomed: Vec<domux_core::ids::PaneId> =
+        w.tabs.iter().flat_map(|t| t.layout.pane_ids()).collect();
+    let copy = deletion_copy(&name, &w.path, ctx.model.worktree_of(&target), w.tabs.len());
     if !p.yes {
         if ctx.from_key {
             return ask(ctx, ConfirmKind::DeleteWorkspace(target));
         }
-        let copy = deletion_copy(
-            &doomed.name,
-            &doomed.root,
-            &doomed.path,
-            doomed.branch.as_deref(),
-            doomed.tabs,
-        );
         // `needs_confirmation` appends "Answer with --yes" to the message and puts the same
         // content in `data` as lists, so the sentence and the lists cannot disagree.
         return Err(ApiError::needs_confirmation(
@@ -648,21 +534,26 @@ pub fn delete(ctx: &mut Ctx, p: WorkspaceDeleteParams) -> Result<Value, ApiError
             copy.keeps_list,
         ));
     }
-    ctx.jobs.push(CoreJob::DeleteWorkspace {
-        workspace: target,
-        name: doomed.name,
-        root: doomed.root,
-        path: doomed.path,
-        // What the question named, so the job can refuse if the worktree has moved since.
-        // Read here rather than in the job because a job may not touch the fact registry, and
-        // read now rather than when the box was drawn because this call is the consent: the
-        // `--yes` retry and the overlay's `y` both come back through here.
-        expected_branch: doomed.branch,
-        base: doomed.base,
-        force: p.force,
-    });
-    ctx.defer_reply = true;
-    // Discarded, for the reason `clear` gives above.
+    // The caches of every record that goes with the workspace, read now because afterwards
+    // nothing can name them.
+    let records: Vec<(domux_core::ids::AgentId, Option<PathBuf>)> = ctx
+        .model
+        .agents_in_workspace(&target)
+        .into_iter()
+        .map(|a| (a.id.clone(), a.transcript_path.clone()))
+        .collect();
+    let (_, events) = ctx.model.remove_workspace(&target)?;
+    ctx.events.extend(events);
+    for (id, transcript) in &records {
+        ctx.agents.forget_record(id, transcript.as_deref());
+    }
+    ctx.pending_kills.extend(doomed);
+    // A client that was in the workspace now points at one the model does not hold. Same rule
+    // and same code as `project.remove`, which strands clients the same way.
+    let moved = super::project::reseat_stranded_clients(ctx.model);
+    ctx.events.extend(moved);
+    ctx.set_pill(format!("Deleted {name}"), true);
+    ctx.view_dirty = true;
     ok(Ack { ok: true })
 }
 
@@ -783,8 +674,8 @@ impl Ctx<'_> {
     /// The workspace of the row the cursor is on, for a delete that named none.
     ///
     /// `workspace_of_view` falls back to the caller's own workspace, which is right for
-    /// clearing one and wrong for deleting one: a shell that typed `workspace delete` with
-    /// nothing after it would then remove the slot it is standing in, worktree and branch
+    /// naming one and wrong for deleting one: a shell that typed `workspace delete` with
+    /// nothing after it would then remove the workspace it is standing in, tabs
     /// and all. So this refuses unless the keys are in a Projects box, where the row is on
     /// the screen with the fill on it, and names the way to ask in the refusal.
     ///

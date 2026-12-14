@@ -507,6 +507,39 @@ async fn workspace_name_reads_its_workspace_from_the_environment_and_an_empty_na
     );
 }
 
+/// `workspace worktree` ties the workspace `DOMUX_WORKSPACE` names to a worktree, reading a
+/// relative path from the directory it runs in, and says what it did (decision 0077).
+#[tokio::test]
+async fn workspace_worktree_reads_its_workspace_from_the_environment_and_a_path_from_here() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let root = h.git_project("main").await;
+    let made = run(domux(&h).args(["workspace", "create", "--project", "audrey-app"]))
+        .await
+        .ok()
+        .json();
+    let ws = WorkspaceId(made["id"].as_str().unwrap().to_string());
+    let worktree = root.join(".claude/worktrees/auth");
+    domux_server::testing::worktree_add(&root, &worktree, "feat/auth", "origin/main").unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+
+    let took = run(domux(&h)
+        .current_dir(worktree.parent().unwrap())
+        .env("DOMUX_WORKSPACE", ws.as_str())
+        .args(["workspace", "worktree", "auth"]))
+    .await
+    .ok();
+
+    assert_eq!(
+        took.out,
+        format!("feat/auth works in {}\n", worktree.display())
+    );
+    let m = model_when(&h, "the workspace took it on", |m| {
+        m.workspace(&ws).is_some_and(|w| w.path == worktree)
+    })
+    .await;
+    assert_eq!(m.workspace(&ws).unwrap().name.as_deref(), Some("feat/auth"));
+}
+
 /// `leader n` and `workspace clear-name` are one operation, so they reach one handler.
 ///
 /// Both act on the same workspace, and the client is moved onto it first so the key has
@@ -564,22 +597,14 @@ async fn the_clear_name_key_and_the_clear_name_subcommand_both_clear_the_name() 
 
 /// Interface spec 12.22: `domux workspace delete workspace-1` prints the confirmation and
 /// fails unless `--yes` is given (principle 10: non-interactive use gets the whole
-/// consequence, not a one-line refusal).
-///
-/// The question is the server's own. `deletion_copy` builds it once for both surfaces, and
-/// the sentence asserted here is the one
-/// `workspace_clear_delete::deleting_without_yes_asks_and_changes_nothing` asserts on the API,
-/// less the server's `Answer with --yes` tail: this reads `data["confirmation"]`, which is that
-/// sentence without it, and says how to answer in the words of the flag a shell reader has.
-///
-/// The harness registers no fact provider, so no branch fact has arrived and the question says
-/// "its local branch" rather than naming the handle. The brief's sample asserted
-/// `the local branch workspace-1`, which is what the question says only once a branch provider
-/// has answered.
+/// consequence, not a one-line refusal). The question is the server's own, built once for
+/// both surfaces by `deletion_copy`. A delete never touches git, so the worktree is still on
+/// disk afterwards (decision 0077).
 #[tokio::test]
 async fn delete_without_yes_prints_the_confirmation_on_stderr_and_exits_one() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let (root, w1, _w2) = h.git_project_with_two_slots().await;
+    let path = h.model().workspace(&w1).unwrap().path.clone();
 
     let asked = run(domux(&h).args(["workspace", "delete", "workspace-1"])).await;
     assert_eq!(asked.code, Some(1));
@@ -591,24 +616,28 @@ async fn delete_without_yes_prints_the_confirmation_on_stderr_and_exits_one() {
     assert_eq!(
         lines.first().copied(),
         Some(
-            "refused: Delete workspace-1? Removes the worktree at .domux/worktrees/workspace-1 \
-             and its local branch and closes 1 tab. The remote branch and any pull request \
-             stay."
+            format!(
+                "refused: Delete workspace-1? Closes 1 tab and ends what runs there. The worktree \
+                 at {} and its branch stay on disk.",
+                path.display()
+            )
+            .as_str()
         ),
         "under the same code word every other failure carries: {}",
         asked.err
     );
     assert!(
-        asked.err.contains(
-            "Removes:\n  the worktree at .domux/worktrees/workspace-1\n  its local branch"
-        ),
+        asked
+            .err
+            .contains("Removes:\n  the workspace and its 1 tab"),
         "{}",
         asked.err
     );
     assert!(
-        asked
-            .err
-            .contains("Keeps:\n  the remote branch and any pull request"),
+        asked.err.contains(&format!(
+            "Keeps:\n  the worktree at {} and its branch",
+            path.display()
+        )),
         "{}",
         asked.err
     );
@@ -624,169 +653,35 @@ async fn delete_without_yes_prints_the_confirmation_on_stderr_and_exits_one() {
         asked.err
     );
     // Asking is not doing, and an exit code alone does not prove that.
-    assert!(slot_of(&root, 1).is_dir(), "the worktree is still there");
-    assert!(h.model().workspace(&w1).is_some(), "and so is its record");
+    assert!(
+        h.model().workspace(&w1).is_some(),
+        "the record is still there"
+    );
 
     run(domux(&h).args(["workspace", "delete", "workspace-1", "--yes"]))
         .await
         .quiet();
     model_when(&h, "the record goes", |m| m.workspace(&w1).is_none()).await;
-    assert!(!slot_of(&root, 1).exists(), "and the worktree with it");
+    assert!(slot_of(&root, 1).is_dir(), "and the worktree stays on disk");
 }
 
-/// `--force` reaches the server. Without it a slot holding work is refused, with the job's own
-/// words, and the work is still there afterwards.
+/// A delete removes the workspace whatever its worktree holds, and the work stays where it
+/// is: domux does not touch git (decision 0077).
 #[tokio::test]
-async fn a_workspace_holding_work_needs_force_and_keeps_its_work_until_it_gets_one() {
+async fn delete_leaves_the_work_in_a_worktree_on_disk() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let (root, _w1, w2) = h.git_project_with_two_slots().await;
     let scratch = slot_of(&root, 2).join("scratch.txt");
     std::fs::write(&scratch, "work").unwrap();
 
-    let refused = run(domux(&h).args(["workspace", "delete", "workspace-2", "--yes"])).await;
-    assert_eq!(refused.code, Some(1));
-    assert!(
-        refused.err.contains(
-            "workspace-2 has uncommitted or unpushed changes; delete it with --force or commit \
-             and push first"
-        ),
-        "{}",
-        refused.err
-    );
-    assert!(scratch.is_file(), "and the work is still there");
-
-    run(domux(&h).args(["workspace", "delete", "workspace-2", "--yes", "--force"]))
+    run(domux(&h).args(["workspace", "delete", "workspace-2", "--yes"]))
         .await
         .quiet();
     model_when(&h, "the record goes", |m| m.workspace(&w2).is_none()).await;
-    assert!(!slot_of(&root, 2).exists());
+    assert!(scratch.is_file(), "and the work is still there");
 }
 
-// ---------------------------------------------------------------- clear
-
-/// A clear does not ask a shell, and this is the test for that sentence rather than for the
-/// code under it.
-///
-/// Whether there is anything to lose is `git::is_dirty`, which shells out, so only the job can
-/// answer it: the refusal is the job's one line and it names `--yes` itself. There is no
-/// `Removes:` list, because the server sent no question to lay out.
-#[tokio::test]
-async fn clear_does_not_ask_from_a_shell_and_yes_reaches_the_job() {
-    let mut h = Harness::start(Config::default(), 80, 24).await;
-    let (root, w1, w2) = h.git_project_with_two_slots().await;
-    let scratch = slot_of(&root, 1).join("scratch.txt");
-    std::fs::write(&scratch, "work").unwrap();
-
-    // Named, with no variable set, so a target that came from the environment would be the
-    // view's own workspace instead.
-    let refused = run(domux(&h).args(["workspace", "clear", "workspace-1"])).await;
-    assert_eq!(refused.code, Some(1));
-    // The same code word the laid-out question carries. A refusal that is one line and a
-    // refusal that is five are told apart by a script the same way.
-    assert!(refused.err.starts_with("refused: "), "{}", refused.err);
-    assert!(
-        refused.err.contains(
-            "workspace-1 has uncommitted or unpushed changes; clear it with --yes to throw them \
-             away"
-        ),
-        "{}",
-        refused.err
-    );
-    assert!(
-        !refused.err.contains("Removes:"),
-        "a refusal that is not a question is one line: {}",
-        refused.err
-    );
-    assert!(scratch.is_file(), "and nothing was thrown away");
-
-    // And with no target named, the variable is what says which workspace. The client is in
-    // the harness's own project, whose `main` a clear refuses by name, so a subcommand that
-    // sent no target would be refused in different words.
-    let from_the_variable = run(domux(&h)
-        .env("DOMUX_WORKSPACE", w1.as_str())
-        .args(["workspace", "clear"]))
-    .await;
-    assert_eq!(from_the_variable.code, Some(1));
-    assert!(
-        from_the_variable
-            .err
-            .contains("workspace-1 has uncommitted or unpushed changes"),
-        "{}",
-        from_the_variable.err
-    );
-
-    // A named target beats the variable. Both are set here and they name different slots, so
-    // the two sources are told apart: with only one of them set, "the target wins" and "the
-    // variable wins" reach the same workspace and nothing could see the difference. It is
-    // asserted on `clear` because `clear` is where getting it backwards throws away work.
-    let named_beats_the_variable = run(domux(&h).env("DOMUX_WORKSPACE", w2.as_str()).args([
-        "workspace",
-        "clear",
-        "workspace-1",
-    ]))
-    .await;
-    assert_eq!(named_beats_the_variable.code, Some(1));
-    assert!(
-        named_beats_the_variable
-            .err
-            .contains("workspace-1 has uncommitted or unpushed changes"),
-        "the target named on the command line is the one it acted on: {}",
-        named_beats_the_variable.err
-    );
-
-    let cleared = run(domux(&h).args(["workspace", "clear", "workspace-1", "--yes"])).await;
-    assert_eq!(cleared.code, Some(0), "{}", cleared.err);
-    assert_eq!(cleared.err, "");
-    assert_eq!(
-        cleared.out,
-        "Cleared workspace-1, branch back at origin/main\n"
-    );
-    assert!(
-        !scratch.exists(),
-        "--yes reaches the job, which cleans the tree"
-    );
-}
-
-// ---------------------------------------------------------------- project remove
-
-/// `project remove` asks the same way, from the same printer: one question laid out, its two
-/// lists under their labels, and the flag that answers it.
-#[tokio::test]
-async fn project_remove_without_yes_prints_the_confirmation_and_keeps_the_project() {
-    let mut h = Harness::start(Config::default(), 80, 24).await;
-    let (_root, _w1, _w2) = h.git_project_with_two_slots().await;
-
-    let asked = run(domux(&h).args(["project", "remove", "audrey-app"])).await;
-    assert_eq!(asked.code, Some(1));
-    assert_eq!(asked.out, "");
-    let lines: Vec<&str> = asked.err.lines().collect();
-    assert_eq!(
-        lines.first().copied(),
-        Some(
-            "refused: Remove audrey-app? It has 3 workspaces. The folder and its worktrees \
-             stay on disk."
-        ),
-        "under the same code word every other failure carries: {}",
-        asked.err
-    );
-    assert!(
-        asked
-            .err
-            .contains("Removes:\n  the record of audrey-app and its 3 workspaces"),
-        "{}",
-        asked.err
-    );
-    assert!(
-        asked.err.contains("Keeps:\n  the folder at "),
-        "{}",
-        asked.err
-    );
-    assert_eq!(lines.last().copied(), Some("Run it again with --yes."));
-    assert!(
-        h.model().projects.iter().any(|p| p.name == "audrey-app"),
-        "and asking removed nothing"
-    );
-}
+// ---------------------------------------------------------------- remove
 
 /// `--yes` answers the question, and a project that has gone leaves `project list`.
 ///
@@ -828,40 +723,27 @@ async fn project_remove_with_yes_removes_the_record_and_leaves_the_folder() {
 #[tokio::test]
 async fn workspace_create_and_list_print_json_and_project_scopes_the_list() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
-    let (_root, _w1, _w2) = h.git_project_with_two_slots().await;
+    let (root, _w1, _w2) = h.git_project_with_two_slots().await;
 
     let made = run(domux(&h).args(["workspace", "create", "--project", "audrey-app"]))
         .await
         .ok();
     assert_eq!(
         made.keys(),
-        ["base", "branch", "handle", "id", "path", "project", "setup", "tabs"],
+        ["handle", "id", "path", "project", "tabs"],
         "the fields a shell reader can act on"
     );
     let made = made.json();
-    assert_eq!(made["handle"], "workspace-3");
+    assert_eq!(made["handle"], "untitled");
     assert_eq!(
-        made["base"], "origin/main",
-        "with no --base the default is origin/HEAD"
+        made["path"],
+        root.canonicalize().unwrap().to_str().unwrap(),
+        "in the project's own directory (decision 0077)"
     );
-
-    // `--base` is the one thing about a create that the answer reports and nothing else can:
-    // the ref a slot was branched from is on no later row. A `main` that reached the server
-    // answers `main` where the default answers `origin/main`, so the two are told apart by
-    // the answer rather than by the flag having been typed.
-    let based = run(domux(&h).args([
-        "workspace",
-        "create",
-        "--project",
-        "audrey-app",
-        "--base",
-        "main",
-    ]))
-    .await
-    .ok();
-    let based = based.json();
-    assert_eq!(based["handle"], "workspace-4");
-    assert_eq!(based["base"], "main");
+    let again = run(domux(&h).args(["workspace", "create", "--project", "audrey-app"]))
+        .await
+        .ok();
+    assert_eq!(again.json()["handle"], "untitled-2");
 
     let scoped = run(domux(&h).args(["workspace", "list", "--project", "audrey-app"]))
         .await
@@ -885,8 +767,8 @@ async fn workspace_create_and_list_print_json_and_project_scopes_the_list() {
             "main",
             "workspace-1",
             "workspace-2",
-            "workspace-3",
-            "workspace-4"
+            "untitled",
+            "untitled-2"
         ]
     );
 
@@ -921,7 +803,7 @@ async fn every_m2_subcommand_and_flag_has_help_that_says_what_it_does() {
         vec!["workspace", "create", "--help"],
         vec!["workspace", "name", "--help"],
         vec!["workspace", "clear-name", "--help"],
-        vec!["workspace", "clear", "--help"],
+        vec!["workspace", "worktree", "--help"],
         vec!["workspace", "delete", "--help"],
         vec!["workspace", "list", "--help"],
         vec!["open", "--help"],

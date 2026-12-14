@@ -13,13 +13,8 @@ use domux_server::testing::{Harness, HarnessOptions};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A harness holding a git project with `workspace-1` in it, made the way the server makes
-/// one. Returns the harness and the new workspace's id.
-///
-/// This used to hand-build a worktree and write a `state.json` for the harness to load,
-/// because `workspace.create` did not exist. It does now, and a fixture the server built is
-/// the fixture these tests want: a provider reads the model and the disk, and the two agree
-/// here because one call made both.
+/// A harness holding a git project with `workspace-1` in it, a worktree on its own branch.
+/// Returns the harness and the workspace's id.
 async fn harness_with_a_slot(
     providers: Vec<Arc<dyn domux_server::facts::FactProvider>>,
 ) -> (Harness, WorkspaceId) {
@@ -28,15 +23,7 @@ async fn harness_with_a_slot(
         ..HarnessOptions::new(Config::default(), 80, 24)
     })
     .await;
-    h.git_project("main").await;
-    let made = h
-        .api(
-            "workspace.create",
-            serde_json::json!({"project": "audrey-app"}),
-        )
-        .await
-        .expect("workspace.create");
-    let workspace = WorkspaceId(made["id"].as_str().expect("an id").to_string());
+    let (_root, workspace, _) = h.git_project_with_two_slots().await;
     (h, workspace)
 }
 

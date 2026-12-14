@@ -21,13 +21,13 @@ pub mod tail;
 pub use crate::api::agent::report;
 
 use domux_core::api::Event;
-use domux_core::ids::AgentId;
+use domux_core::ids::{AgentId, WorkspaceId};
 use domux_core::model::agent::AgentState;
 use labels::WorkingWords;
 use manifests::Registry;
 use recap::RecapReader;
 use session_index::SessionIndexReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Everything about agents the core holds that is not in the Model: the caches and the
 /// declarations. None of it is persisted.
@@ -42,6 +42,9 @@ pub struct AgentsState {
     /// frame and the place of the band along a working word are both read off it, so every
     /// client on the server draws one animation (Task 17, MUX-26).
     pub tick: u64,
+    /// Each workspace and working directory a hook has offered as a worktree, so a directory
+    /// is asked about once and not on every hook (decision 0077).
+    pub worktree_offers: std::collections::HashSet<(WorkspaceId, PathBuf)>,
 }
 
 impl AgentsState {
@@ -90,6 +93,7 @@ impl Default for AgentsState {
             session_names: SessionIndexReader::default(),
             manifests: Registry::builtin(),
             tick: 0,
+            worktree_offers: Default::default(),
         }
     }
 }

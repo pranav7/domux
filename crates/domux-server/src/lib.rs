@@ -26,7 +26,6 @@ pub mod subprocess;
 pub mod testing;
 pub mod toast;
 pub mod upgrade;
-pub mod worktree_conf;
 
 use crate::core::{Core, CoreMsg};
 use crate::facts::FactProvider;

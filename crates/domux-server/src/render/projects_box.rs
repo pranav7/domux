@@ -615,7 +615,7 @@ fn line2(
     pr: Option<&Fact>,
     extras: Extras,
 ) -> Option<Line<'static>> {
-    let branch = branch.filter(|b| !w.branch_is_handle(b));
+    let branch = branch.filter(|b| !w.branch_repeats_line1(b));
     let pr_text = pr.map(|f| f.text.as_str());
     if branch.is_none() && pr_text.is_none() {
         return None;

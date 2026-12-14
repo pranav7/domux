@@ -649,9 +649,7 @@ async fn leaving_the_box_gives_the_sidebar_its_whole_list_back() {
 /// record 0059). `ClientView::filter` outlives the overlay, so a switcher that kept it would
 /// reopen showing only what the last search matched.
 ///
-/// The frame is searched whole here because the switcher's rows have no fixed row number, and
-/// the pill that `workspace.create` left is gone by then: the first letter cleared it, and no
-/// key after it sets another.
+/// The frame is searched whole here because the switcher's rows have no fixed row number.
 #[tokio::test]
 async fn the_switcher_opens_with_an_empty_filter_each_time() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
@@ -696,7 +694,7 @@ async fn the_switcher_opens_with_an_empty_filter_each_time() {
 
 /// The box scrolls to keep the cursor in view.
 ///
-/// A third slot, and 10 rows, which leaves the box six lines to draw eight in: on a taller
+/// A third workspace, and 10 rows, which leaves the box six lines to draw eight in: on a taller
 /// screen the whole list fits and a hard-coded scroll of 0 passes. The field can only be
 /// tested under the condition that makes it matter.
 #[tokio::test]
@@ -713,7 +711,7 @@ async fn the_box_scrolls_to_keep_the_cursor_in_view_when_it_cannot_show_every_ro
         .expect("the git project holds the slot");
     h.api("workspace.create", json!({ "project": project }))
         .await
-        .expect("a third slot");
+        .expect("a third workspace");
     let git_main = h
         .model()
         .project_of_workspace(&w2)
@@ -868,7 +866,7 @@ async fn the_box_takes_the_accent_and_gives_it_back() {
 /// A key in the box clears the last result, so the hint row goes back to the keys
 /// (interface spec 12.12).
 ///
-/// `workspace.create` leaves `Created workspace-2` in the hint row, and `C-h` is a global
+/// `workspace.create` leaves `Created untitled` in the hint row, and `C-h` is a global
 /// binding so it never reaches `list_key`: the pill is still showing when the box takes the
 /// keys, and the next key inside the box is what has to remove it. Nothing else in the test
 /// removes it - the clock is fixed, so `PILL_SECONDS` never passes - and the assertion is on
@@ -876,10 +874,18 @@ async fn the_box_takes_the_accent_and_gives_it_back() {
 #[tokio::test]
 async fn a_key_in_the_box_clears_the_last_result() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
-    let (_root, _w1, _w2) = h.git_project_with_two_slots().await;
+    let (_root, _w1, w2) = h.git_project_with_two_slots().await;
+    let project = h
+        .model()
+        .project_of_workspace(&w2)
+        .map(|p| p.id.to_string())
+        .expect("the git project holds the slot");
+    h.api("workspace.create", json!({ "project": project }))
+        .await
+        .expect("a workspace");
     let f = in_the_box(&mut h).await;
     assert!(
-        row(&f, 22).contains("Created workspace-2"),
+        row(&f, 22).contains("Created untitled"),
         "the create's result is still in the hint row:\n{}",
         row(&f, 22)
     );

@@ -550,10 +550,6 @@ async fn every_role_is_drawn_where_the_role_table_says() {
         .keys
         .bindings
         .insert("D".into(), "workspace.delete workspace-1".into());
-    config
-        .keys
-        .bindings
-        .insert("C".into(), "workspace.clear workspace-2".into());
     let mut h = Harness::start_with(HarnessOptions {
         theme: Some(theme.clone()),
         platform: Some("macos"),
@@ -707,11 +703,23 @@ async fn every_role_is_drawn_where_the_role_table_says() {
         .project_at(&root.canonicalize().unwrap())
         .map(|p| p.id.to_string())
         .unwrap();
-    for _ in 0..5 {
-        h.api("workspace.create", json!({"project": project}))
-            .await
-            .expect("workspace.create");
+    // Five worktrees on branches of their own, which `project.add` finds as slots.
+    for n in 1..=5 {
+        domux_server::testing::worktree_add(
+            &root,
+            &domux_server::git::slot_path(&root, n),
+            &format!("workspace-{n}"),
+            "origin/main",
+        )
+        .expect("a worktree");
     }
+    h.api("project.add", json!({"path": root.to_str().unwrap()}))
+        .await
+        .expect("project.add");
+    // And one workspace made the way `n` makes one, which leaves a pill to probe.
+    h.api("workspace.create", json!({"project": project}))
+        .await
+        .expect("workspace.create");
     let dir = tempfile::tempdir().unwrap();
     let working = transcript(dir.path(), "probe-work", None);
     let busy = transcript(dir.path(), "probe-compact", Some("Probe recap busy."));
@@ -790,18 +798,14 @@ async fn every_role_is_drawn_where_the_role_table_says() {
         &mut h,
         &theme,
         "the switcher's pill",
-        |f| f.contains("Created workspace-5"),
+        |f| f.contains("Created untitled"),
         &[
             fg(
                 "an ok pill's text in a footer",
-                text("Created workspace-5"),
+                text("Created untitled"),
                 OnPill,
             ),
-            bg(
-                "an ok pill in a footer",
-                text("Created workspace-5"),
-                PillOk,
-            ),
+            bg("an ok pill in a footer", text("Created untitled"), PillOk),
         ],
         &mut failures,
         &mut covered,
@@ -834,6 +838,7 @@ async fn every_role_is_drawn_where_the_role_table_says() {
                 WorkspaceName,
             ),
             fg("an untouched slot", text("◌ workspace-5"), FaintText),
+            fg("an untitled workspace", text("◌ untitled"), FaintText),
             fg("a branch", text("feat/probe-1"), Branch),
             fg(
                 "the separator on line 2",
@@ -1085,8 +1090,8 @@ async fn every_role_is_drawn_where_the_role_table_says() {
         &[
             fg("the question", text("Delete workspace-1?"), Question),
             fg("which workspace", text("worktrees/workspace-1"), DimText),
-            fg("what goes", text("Removes"), Text),
-            fg("what stays", text("The remote branch"), FaintText),
+            fg("what goes", text("Closes"), Text),
+            fg("what stays", text("The worktree and its branch"), FaintText),
             fg("the answer key", text("y delete"), HintKey),
             fg("what the answer does", text("y delete").skip(2), Text),
         ],
@@ -1096,30 +1101,6 @@ async fn every_role_is_drawn_where_the_role_table_says() {
     .await;
     h.key(client.clone(), "Esc").await;
     h.wait_for(client.clone(), |f| !f.contains("Delete workspace-1?"), WAIT)
-        .await;
-    h.key(client.clone(), "C-s").await;
-    h.key(client.clone(), "C").await;
-    screen(
-        &mut h,
-        &theme,
-        "the clear question",
-        |f| f.contains("Clear workspace-2?"),
-        &[
-            fg("the question", text("Clear workspace-2?"), Question),
-            fg("which workspace", text("worktrees/workspace-2"), DimText),
-            fg("what goes", text("Throws away"), Text),
-            fg(
-                "what keeps running",
-                text("Nothing in its panes"),
-                FaintText,
-            ),
-        ],
-        &mut failures,
-        &mut covered,
-    )
-    .await;
-    h.key(client.clone(), "Esc").await;
-    h.wait_for(client.clone(), |f| !f.contains("Clear workspace-2?"), WAIT)
         .await;
     h.api("switcher.open", json!({})).await.unwrap();
     h.wait_for(client.clone(), |f| f.contains("┌ Navigator"), WAIT)
@@ -1244,7 +1225,7 @@ async fn every_role_is_drawn_where_the_role_table_says() {
     h.key(client.clone(), "Esc").await;
     h.wait_for(client.clone(), |f| !f.contains("Filter ›"), WAIT)
         .await;
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
     h.wait_for(client.clone(), |f| f.contains("┌ Name"), WAIT)
         .await;
     h.type_text(client.clone(), "probe-name").await;

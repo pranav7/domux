@@ -8,11 +8,11 @@ use crate::machine::not_connected;
 use domux_core::api::{
     ApiError, Method, PaneReadParams, PaneResizeParams, PaneSendKeyParams, PaneSendTextParams,
     PaneSplitParams, PaneSwapParams, PaneTargetParams, ProjectAddParams, ProjectRemoveParams,
-    ProjectRenameParams, TabCreateParams, TabRenameParams, TabTargetParams, WorkspaceClearParams,
-    WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceRenameParams, WorkspaceTargetParams,
+    ProjectRenameParams, TabCreateParams, TabRenameParams, TabTargetParams, WorkspaceCreateParams,
+    WorkspaceDeleteParams, WorkspaceRenameParams, WorkspaceTargetParams, WorkspaceWorktreeParams,
 };
 use domux_core::ids::ClientId;
-use domux_core::machine::wire::{PROJECT_ADD_HOME, PROJECT_RENAME};
+use domux_core::machine::wire::{PROJECT_ADD_HOME, PROJECT_RENAME, WORKSPACE_WORKTREE};
 use domux_core::machine::LinkState;
 use domux_core::model::machine::not_a_machine;
 use serde::Serialize;
@@ -52,8 +52,6 @@ pub enum FollowUp {
     SelectTab,
     /// `workspace.create` says `created_pill` in the calling client's hint row.
     SayCreated,
-    /// `workspace.clear` says `cleared_pill` in the calling client's hint row.
-    SayCleared,
 }
 
 /// Where `method` runs. Every target is resolved through the resolver its handler uses, so a
@@ -158,22 +156,9 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
             let params = WorkspaceCreateParams {
                 project: Some(project.to_string()),
                 client: None,
-                ..p.clone()
             };
             let host = ctx.model.machine_of_project(&project);
             forward(ctx, host, method, params, FollowUp::SayCreated)
-        }
-        WorkspaceClear(p) => {
-            let ws = ctx.resolve_workspace_param(p.workspace.as_deref())?;
-            if asks_here(ctx, p.yes) {
-                return Ok(Routed::Local);
-            }
-            let params = WorkspaceClearParams {
-                workspace: Some(ws.to_string()),
-                yes: p.yes,
-            };
-            let host = ctx.model.machine_of_workspace(&ws);
-            forward(ctx, host, method, params, FollowUp::SayCleared)
         }
         WorkspaceDelete(p) => {
             let ws = match p.workspace.as_deref() {
@@ -208,6 +193,25 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 workspace: Some(ws.to_string()),
             };
             let host = ctx.model.machine_of_workspace(&ws);
+            forward(ctx, host, method, params, FollowUp::None)
+        }
+        // The worktree is on the machine that holds the workspace, and so is the git that
+        // lists it (decision 0077). An older machine cannot take one on and is told so here.
+        WorkspaceWorktree(p) => {
+            let ws = ctx.resolve_workspace_param(p.workspace.as_deref())?;
+            let host = ctx.model.machine_of_workspace(&ws);
+            if let Some(refused) = cannot(
+                ctx,
+                host,
+                WORKSPACE_WORKTREE,
+                "tie a workspace to a worktree",
+            ) {
+                return Ok(refused);
+            }
+            let params = WorkspaceWorktreeParams {
+                workspace: Some(ws.to_string()),
+                path: p.path.clone(),
+            };
             forward(ctx, host, method, params, FollowUp::None)
         }
         // Every project at once is this machine's own: `remove_all` leaves the copies to their

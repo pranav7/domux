@@ -11,6 +11,7 @@ use domux_core::model::agent::{Agent, AgentEvent, AgentKind, AgentReport};
 use domux_core::model::{AgentReportOutcome, Model};
 use domux_core::names::BIN_NAME;
 use serde_json::Value;
+use std::path::Path;
 
 /// One hook payload. The pane comes from `DOMUX_PANE`; the kind names the adapter.
 pub fn report(ctx: &mut Ctx, p: AgentReportParams) -> Result<Value, ApiError> {
@@ -87,6 +88,16 @@ pub fn report(ctx: &mut Ctx, p: AgentReportParams) -> Result<Value, ApiError> {
             context: None,
         });
     };
+
+    // The fallback of decision 0077: an agent that works in a worktree of the project and never
+    // said so with `workspace worktree` still has its working directory in every hook.
+    if let Some((workspace, cwd)) = ctx
+        .model
+        .agent(&agent)
+        .map(|a| (a.workspace.clone(), a.cwd.clone()))
+    {
+        super::workspace::offer_worktree(ctx, &workspace, &cwd);
+    }
 
     // No transcript is read here. The recap does not arrive with the hook that ends the turn:
     // Claude Code writes the entry minutes later, so a read on `Stop` found the turn before's
@@ -165,6 +176,11 @@ pub fn info_for(model: &Model, a: &Agent) -> AgentInfo {
         cwd: a.cwd.clone(),
         pane: a.pane.clone(),
         workspace: a.workspace.clone(),
+        workspace_name: model
+            .workspace(&a.workspace)
+            .map(|w| w.display_name())
+            .unwrap_or_default(),
+        worktree: model.worktree_of(&a.workspace).map(Path::to_path_buf),
         project: model
             .project_of_workspace(&a.workspace)
             .map(|p| p.id.clone()),

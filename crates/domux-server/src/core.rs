@@ -16,7 +16,6 @@ use crate::pane::{new_pane_emulator, PaneRuntime, SpawnRequest, PANE_TERM};
 use crate::process::ForegroundProcess;
 use crate::render::{self, RenderInput};
 use crate::upgrade::{HandedPane, Handoff};
-use crate::worktree_conf;
 use crate::{CoreDeps, LoadedConfig, ServerOptions};
 use chrono::{DateTime, Local};
 use domux_core::api::{ApiError, ErrorCode, Event, Method, Request, Response};
@@ -96,9 +95,6 @@ pub enum CoreMsg {
         outcome: JobOutcome,
         reply: Option<JobReply>,
         client: Option<ClientId>,
-        /// What the job held while it ran, to be released now that it is over. `None` for a
-        /// job that only reads. See `Core::claims`.
-        claim: Option<String>,
     },
     Snapshot {
         reply: oneshot::Sender<Model>,
@@ -165,70 +161,15 @@ pub enum CoreJob {
     /// Everything `project.add` needs from git and the filesystem, read off the core task.
     /// The path is full: `api::project::add` made it so.
     ReadProject { path: PathBuf },
-    /// The worktree, the branch and the `worktree.conf` setup of one new slot. `base` is
-    /// what the caller or the configuration asked for, not the ref it resolves to: reading
-    /// `origin/HEAD` is a fork, so `git::base_ref` runs here rather than in the handler.
-    CreateWorkspace {
-        project: ProjectId,
-        root: PathBuf,
-        slot: u32,
-        path: PathBuf,
-        branch: String,
-        base: Option<String>,
-    },
-    /// Puts a slot back at its base: `git reset --hard` and `git clean -fd` in its worktree.
-    /// The model is not touched, so nothing here comes back but the base it reset to.
-    ClearWorkspace {
+    /// `git worktree list` for the project at `root`, and `path` made canonical, so
+    /// `Core::worktree_read` can tie `workspace` to the worktree `path` is in (decision 0077).
+    /// `asked` is true for `workspace.worktree`, whose caller is told why when nothing is
+    /// tied, and false for the working directory a hook reported, which says nothing.
+    ReadWorktrees {
         workspace: WorkspaceId,
-        /// What the refusal and the pill call the slot. The job runs off the core task and
-        /// cannot read the model, so the display name travels with it.
-        name: String,
         root: PathBuf,
         path: PathBuf,
-        /// `[worktrees] base`, not the ref it resolves to: `git::base_ref` reads
-        /// `origin/HEAD`, which is a fork.
-        base: Option<String>,
-        /// False means "refuse if there is anything in the slot to lose". Only
-        /// `git::is_dirty` can answer that, and it shells out, so the gate is here.
-        yes: bool,
-    },
-    /// Removes a slot's worktree and its local branch. The record goes in the `Deleted` arm,
-    /// on the core task, after the work on disk has all worked.
-    DeleteWorkspace {
-        workspace: WorkspaceId,
-        name: String,
-        root: PathBuf,
-        path: PathBuf,
-        /// The branch the confirmation named, when it named one. The job reads the branch
-        /// itself and refuses if the two disagree: the reader consented to losing a named
-        /// branch, and losing a different one because the slot moved in between is the
-        /// surprise the question exists to prevent (principle 10).
-        ///
-        /// `None` when no branch fact had arrived, which is when the question said "its local
-        /// branch" and promised nothing specific. There is then nothing to reconcile and the
-        /// fresh read stands.
-        ///
-        /// **This holds on the key path and not on the shell path**, and the difference is not
-        /// something this field can close. A key asks and is answered in one session, so the
-        /// name the box drew is the name that arrives here. A shell prints the question in one
-        /// process and takes `--yes` in another, so the second call reads the fact again, gets
-        /// whatever it says by then, and has nothing to compare against. The fact's time to
-        /// live is 30 seconds and it refreshes on its own, so that window closes with no
-        /// action from the author.
-        ///
-        /// What that costs is bounded and worth stating exactly: the job always removes the
-        /// branch the worktree is really on, which is the right branch for that worktree, so a
-        /// shell reader can be told one name and lose a different, correct one. That is
-        /// misinformation, not misdeletion. `JobOutcome::Deleted::branch` carries what really
-        /// went so the answer names it, and carrying the name through the shell path would
-        /// mean the refusal printing a command that includes the branch, which adds a
-        /// parameter the command table fixes. Recorded as a follow-up rather than done here.
-        expected_branch: Option<String>,
-        base: Option<String>,
-        /// False means "refuse a dirty slot". `git worktree remove` has a force of its own
-        /// for modified and untracked files, but it does not see commits that were never
-        /// pushed, so `git::is_dirty` in front of it is the only guard against those.
-        force: bool,
+        asked: bool,
     },
     /// Hands one link to the desktop (decision record 0024). Nothing in the model changes,
     /// and it is a job for the one reason every other one is: it starts a process, and the
@@ -246,43 +187,6 @@ pub enum CoreJob {
     },
 }
 
-impl CoreJob {
-    /// What this job holds for as long as it runs, so a second call cannot choose the same
-    /// thing before this one has recorded it. `None` for a job that only reads the world and
-    /// lets its arm decide, which the core task already serialises (decision record 0006).
-    fn claim(&self) -> Option<String> {
-        match self {
-            CoreJob::ReadProject { .. } => None,
-            CoreJob::CreateWorkspace { project, slot, .. } => Some(slot_claim(project, *slot)),
-            // Neither chooses anything. Both are told which workspace to act on and both read
-            // the world as they find it, and the core task serialises the arms that write the
-            // model, so a second call cannot act on a stale answer (decision record 0006).
-            // Two deletes of one slot do overlap in git, and the second one loses: its
-            // `git worktree remove` fails and its arm never runs, which is loud and changes
-            // nothing. A claim would make that a `busy` refusal instead; it is not built,
-            // because nothing is corrupted by the answer that arrives today.
-            CoreJob::ClearWorkspace { .. } | CoreJob::DeleteWorkspace { .. } => None,
-            // Opening the same link twice opens it twice, which is what a reader who clicked
-            // twice asked for.
-            CoreJob::OpenLink { .. } => None,
-        }
-    }
-}
-
-/// The claim one slot number of one project stands for. Written here and read in
-/// `api::workspace::create`, so the two cannot spell it differently.
-pub fn slot_claim(project: &ProjectId, slot: u32) -> String {
-    format!("{project} workspace-{slot}")
-}
-
-/// What `worktree.conf` did for a new slot: the links and copies that were applied, and the
-/// run lines for its first pane. `None` in `Created` means the project has no
-/// `worktree.conf` at all, which is not the same as one that asked for nothing (principle 4).
-pub struct Setup {
-    pub applied: worktree_conf::Applied,
-    pub run: Vec<String>,
-}
-
 /// What a job found. Nothing here has touched the model: the `JobFinished` arm does that.
 pub enum JobOutcome {
     /// What `ReadProject` found. `default_branch` is `None` for a plain folder, and `slots`
@@ -293,33 +197,12 @@ pub enum JobOutcome {
         default_branch: Option<String>,
         slots: Vec<(u32, PathBuf)>,
     },
-    /// The worktree `CreateWorkspace` made, with everything the record and the answer need.
-    /// `base` is the ref it really branched from, which is why it comes back rather than
-    /// being worked out again here.
-    Created {
-        project: ProjectId,
-        slot: u32,
-        path: PathBuf,
-        branch: String,
-        base: String,
-        setup: Option<Setup>,
-    },
-    /// The slot `ClearWorkspace` reset, and the ref it was reset to. The base comes back
-    /// rather than being worked out again here: `git::base_ref` resolved it on the job.
-    Cleared {
+    /// What `ReadWorktrees` found: the project's worktrees as git listed them, and the path
+    /// as it is on disk. Either is an error in words when it could not be read.
+    WorktreesRead {
         workspace: WorkspaceId,
-        name: String,
-        base: String,
-    },
-    /// The slot `DeleteWorkspace` removed from disk. Its record is still in the model when
-    /// this arrives; the arm is what takes it.
-    Deleted {
-        workspace: WorkspaceId,
-        name: String,
-        /// What was really removed, not what the question proposed. The two can differ for a
-        /// caller with a command line (`CoreJob::DeleteWorkspace::expected_branch`), and a
-        /// reader who is only ever told the proposal has no way to find that out.
-        branch: String,
+        asked: bool,
+        read: Result<(PathBuf, Vec<domux_core::worktree::Worktree>), String>,
     },
     /// The link `OpenLink` handed over, in the words the row says it in.
     Opened {
@@ -523,26 +406,6 @@ pub struct Core {
     /// server: what it reports is the server's state, so every attached client reads it, and
     /// the newest is the one that is true.
     toast: Option<crate::toast::Toast>,
-    /// What the jobs in flight have chosen and not yet written into the model.
-    ///
-    /// A handler that only reads the model is safe without this, because the core task
-    /// serialises the arms that write it. A handler that **chooses** is not: it chooses when
-    /// the call arrives and its job records the choice seconds later, so a second call in
-    /// between reads a model that says the thing is still free (decision record 0006).
-    /// `workspace.create` is that shape, and this is what makes two of them at once pick two
-    /// different slot numbers instead of both picking the lowest.
-    ///
-    /// Keys are strings so the mechanism is not slot-shaped: `CoreJob::claim` names what a
-    /// job holds. `start_job` is the only writer and `job_finished` the only remover, so a
-    /// claim cannot be taken without a job to release it: a job that panics still sends
-    /// `JobFinished`, and every path out of an arm runs after the claim is already gone.
-    ///
-    /// A job that never finishes at all is the one case this does not cover. `spawn_blocking`
-    /// has no deadline, so a `git fetch` against a host that swallows packets holds its slot
-    /// number until the server stops, and later creates skip past it. The caller hangs on the
-    /// same job, so it is visible rather than silent, and the deadline belongs to the lane
-    /// (decision record 0006) rather than to the claim.
-    claims: HashSet<String>,
     /// What the start-up prune took away, in the words the switcher's footer and the
     /// sidebar's hint row print. One list for the server rather than one per client: the
     /// prune runs before any client attaches, so a per-client list would be empty for
@@ -675,7 +538,6 @@ impl Core {
             immediate_exits: HashMap::new(),
             respawn_blocked: HashSet::new(),
             facts,
-            claims: HashSet::new(),
             notes: Vec::new(),
             agents: crate::agents::AgentsState::default(),
             stay_awake: crate::stay_awake::StayAwake::new(&state_dir_for_hold),
@@ -1629,8 +1491,7 @@ impl Core {
                 outcome,
                 reply,
                 client,
-                claim,
-            } => self.job_finished(outcome, reply, client, claim),
+            } => self.job_finished(outcome, reply, client),
             CoreMsg::Snapshot { reply } => {
                 let _ = reply.send(self.model.clone());
             }
@@ -2494,7 +2355,6 @@ impl Core {
             detach_clients: Vec::new(),
             release_respawn_blocks: false,
             jobs: Vec::new(),
-            claims: &self.claims,
             defer_reply: false,
             link_areas: &link_areas,
             link_watched: &link_watched,
@@ -2552,14 +2412,6 @@ impl Core {
         }
     }
 
-    /// Runs a job on a blocking task and sends what it found back as `JobFinished`. Nothing
-    /// that shells out runs on the core task, however fast it is (decision record 0006).
-    ///
-    /// The job's claim is taken here rather than in the handler, so that taking one and
-    /// having a job to release it are the same act: a handler that took a claim and then
-    /// failed to queue its job would hold that slot number for the life of the server.
-    /// Taking it here is still early enough, because this runs inside the message that
-    /// dispatched the handler and the next call is a message of its own.
     /// Queues a job nobody is waiting on an answer to, for a caller that is not a handler.
     /// A key or a pointer gesture that starts work has no request to defer, so its outcome
     /// reaches the reader as a pill rather than as a reply.
@@ -2567,6 +2419,8 @@ impl Core {
         self.start_job(job, None, client);
     }
 
+    /// Runs a job on a blocking task and sends what it found back as `JobFinished`. Nothing
+    /// that shells out runs on the core task, however fast it is (decision record 0006).
     fn start_job(&mut self, job: CoreJob, reply: Option<JobReply>, client: Option<ClientId>) {
         // An upgrade waits for the jobs in flight, so it starts none that could keep it
         // waiting, or leave a process behind for a server that does not know it.
@@ -2580,10 +2434,6 @@ impl Core {
             return;
         }
         self.jobs_in_flight += 1;
-        let claim = job.claim();
-        if let Some(claim) = &claim {
-            self.claims.insert(claim.clone());
-        }
         let tx = self.core_tx.clone();
         let running = tokio::task::spawn_blocking(move || run_job(job));
         tokio::spawn(async move {
@@ -2599,7 +2449,6 @@ impl Core {
                     outcome,
                     reply,
                     client,
-                    claim,
                 })
                 .await;
         });
@@ -2612,14 +2461,8 @@ impl Core {
         outcome: JobOutcome,
         reply: Option<JobReply>,
         client: Option<ClientId>,
-        claim: Option<String>,
     ) {
         self.jobs_in_flight = self.jobs_in_flight.saturating_sub(1);
-        // Before the arm, and whatever the arm does with it: the job is over either way, and
-        // a claim a failure kept would hold its slot number until the server stopped.
-        if let Some(claim) = claim {
-            self.claims.remove(&claim);
-        }
         let result = match outcome {
             JobOutcome::Failed { message, code } => {
                 // A refusal is a red pill, the same line a result is a green one (interface
@@ -2649,24 +2492,11 @@ impl Core {
                 default_branch,
                 slots,
             } => self.project_read(root, default_branch, slots),
-            JobOutcome::Created {
-                project,
-                slot,
-                path,
-                branch,
-                base,
-                setup,
-            } => self.workspace_created(client.clone(), project, slot, path, branch, base, setup),
-            JobOutcome::Cleared {
+            JobOutcome::WorktreesRead {
                 workspace,
-                name,
-                base,
-            } => self.workspace_cleared(client.clone(), workspace, name, base),
-            JobOutcome::Deleted {
-                workspace,
-                name,
-                branch,
-            } => self.workspace_deleted(client.clone(), workspace, name, branch),
+                asked,
+                read,
+            } => self.worktree_read(client.as_ref(), workspace, asked, read),
             // Nothing in the model changed, and the reader is told, because the answer is on
             // another application's window and the terminal has to say the click landed
             // (principle 8).
@@ -2678,186 +2508,74 @@ impl Core {
         self.answer(result, reply, client);
     }
 
-    /// `workspace.create`'s model change: the slot record, its first tab, the pane that tab
-    /// runs, and the `worktree.conf` run lines typed into that pane.
+    /// `workspace.worktree`'s model change, and the fallback's: the worktree `path` is in,
+    /// taken on by `workspace` when the model still lets it (decision 0077). The model is
+    /// asked again here because it may have changed while git answered.
     ///
-    /// The worktree and the branch are already on disk when this runs, so nothing here can
-    /// leave a half-made workspace: every step below is in the model, and the model is only
-    /// touched once the work on disk has all worked.
-    #[allow(clippy::too_many_arguments)]
-    fn workspace_created(
+    /// A caller who asked is told why when nothing is tied. The fallback says nothing: a
+    /// working directory in the project's own checkout is the ordinary case, not a failure.
+    fn worktree_read(
         &mut self,
-        client: Option<ClientId>,
-        project: ProjectId,
-        slot: u32,
-        path: PathBuf,
-        branch: String,
-        base: String,
-        setup: Option<Setup>,
+        client: Option<&ClientId>,
+        workspace: WorkspaceId,
+        asked: bool,
+        read: Result<(PathBuf, Vec<domux_core::worktree::Worktree>), String>,
     ) -> Result<serde_json::Value, ApiError> {
-        // A failure here leaves the worktree on disk with no record pointing at it, and that
-        // is deliberate: the one way `add_slot` refuses is a slot number the model already
-        // holds, and removing the directory would then delete a workspace that is really
-        // there rather than tidying up after this call.
-        let (workspace, mut events) = self.model.add_slot(&project, slot, path.clone())?;
-        let (_tab, pane, more) = self.model.create_tab(&workspace, path.clone())?;
-        events.extend(more);
-        self.pending_events.extend(events);
-        // The pane goes through the same list every other new pane goes through, so it is
-        // started, sized and drawn the way one from `pane.split` or `tab.create` is.
-        self.apply_side_effects(vec![pane.clone()], Vec::new(), Vec::new());
-        // Typed into the pane, not run behind its back: a slow setup is then watched in the
-        // workspace it belongs to (`worktree_conf`'s own note on `run_lines`). `ran` counts
-        // what was really typed, so a pane whose process did not start reports nothing ran
-        // rather than a number nobody could see (principle 4).
-        let mut ran = 0;
-        if let (Some(setup), Some(runtime)) = (setup.as_ref(), self.panes.get_mut(&pane)) {
-            for line in &setup.run {
-                runtime.write(format!("{line}\n").as_bytes());
-                ran += 1;
+        let result = self.take_worktree(&workspace, read);
+        match (&result, asked) {
+            (Ok(name), true) => {
+                self.set_pill(client, format!("{name} works in its worktree now"), true);
             }
+            (Err(e), true) => self.set_pill(client, e.message.clone(), false),
+            (Err(e), false) => tracing::debug!(
+                "workspace {workspace} did not take on a worktree: {}",
+                e.message
+            ),
+            (Ok(_), false) => {}
         }
-        let summary = setup.as_ref().map(|setup| {
-            let mut summary = setup.applied.summary();
-            summary.ran = ran;
-            // A `worktree.conf` that asked for nothing summarises as the empty string. It is
-            // still `Some`: the file is there and it did nothing, which is a different fact
-            // from a project with no `worktree.conf` at all (principle 4).
-            summary.to_string()
-        });
-        let handle = domux_core::model::WorkspaceHandle::Slot(slot).to_string();
-        self.set_pill(client.as_ref(), api::workspace::created_pill(&handle), true);
-        let tabs = self
-            .model
-            .workspace(&workspace)
-            .map(|w| w.tabs.len())
-            .unwrap_or_default();
-        api::ok(domux_core::api::WorkspaceCreated {
-            id: workspace,
-            project,
-            handle,
-            path,
-            branch,
-            base,
-            setup: summary,
-            tabs,
-        })
+        result?;
+        api::workspace::info(&self.model, &self.facts, &workspace).and_then(api::ok)
     }
 
-    /// `workspace.clear`'s model change: the slot's exited agent records, and nothing else. Its
-    /// record, its number, its name and its tabs are what a clear keeps, and the rest of the
-    /// work all happened on disk.
-    ///
-    /// **No record goes.** A clear keeps the workspace and its panes, so every agent running
-    /// in the slot is still running and still owns its record. It used to take the records
-    /// whose session was over, and decision record 0030 left none of those to take.
-    ///
-    /// The event still goes out, because a subscriber cannot see the disk: `workspace.cleared`
-    /// carries the base the slot was put back at, which is the one thing about the reset that
-    /// was decided rather than given.
-    fn workspace_cleared(
+    /// The half of `worktree_read` that changes the model, answering with the name the
+    /// workspace has now.
+    fn take_worktree(
         &mut self,
-        client: Option<ClientId>,
-        workspace: WorkspaceId,
-        name: String,
-        base: String,
-    ) -> Result<serde_json::Value, ApiError> {
-        self.set_pill(client.as_ref(), api::workspace::cleared_pill(&name), true);
-        self.view_dirty = true;
-        let result = api::ok(domux_core::api::WorkspaceCleared {
-            id: workspace.clone(),
-            name,
-            base: base.clone(),
-        });
-        self.pending_events
-            .push(Event::WorkspaceCleared { workspace, base });
-        result
-    }
-
-    /// Drops the working word and the cached transcript keyed to a record that has just gone.
-    /// An agent id is never reissued, so nothing will ever ask for either again, and the pool
-    /// of working words is finite, so a word never released is a slot lost for the life of the
-    /// server.
-    fn forget_agent_caches(&mut self, agent: &AgentId, transcript: Option<&Path>) {
-        self.agents.forget_record(agent, transcript);
-    }
-
-    /// The same for every record of a workspace that is about to go with it, which is what a
-    /// delete takes. Called before the removal, so a removal that refuses would release a word
-    /// a record still holds. Nothing observable turns on that: a working word is picked from
-    /// the agent id and comes back the same on the next look (M3 plan assumption 34), and a
-    /// recap is re-read from the transcript.
-    fn forget_agent_caches_of(&mut self, workspace: &WorkspaceId) {
-        let doomed: Vec<(AgentId, Option<PathBuf>)> = self
+        workspace: &WorkspaceId,
+        read: Result<(PathBuf, Vec<domux_core::worktree::Worktree>), String>,
+    ) -> Result<String, ApiError> {
+        let (path, worktrees) = read.map_err(ApiError::refused)?;
+        let project = self
             .model
-            .agents_in_workspace(workspace)
-            .into_iter()
-            .map(|a| (a.id.clone(), a.transcript_path.clone()))
-            .collect();
-        for (id, transcript) in doomed {
-            self.forget_agent_caches(&id, transcript.as_deref());
-        }
-    }
-
-    /// `workspace.delete`'s model change: the panes' processes, then the record.
-    ///
-    /// The worktree and the branch are already gone when this runs, so nothing here can leave
-    /// a half-deleted workspace. `Model::remove_workspace` is what takes the record, and it
-    /// retires the workspace id and every tab and pane id under it (architecture spec 5):
-    /// nothing here retires anything itself, because one place owns that.
-    ///
-    /// The panes are collected before the record goes. `remove_workspace` takes the tabs and
-    /// the panes with it without passing through `close_pane`, so nothing else would ever kill
-    /// these PTYs and the processes would outlive the slot on screen - the same reasoning
-    /// `api::project::remove` gives for a project. The agent records go the same way, inside
-    /// `remove_workspace`; only their caches are dropped here, because the model cannot reach
-    /// them.
-    fn workspace_deleted(
-        &mut self,
-        client: Option<ClientId>,
-        workspace: WorkspaceId,
-        name: String,
-        branch: String,
-    ) -> Result<serde_json::Value, ApiError> {
-        let doomed: Vec<PaneId> = self
-            .model
-            .workspace(&workspace)
-            .map(|w| w.tabs.iter().flat_map(|t| t.layout.pane_ids()).collect())
-            .unwrap_or_default();
-        self.forget_agent_caches_of(&workspace);
-        let (handle, events) = self.model.remove_workspace(&workspace)?;
+            .project_of_workspace(workspace)
+            .ok_or_else(|| ApiError::not_found(format!("no workspace with id {workspace}")))?;
+        let worktree = domux_core::worktree::containing(&worktrees, &path)
+            .map_err(|miss| {
+                ApiError::refused(match miss {
+                    domux_core::worktree::NotAWorktree::MainCheckout => format!(
+                        "{} is in {}'s own checkout, which is main's; give a worktree of it",
+                        path.display(),
+                        project.name
+                    ),
+                    domux_core::worktree::NotAWorktree::Outside => format!(
+                        "{} is not in a worktree of {}; git worktree list names the ones it has",
+                        path.display(),
+                        project.name
+                    ),
+                })
+            })?
+            .clone();
+        let events = self.model.take_worktree(workspace, &worktree)?;
         self.pending_events.extend(events);
-        // A client that was in the slot is now pointing at a workspace the model does not
-        // hold, which no frame and no view method can answer for (principle 2). Same rule and
-        // same code as `project.remove`, which strands clients the same way.
-        let moved = api::project::reseat_stranded_clients(&mut self.model);
-        self.pending_events.extend(moved);
-        self.apply_side_effects(Vec::new(), doomed, Vec::new());
-        // The branch is named only when it is news, and when it is, it is named **instead of**
-        // the workspace rather than beside it.
-        //
-        // A slot's branch is named after its handle, so for an untouched one naming both would
-        // say `workspace-1` twice. When they differ the branch is the one thing the reader
-        // could not have worked out, and on the shell path it may not even be the name the
-        // question gave them, so it is what this line exists to carry.
-        //
-        // The name is what gives way, because the reader asked to delete that workspace and
-        // already knows which. It has to give way to something: the narrowest hint row this
-        // draws in is the Navigator's own footer, `SIDEBAR_WIDTH` less four for its border and
-        // its pad, and `Deleted {name} · {branch}` ran past it and lost the branch to an
-        // ellipsis - defeating this line exactly when it mattered. `Deleted {branch}` fits that
-        // row for a branch of 26 columns or less, and a longer one is cut from its tail rather
-        // than removed whole, because it leads.
-        // `the_hint_row_fits_a_branch_of_twenty_six_columns_and_not_twenty_seven` holds the
-        // boundary and `a_branch_too_long_for_the_hint_row_still_leads_the_result` holds the
-        // leading, so neither number here is prose nobody checks.
-        let said = if branch == handle.to_string() {
-            format!("Deleted {name}")
-        } else {
-            format!("Deleted {branch}")
-        };
-        self.set_pill(client.as_ref(), said, true);
-        api::ok(domux_core::api::Ack { ok: true })
+        // The branch and the pull request were read from the old path; the next tick reads
+        // them from the worktree.
+        self.facts.forget_workspace(workspace);
+        self.view_dirty = true;
+        Ok(self
+            .model
+            .workspace(workspace)
+            .map(|w| w.display_name())
+            .unwrap_or_default())
     }
 
     /// Puts one line of result in a client's hint row or footer (interface spec 7.3 and 12.12),
@@ -2975,7 +2693,7 @@ impl Core {
                     .iter()
                     .filter_map(|w| match w.handle {
                         WorkspaceHandle::Slot(n) => Some(n),
-                        WorkspaceHandle::Main => None,
+                        WorkspaceHandle::Main | WorkspaceHandle::Untitled(_) => None,
                     })
                     .collect()
             })
@@ -3907,31 +3625,16 @@ impl Core {
 fn run_job(job: CoreJob) -> JobOutcome {
     match job {
         CoreJob::ReadProject { path } => read_project(&path),
-        CoreJob::CreateWorkspace {
-            project,
-            root,
-            slot,
-            path,
-            branch,
-            base,
-        } => create_workspace(project, root, slot, path, branch, base),
-        CoreJob::ClearWorkspace {
+        CoreJob::ReadWorktrees {
             workspace,
-            name,
             root,
             path,
-            base,
-            yes,
-        } => clear_workspace(workspace, name, &root, &path, base, yes),
-        CoreJob::DeleteWorkspace {
+            asked,
+        } => JobOutcome::WorktreesRead {
             workspace,
-            name,
-            root,
-            path,
-            expected_branch,
-            base,
-            force,
-        } => delete_workspace(workspace, name, &root, &path, expected_branch, base, force),
+            asked,
+            read: read_worktrees(&root, &path),
+        },
         CoreJob::OpenLink {
             target,
             said,
@@ -3949,234 +3652,24 @@ fn run_job(job: CoreJob) -> JobOutcome {
     }
 }
 
-/// A git command that did not work, as an outcome. `unavailable` rather than `internal`:
-/// git ran and said no, or could not be started, and neither is a fault in domux's own
-/// reasoning.
-fn unavailable(e: crate::git::GitError) -> JobOutcome {
-    JobOutcome::Failed {
-        message: e.to_string(),
-        code: ErrorCode::Unavailable,
-    }
-}
-
-/// V1's `resetGitWorkspace`: the slot's branch back at the base, and every untracked file
-/// gone. The slot, its number, its name, its record and its tabs are untouched.
-///
-/// The dirty gate is here rather than in the handler because only `git::is_dirty` can answer
-/// it and it shells out. Every step that can refuse runs before anything is thrown away.
-///
-/// **The branch is read here, not taken from the branch fact**, and both jobs do it.
-///
-/// A slot's handle is `workspace-1` and the branch it was made on has the same name, but
-/// nothing stops the author checking out `feat/auth-cleanup` in it, so the handle cannot be
-/// used at all: acting on it would reset or delete a branch the worktree is not on and report
-/// that it had done the right thing (principle 4).
-///
-/// The fact cannot be used either, and the reason is not that it would make the guard and the
-/// action disagree with each other. It would not: one name would go to both `git::is_dirty`
-/// and the command that destroys, so they would agree, and be wrong together. The reason is
-/// that the fact can name a branch the worktree has since left. It carries a 30 second time to
-/// live, so it is already up to half a minute old when the question is composed, and from a
-/// shell the reader then types `--yes` whenever they get to it. **Neither window needs the
-/// author to do anything while the question is up.** A clear is the sharper case:
-/// `git::reset_to_base` runs `git checkout -q <branch>` in the worktree, so a stale name would
-/// move the slot onto another branch and hard-reset that one, quietly.
-///
-/// The confirmation still names the fact, because it is composed on the core task where no git
-/// command may run. `CoreJob::DeleteWorkspace::expected_branch` carries the question's answer
-/// into the job so it can refuse when the worktree has moved, which holds for a key and not for
-/// a shell: see that field for why, and for what it costs.
-fn clear_workspace(
-    workspace: WorkspaceId,
-    name: String,
+/// The worktrees of the project at `root` and `path` as it is on disk, for `ReadWorktrees`.
+/// Both sides are made canonical, so a path reached through a link compares equal to the one
+/// git prints (decision 0077).
+fn read_worktrees(
     root: &Path,
     path: &Path,
-    base: Option<String>,
-    yes: bool,
-) -> JobOutcome {
-    let branch = match crate::git::branch_of(path) {
-        Ok(branch) => branch,
-        Err(e) => return unavailable(e),
-    };
-    let base = crate::git::base_ref(root, base.as_deref());
-    if !yes {
-        match crate::git::is_dirty(path, &branch, &base) {
-            Ok(true) => {
-                return JobOutcome::Failed {
-                    message: format!(
-                        "{name} has uncommitted or unpushed changes; clear it with --yes to throw them away"
-                    ),
-                    code: ErrorCode::Refused,
-                }
-            }
-            Ok(false) => {}
-            // Not "there is nothing to lose". A guard that could not run has not passed
-            // (principle 4), and the answer it was guarding throws work away.
-            Err(e) => return unavailable(e),
-        }
-    }
-    if let Err(e) = crate::git::reset_to_base(path, &branch, &base) {
-        return unavailable(e);
-    }
-    if let Err(e) = crate::git::clean(path) {
-        return unavailable(e);
-    }
-    JobOutcome::Cleared {
-        workspace,
-        name,
-        base,
-    }
-}
-
-/// The worktree and the local branch of one slot, in that order, and nothing until every
-/// guard has passed.
-///
-/// `git worktree remove` refuses a worktree holding modified or untracked files on its own,
-/// and `force` turns that off. What it never sees is a slot holding a week of commits that
-/// were never pushed: those go with the branch and nothing brings them back, so
-/// `git::is_dirty` in front of it is the only guard against that (`git.rs` says the same at
-/// the declaration). Both are behind the one `force` the caller passed, so a reader who said
-/// "delete it anyway" says it once.
-fn delete_workspace(
-    workspace: WorkspaceId,
-    name: String,
-    root: &Path,
-    path: &Path,
-    expected_branch: Option<String>,
-    base: Option<String>,
-    force: bool,
-) -> JobOutcome {
-    // Read, not taken from the fact: `clear_workspace` above says why, and the reason is the
-    // same one both jobs turn on.
-    let branch = match crate::git::branch_of(path) {
-        Ok(branch) => branch,
-        Err(e) => return unavailable(e),
-    };
-    // The question named a branch and the worktree is on another one, so the consent that was
-    // given is not consent to this. Refusing names both and leaves everything where it is; the
-    // reader asks again and answers the truth. `conflict` is the code for exactly this: the
-    // state changed underneath the caller.
-    if let Some(expected) = expected_branch {
-        if expected != branch {
-            return JobOutcome::Failed {
-                message: format!(
-                    "{name} is on {branch} now, not {expected}, so nothing was removed; ask again"
-                ),
-                code: ErrorCode::Conflict,
-            };
-        }
-    }
-    if !force {
-        let base = crate::git::base_ref(root, base.as_deref());
-        match crate::git::is_dirty(path, &branch, &base) {
-            Ok(true) => {
-                return JobOutcome::Failed {
-                    message: format!(
-                        "{name} has uncommitted or unpushed changes; delete it with --force or commit and push first"
-                    ),
-                    code: ErrorCode::Refused,
-                }
-            }
-            Ok(false) => {}
-            // Same reasoning as the clear above, and it matters more here: the answer this
-            // guards is a worktree and a branch that nothing brings back.
-            Err(e) => return unavailable(e),
-        }
-    }
-    if let Err(e) = crate::git::worktree_remove(root, path, &branch, force) {
-        return unavailable(e);
-    }
-    JobOutcome::Deleted {
-        workspace,
-        name,
-        branch,
-    }
-}
-
-/// V1's `provisionWorkspace`, in its order: the worktree on a fresh branch from the base,
-/// then the project's `worktree.conf` read, parsed and applied.
-///
-/// Everything here forks or touches the filesystem, and `git worktree add` fetches from a
-/// machine, which is the whole reason the create is a job rather than a handler.
-///
-/// A failure adds nothing to the model, so there is never a half-made workspace record. What
-/// it could leave is a half-made worktree, and it does not: once `worktree_add` has worked,
-/// every failure below takes the worktree and its branch back out before it reports. The
-/// report is the original failure, because that is the one that says what to fix; a rollback
-/// that fails as well is named beside it, because a directory the server could not remove is
-/// something the author has to know about.
-fn create_workspace(
-    project: ProjectId,
-    root: PathBuf,
-    slot: u32,
-    path: PathBuf,
-    branch: String,
-    base: Option<String>,
-) -> JobOutcome {
-    let base = crate::git::base_ref(&root, base.as_deref());
-    if let Err(e) = crate::git::worktree_add(&root, &path, &branch, &base) {
-        return JobOutcome::Failed {
-            message: e.to_string(),
-            code: ErrorCode::Unavailable,
-        };
-    }
-    let conf = root.join(worktree_conf::CONF_PATH);
-    let text = match std::fs::read_to_string(&conf) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        // A setup file that is there and cannot be read is not a project without one:
-        // carrying on would build a slot missing the files its `worktree.conf` names and
-        // report that as a success (principle 4).
-        Err(e) => {
-            return rolled_back(
-                &root,
-                &path,
-                &branch,
-                format!("could not read {}: {e}", conf.display()),
-                ErrorCode::Internal,
-            )
-        }
-    };
-    let setup = text.map(|text| {
-        let (directives, warnings) = worktree_conf::parse(&text);
-        for warning in warnings {
-            tracing::warn!("{}: {warning}", conf.display());
-        }
-        let applied = worktree_conf::apply(&root, &path, &directives);
-        for failure in applied.failures() {
-            tracing::warn!("{}: {failure}", conf.display());
-        }
-        Setup {
-            run: worktree_conf::run_lines(&directives),
-            applied,
-        }
-    });
-    JobOutcome::Created {
-        project,
-        slot,
-        path,
-        branch,
-        base,
-        setup,
-    }
-}
-
-/// Takes a worktree this job made back out and reports `message`, naming the rollback's own
-/// failure beside it when the directory would not go.
-fn rolled_back(
-    root: &Path,
-    path: &Path,
-    branch: &str,
-    message: String,
-    code: ErrorCode,
-) -> JobOutcome {
-    match crate::git::worktree_remove(root, path, branch, true) {
-        Ok(()) => JobOutcome::Failed { message, code },
-        Err(e) => JobOutcome::Failed {
-            message: format!("{message}; and {} is still there: {e}", path.display()),
-            code,
-        },
-    }
+) -> Result<(PathBuf, Vec<domux_core::worktree::Worktree>), String> {
+    let path =
+        std::fs::canonicalize(path).map_err(|_| format!("{} does not exist", path.display()))?;
+    let listed = crate::git::worktree_list(root).map_err(|e| e.to_string())?;
+    let canonical = listed
+        .into_iter()
+        .map(|w| domux_core::worktree::Worktree {
+            path: std::fs::canonicalize(&w.path).unwrap_or(w.path),
+            ..w
+        })
+        .collect();
+    Ok((path, canonical))
 }
 
 /// What `project.add` needs to know about a path: whether it is there, whether it is a
@@ -4247,7 +3740,7 @@ fn slot_directory(root: &Path, slot: u32) -> PathBuf {
         return current;
     }
     root.join(crate::git::LEGACY_WORKTREE_DIR)
-        .join(crate::git::slot_branch(slot))
+        .join(format!("workspace-{slot}"))
 }
 
 /// The pane focused in `view`'s tab, which is the pane the reader is in or last left.
@@ -4422,9 +3915,9 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | ProjectList(_)
         | ProjectRemove(_)
         | WorkspaceList(_)
-        | WorkspaceClear(_)
         | WorkspaceDelete(_)
         | WorkspaceClearName(_)
+        | WorkspaceWorktree(_)
         | AgentList(_)
         | AgentSelf(_)
         | AgentReport(_)
@@ -4545,86 +4038,6 @@ mod tests {
             .expect("attach");
         drop(rx);
         id
-    }
-
-    /// A finished job releases the claim it held and **only** that one.
-    ///
-    /// A unit test rather than a harness one, because no fixture the harness can build tells
-    /// the two apart. `clear()` and `remove()` differ only when a third create arrives while
-    /// two are still building: with two in flight, the second has already chosen its number by
-    /// the time the first finishes, so clearing everything is harmless. Reaching the
-    /// difference end to end needs a fourth call landing inside the window between one job
-    /// finishing and the others ending - a race, and a test that is a race is a test that
-    /// inverts a mutation verdict when it flakes. Here the state is set directly and the
-    /// question is asked exactly.
-    ///
-    /// This is sufficient rather than a second best. The bridge from the invariant to the
-    /// consequence is tested link by link elsewhere: that a handler reads the claims and skips
-    /// what they hold (`a_slot_number_another_call_has_spoken_for_is_skipped`), that a job in
-    /// flight really holds its number
-    /// (`two_creates_in_flight_at_once_take_two_different_slot_numbers`), and that a number
-    /// comes back when its job ends (`a_create_that_failed_gives_its_slot_number_back`). The
-    /// one link no test exercises is arrival timing, and it carries no logic: `HashSet::remove`
-    /// does not behave differently at three keys than at two.
-    #[test]
-    fn a_finished_job_releases_its_own_claim_and_leaves_the_others_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut core = core(dir.path());
-        let (first, second) = (
-            slot_claim(&ProjectId("pr_1".into()), 1),
-            slot_claim(&ProjectId("pr_1".into()), 2),
-        );
-        core.claims.insert(first.clone());
-        core.claims.insert(second.clone());
-
-        core.job_finished(
-            JobOutcome::Failed {
-                message: "no".into(),
-                code: ErrorCode::Unavailable,
-            },
-            None,
-            None,
-            Some(first.clone()),
-        );
-
-        assert!(!core.claims.contains(&first), "its own claim is released");
-        assert!(
-            core.claims.contains(&second),
-            "and a create still building keeps its number; releasing everything here would \
-             hand workspace-2 to the next call while this one is still making it"
-        );
-    }
-
-    /// Two projects can hold the same slot number at once, so a create in one never moves the
-    /// numbering of another.
-    ///
-    /// The claim key carries the project for this reason. Without it both projects share one
-    /// key, and a second project's first slot comes out numbered 2 - permanently, since a slot
-    /// number never renumbers (architecture spec 2). Every harness fixture has one project, so
-    /// this is the shape that separates them.
-    #[test]
-    fn a_claim_in_one_project_does_not_move_another_project_s_numbering() {
-        let mut model = Model::new(7);
-        let (one, _, _) = model
-            .add_git_project(PathBuf::from("/a/audrey-app"), "main".into())
-            .unwrap();
-        let (two, _, _) = model
-            .add_git_project(PathBuf::from("/b/other-app"), "main".into())
-            .unwrap();
-        let mut claims = HashSet::new();
-        claims.insert(slot_claim(&one, 1));
-
-        let free = |project: &ProjectId| {
-            model
-                .lowest_free_slot(project, |n| claims.contains(&slot_claim(project, n)))
-                .unwrap()
-        };
-        assert_eq!(free(&one), 2, "the project holding the claim skips it");
-        assert_eq!(
-            free(&two),
-            1,
-            "and the other project's first slot is still 1"
-        );
     }
 
     /// A pill stays for `PILL_SECONDS` and then goes, so a result does not sit in the hint
@@ -5244,21 +4657,6 @@ mod tests {
         ws
     }
 
-    /// The outcome of the one job this core started, or a failure naming the wait.
-    async fn one_job(rx: &mut mpsc::Receiver<CoreMsg>) -> JobOutcome {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                match rx.recv().await {
-                    Some(CoreMsg::JobFinished { outcome, .. }) => return outcome,
-                    Some(_) => continue,
-                    None => panic!("the core's channel closed before the job reported"),
-                }
-            }
-        })
-        .await
-        .expect("the job did not report")
-    }
-
     fn delete_question(core: &mut Core) -> String {
         let method = Method::from_request(
             "workspace.delete",
@@ -5270,177 +4668,34 @@ mod tests {
             .message
     }
 
-    /// The question names the branch the branch provider observed, not the one the handle is
-    /// named after.
-    ///
-    /// The fact is set directly rather than fetched. A harness cannot reach this: its clock
-    /// is fixed, so a branch fact that has arrived once is never due again and cannot be made
-    /// to change, and racing a checkout against the provider's first tick is a test that
-    /// inverts its own verdict when it flakes. The cost is that the scenario is asserted
-    /// rather than exercised; what the fact is read for is one line in the handler, and the
-    /// job that acts on the branch reads git instead (`branch_now`).
-    ///
-    /// The slot is put on `feat/auth-cleanup` because a slot whose branch equals its handle
-    /// cannot tell "the fact" from "the handle": both answer `workspace-1`.
+    /// The question says what goes and that the worktree stays: a delete never touches git
+    /// (decision 0077).
     #[test]
-    fn the_delete_question_names_the_branch_that_was_observed() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut core = core(dir.path());
-        let _client = attached(&mut core);
-        let ws = a_slot(&mut core, dir.path());
-        core.facts.set(
-            FactKey::workspace(&ws, domux_core::facts::FACT_BRANCH),
-            Some(a_fact("feat/auth-cleanup", None)),
-        );
-        let question = delete_question(&mut core);
-        assert!(
-            question.contains("and the local branch feat/auth-cleanup and"),
-            "{question}"
-        );
-    }
-
-    /// And with no fact it names none. A question that said "the local branch workspace-1"
-    /// would promise to delete a branch nothing had looked at (principle 4).
-    ///
-    /// The pair is the point: with only the test above, an implementation that always printed
-    /// the fact and one that fell back to the handle are indistinguishable.
-    #[test]
-    fn the_delete_question_names_no_branch_when_none_was_observed() {
+    fn the_delete_question_says_the_worktree_stays_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = core(dir.path());
         let _client = attached(&mut core);
         let _ws = a_slot(&mut core, dir.path());
         let question = delete_question(&mut core);
-        assert!(
-            question.contains("and its local branch and"),
-            "the branch is spoken of without being named: {question}"
-        );
-        assert!(
-            !question.contains("the local branch workspace-1"),
-            "and the handle is not offered as one: {question}"
-        );
-    }
-
-    /// The handler carries the branch fact into the job, so the reconciliation has something
-    /// to reconcile.
-    ///
-    /// This is the caller's half, and it has to be tested through the caller: the refusal
-    /// lives in the job, and a test that hands the job an expectation directly proves the half
-    /// nothing questioned. With `expected_branch: None` in the handler the job would go ahead
-    /// and delete `workspace-1` while the reader had been told `feat/auth-cleanup`, and every
-    /// test that stops at the job stays green.
-    ///
-    /// The fact is set on the registry directly, for the reason the sibling test gives: a fixed
-    /// clock never makes a branch fact due again, so one cannot be made to go stale through the
-    /// harness. What is exercised here is the wiring from `ctx.facts` to the job, which is the
-    /// line the mutant lives on.
-    #[tokio::test]
-    async fn the_handler_carries_the_branch_the_question_named_into_the_job() {
-        let (_tmp, repo) = crate::testing::repo_with_origin("main");
-        let path = crate::git::slot_path(&repo, 1);
-        crate::git::worktree_add(&repo, &path, "workspace-1", "origin/main").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx) = core_with_providers(dir.path(), Vec::new());
-        let ws = a_slot_at(&mut core, path.clone());
-        // What the branch provider last saw. The worktree is really on `workspace-1`, so this
-        // is a fact that has gone stale, which is the state the reconciliation is about.
-        core.facts.set(
-            FactKey::workspace(&ws, domux_core::facts::FACT_BRANCH),
-            Some(a_fact("feat/auth-cleanup", None)),
-        );
-
-        core.dispatch(
-            Method::from_request(
-                "workspace.delete",
-                serde_json::json!({"workspace": "workspace-1", "yes": true}),
+        assert_eq!(
+            question,
+            format!(
+                "Delete workspace-1? Closes 0 tabs and ends what runs there. The worktree at {} and its branch stay on disk. Answer with --yes",
+                dir.path().join("workspace-1").display()
             )
-            .expect("params"),
-            None,
-        )
-        .expect("the handler queues the job and defers its answer");
-
-        match one_job(&mut rx).await {
-            JobOutcome::Failed { message, code } => {
-                assert_eq!(code, ErrorCode::Conflict, "{message}");
-                assert!(message.contains("not feat/auth-cleanup"), "{message}");
-            }
-            _ => panic!("the delete went ahead on a branch the question did not name"),
-        }
-        assert!(path.is_dir(), "and the worktree is still there");
+        );
     }
 
-    /// The job refuses when the worktree has left the branch the question named, and goes
-    /// ahead when it has not.
-    ///
-    /// Called directly rather than through the API, because the disagreement cannot be staged
-    /// end to end: the harness clock is fixed, so a branch fact that has arrived once is never
-    /// due again and cannot be made to go stale, and racing a checkout against the provider's
-    /// first tick is a test that inverts its own verdict when it flakes. The state the race
-    /// would produce is set here instead and the question asked exactly. The cost is that the
-    /// scenario is asserted rather than exercised.
-    ///
-    /// Both directions, because a job that refused every time and a job that refused the right
-    /// time answer the same on the first case alone. And the refusal asserts the worktree is
-    /// still on disk: an error code does not tell a delete that refused from one that removed
-    /// and then complained.
+    /// `esc` on the delete question keeps the workspace and `y` deletes it, and neither
+    /// touches the disk.
     #[test]
-    fn a_delete_refuses_when_the_worktree_has_left_the_branch_the_question_named() {
-        let (_tmp, repo) = crate::testing::repo_with_origin("main");
-        let path = crate::git::slot_path(&repo, 1);
-        crate::git::worktree_add(&repo, &path, "workspace-1", "origin/main").unwrap();
-        let ws = WorkspaceId("w_1".into());
-        let delete = |expected: &str| {
-            delete_workspace(
-                ws.clone(),
-                "workspace-1".to_string(),
-                &repo,
-                &path,
-                Some(expected.to_string()),
-                None,
-                false,
-            )
-        };
-
-        match delete("feat/auth-cleanup") {
-            JobOutcome::Failed { message, code } => {
-                assert_eq!(code, ErrorCode::Conflict, "{message}");
-                assert!(message.contains("is on workspace-1 now"), "{message}");
-                assert!(message.contains("not feat/auth-cleanup"), "{message}");
-            }
-            _ => panic!("a delete of a branch nobody consented to must not go ahead"),
-        }
-        assert!(path.is_dir(), "and it refused before it removed anything");
-
-        assert!(
-            matches!(delete("workspace-1"), JobOutcome::Deleted { .. }),
-            "and the branch the question named is the one it removes"
-        );
-        assert!(!path.exists());
-    }
-
-    /// `esc` on the delete question starts no job, and `y` starts one.
-    ///
-    /// The observable is the job, not the disk. A delete from a key queues work on a blocking
-    /// task and answers nothing, so a harness test that closes the question and then looks at
-    /// the worktree is racing the job it means to say never started - and it wins that race
-    /// either way. Measured: with `input::confirmed` forced to `true`, so `esc` acts as `y`,
-    /// `a_key_other_than_y_closes_the_delete_question` stays green.
-    ///
-    /// `JobFinished` is the message the job sends however it ends, so waiting for one is
-    /// waiting for the mechanism itself. The two halves share one window, which is what makes
-    /// the negative worth anything: if two seconds were not enough for a job to report, the
-    /// `y` half fails rather than the `esc` half passing quietly.
-    ///
-    /// The job runs against a slot path inside this test's own temporary directory that no
-    /// repository was ever built at, so `git rev-parse` refuses immediately and nothing is
-    /// removed anywhere.
-    #[tokio::test]
-    async fn esc_on_the_delete_question_starts_no_job_and_y_starts_one() {
-        for (key, expected) in [('y', true), ('n', false)] {
+    fn esc_on_the_delete_question_keeps_the_workspace_and_y_deletes_it() {
+        for (key, deleted) in [('y', true), ('n', false)] {
             let dir = tempfile::tempdir().unwrap();
-            let (mut core, mut rx) = core_with_providers(dir.path(), Vec::new());
+            let mut core = core(dir.path());
             let client = attached(&mut core);
-            let _ws = a_slot(&mut core, dir.path());
+            let ws = a_slot(&mut core, dir.path());
+            std::fs::create_dir_all(dir.path().join("workspace-1")).unwrap();
             core.run_action(
                 &client,
                 &domux_core::keymap::Action {
@@ -5464,18 +4719,11 @@ mod tests {
                     action: domux_term::KeyAction::Press,
                 },
             );
-            let started = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    match rx.recv().await {
-                        Some(CoreMsg::JobFinished { .. }) => return true,
-                        Some(_) => continue,
-                        None => return false,
-                    }
-                }
-            })
-            .await
-            .unwrap_or(false);
-            assert_eq!(started, expected, "{key} started a job: {started}");
+            assert_eq!(core.model.workspace(&ws).is_none(), deleted, "{key}");
+            assert!(
+                dir.path().join("workspace-1").is_dir(),
+                "{key}: the worktree's directory stays"
+            );
         }
     }
 
@@ -5497,28 +4745,29 @@ mod tests {
     /// path. The mutant this kills is `ask` looking the client up with `most_recent_client`.
     #[test]
     fn a_key_from_a_client_that_is_not_attached_opens_no_question_anywhere() {
-        for method in ["workspace.delete", "workspace.clear"] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut core = core(dir.path());
-            let watching = attached(&mut core);
-            let _ws = a_slot(&mut core, dir.path());
-            let gone = ClientId("c_gone".into());
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core(dir.path());
+        let watching = attached(&mut core);
+        let _ws = a_slot(&mut core, dir.path());
+        let gone = ClientId("c_gone".into());
 
-            let err = core
-                .dispatch_from_key(
-                    Method::from_request(method, serde_json::json!({"workspace": "workspace-1"}))
-                        .expect("params"),
-                    Some(gone.clone()),
+        let err = core
+            .dispatch_from_key(
+                Method::from_request(
+                    "workspace.delete",
+                    serde_json::json!({"workspace": "workspace-1"}),
                 )
-                .expect_err("there is no screen to put the question on");
+                .expect("params"),
+                Some(gone.clone()),
+            )
+            .expect_err("there is no screen to put the question on");
 
-            assert_eq!(err.code, ErrorCode::NotFound, "{method}: {err}");
-            assert!(err.message.contains(gone.as_str()), "{method}: {err}");
-            assert!(
-                core.model.client(&watching).unwrap().overlay.is_none(),
-                "{method}: the question must not land on somebody else's screen"
-            );
-        }
+        assert_eq!(err.code, ErrorCode::NotFound, "{err}");
+        assert!(err.message.contains(gone.as_str()), "{err}");
+        assert!(
+            core.model.client(&watching).unwrap().overlay.is_none(),
+            "the question must not land on somebody else's screen"
+        );
     }
 
     /// A confirmation opened from inside the switcher goes back to the switcher, on `esc` and
@@ -7097,11 +6346,13 @@ mod tests {
             "and its transcript is cached"
         );
 
-        core.workspace_deleted(
+        core.dispatch(
+            Method::from_request(
+                "workspace.delete",
+                serde_json::json!({"workspace": workspace.to_string(), "yes": true}),
+            )
+            .expect("params"),
             None,
-            workspace,
-            "workspace-1".into(),
-            "workspace-1".to_string(),
         )
         .expect("the workspace is deleted");
 

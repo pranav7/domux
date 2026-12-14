@@ -77,6 +77,36 @@ M3 added the agent records. `docs/milestones/m3.md` says what shipped and what i
 - **An install follows the agent's configuration directory**: `CLAUDE_CONFIG_DIR` when it names one, `--dir` over that, `~/.claude` otherwise. `docs/decisions/0036` says why. A Bedrock session runs `claude` with that variable set, so it reads no file under `~/.claude`: hooks installed there leave its row on `unknown` for the whole session. `agents::install::plan` takes the directory and reads no environment.
 - **A hook runs the binary that installed it**: `~/bin/domux` only when that path resolves to the running binary, and the running binary's own path otherwise. `docs/decisions/0040` says why. V1 installed itself at `~/bin/domux`, and a hook that runs V1 fails on every event with `unknown command "agent"`. `agents::install::hook_binary` takes both paths and reads no environment.
 
+## Workspaces
+
+Decision `0077` took worktrees out of domux's hands. Read it, then `0061` and `0065`, before
+changing any of this.
+
+- **domux makes no worktrees and removes none.** `workspace.create`, `n` in the Navigator,
+  makes an empty workspace in the project's own directory, with the lowest free handle of
+  `untitled`, `untitled-2` and on (`WorkspaceHandle::Untitled`). A key opens its tab.
+  `workspace.delete`, `D`, removes the workspace and its tabs and never touches git, so a
+  worktree and its branch stay on disk. A `workspace-N` slot in a state file is carried over and
+  never made new. `workspace.clear`, `.domux/worktree.conf` and `[worktrees] base` are retired:
+  a config file that still sets `base` gets a warning.
+- **A workspace takes on a worktree once.** `domux workspace worktree <path>` names it from the
+  pane the command runs in, as `workspace name` does. When no agent says so, an `agent.report`
+  whose working directory is in a worktree of the project does (`workspace::offer_worktree`,
+  once per directory). The rule is `Model::take_worktree` and `worktree::containing`, pure and
+  unit-tested: never `main`, never a plain folder, never a second time, only a worktree of the
+  project as `git worktree list` says and not its own checkout, and a name already set is
+  kept. Otherwise the name becomes the branch, or the folder's name when detached. The git
+  lookup is `CoreJob::ReadWorktrees`, off the core task.
+- **Taking one on moves new panes, not old ones.** The workspace's path becomes the worktree,
+  so a new pane opens there and the panes already open stay where they are. A workspace whose
+  path is its project's root has no worktree (`Model::worktree_of`), and an untitled one there
+  reads no branch fact, since the branch there is `main`'s.
+- **The keys in the Navigator** are `n` to make, `r` to name the workspace under the cursor, `R`
+  to name its project and `D` to delete. The leader table is unchanged, so `leader n` still
+  clears a workspace's name.
+- The `SessionStart` context tells the agent its workspace, whether it has a worktree and the
+  two commands, and `domux whoami` ends with the workspace and its worktree.
+
 ## Stay awake
 
 MUX-15 built it as a slice of M4, and `docs/decisions/0029` records the choices the code does
@@ -158,9 +188,9 @@ Read them before changing any of it.
   `machine::wire` that `LINK_CAPABILITIES` lists once this build does what it names. The local
   server keeps each machine's hello in `LinkRuntime.hello`, and the router refuses such a call
   before it sends it, through `Links::lacks`, in a sentence that names the machine's version and
-  the one to install (`0072`). `project.rename` is the first; `FakeLinkSpawner::route_saying`
-  gives a test a machine that says another hello.
-- A project's name is its own: `project.rename`, `domux project rename` and `N` in the Navigator
+  the one to install (`0072`). `project.rename` is the first and `workspace.worktree` another
+  (`0077`); `FakeLinkSpawner::route_saying` gives a test a machine that says another hello.
+- A project's name is its own: `project.rename`, `domux project rename` and `R` in the Navigator
   set it on whichever machine holds the project, and a blank name gives back the folder's name
   (`Model::rename_project`, `0072`). The name box is `Overlay::NameProject`.
 - The copy lives in the model: `Project.machine` and `Agent.machine` name the host, and the local

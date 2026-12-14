@@ -8,8 +8,8 @@ use serde_json::Value;
 
 /// 1 at the end of M1, 2 at M2, 3 at M3 (agent records), 4 with stay awake (decision 0029),
 /// 5 when the agent records went again (decision 0030), 6 with remotes (decision 0069), 7 when
-/// a remote became a machine (decision 0071).
-pub const SCHEMA_VERSION: u32 = 7;
+/// a remote became a machine (decision 0071), 8 with the untitled workspace (decision 0077).
+pub const SCHEMA_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateFile {
@@ -118,9 +118,16 @@ pub fn v6_to_v7(v: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// 7 to 8: nothing moves. A workspace can now have an `untitled` handle, which a build that
+/// reads up to 7 cannot read, so the number says so and that build refuses the file with the
+/// sentence that names both versions rather than setting it aside as corrupt (decision 0077).
+pub fn v7_to_v8(_: &mut Value) -> Result<(), String> {
+    Ok(())
+}
+
 /// Migrations from version N to N+1, in order. M1 had none; M2 adds the sidebar; M3 adds
-/// agents; stay awake adds its flag; 5 takes the agents away again; 6 adds remotes; and 7
-/// calls them machines.
+/// agents; stay awake adds its flag; 5 takes the agents away again; 6 adds remotes; 7
+/// calls them machines; and 8 reads untitled workspaces.
 pub const MIGRATIONS: &[Migration] = &[
     (1, v1_to_v2),
     (2, v2_to_v3),
@@ -128,6 +135,7 @@ pub const MIGRATIONS: &[Migration] = &[
     (4, v4_to_v5),
     (5, v5_to_v6),
     (6, v6_to_v7),
+    (7, v7_to_v8),
 ];
 
 pub fn snapshot(model: &Model, saved_at: &str) -> StateFile {

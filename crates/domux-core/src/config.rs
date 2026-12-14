@@ -12,7 +12,6 @@ use toml::{Spanned, Value};
 pub struct Config {
     pub keys: KeysConfig,
     pub terminal: TerminalConfig,
-    pub worktrees: WorktreesConfig,
     pub stay_awake: StayAwakeConfig,
     pub navigator: NavigatorConfig,
     /// Read by `Config::parse` from the table itself rather than by serde, so a theme name
@@ -52,14 +51,6 @@ pub struct TerminalConfig {
     /// The percentage to mix inactive pane and sidebar content toward the terminal's
     /// background (decision record 0064). 0 turns it off.
     pub dim_unfocused: u8,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorktreesConfig {
-    /// The ref a new slot branches from and a cleared slot resets to. `None` means detect
-    /// it per project from `origin/HEAD`, falling back to `main` (architecture spec 2).
-    pub base: Option<String>,
 }
 
 /// `[navigator]` (decision record 0030).
@@ -244,15 +235,13 @@ impl Default for KeysConfig {
                 ("Esc", "focus.pane"),
                 ("/", "list.filter"),
                 ("?", "help"),
-                ("n", "workspace.rename"),
-                // The project of the row under the cursor, shifted the way `X` is: `n` names
-                // a workspace and `N` the project it is in (decision 0072).
-                ("N", "project.rename"),
-                // Neither names a target, so each acts on the row under the cursor, the way
-                // `n` and `X` do. Unshifted for the one that makes a workspace and shifted
-                // for the one that takes it away, which is the rule `n` and `X` already
-                // follow (MUX-50).
-                ("c", "workspace.create"),
+                // `n` makes a workspace, `r` names the one under the cursor and `R` the
+                // project it is in (decision 0077). None names a target, so each acts on the
+                // row under the cursor, the way `X` does. Unshifted for the one that makes a
+                // workspace and shifted for the one that takes it away (MUX-50).
+                ("n", "workspace.create"),
+                ("r", "workspace.rename"),
+                ("R", "project.rename"),
                 ("D", "workspace.delete"),
                 ("Tab", "focus.next_region"),
                 // Destructive, so the key asks first: `project.remove` with no project named
@@ -332,14 +321,7 @@ pub struct Parsed {
     pub warnings: Vec<ConfigWarning>,
 }
 
-pub const KNOWN_TABLES: &[&str] = &[
-    "keys",
-    "terminal",
-    "worktrees",
-    "stay_awake",
-    "navigator",
-    "theme",
-];
+pub const KNOWN_TABLES: &[&str] = &["keys", "terminal", "stay_awake", "navigator", "theme"];
 pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
     (
         "keys",
@@ -350,11 +332,23 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
         "terminal",
         &["shell", "scrollback", "remain_on_exit", "dim_unfocused"],
     ),
-    ("worktrees", &["base"]),
     ("stay_awake", &["mode"]),
     ("navigator", &["enabled"]),
     ("theme", &["name"]),
 ];
+
+/// `[worktrees]` set `base`, the ref a slot domux made branched from. domux makes no
+/// worktrees now (decision 0077), so a file that still sets it is told so and nothing fails.
+pub const RETIRED_WORKTREES: &str = "worktrees";
+
+fn retired_worktrees_warning(text: &str) -> String {
+    let at = line_of_key(text, RETIRED_WORKTREES)
+        .map(|line| format!(" (line {line})"))
+        .unwrap_or_default();
+    format!(
+        "[worktrees]{at} is no longer read: domux makes no worktrees, so base has nothing to set; remove the table"
+    )
+}
 
 impl Config {
     /// Parses a whole file. Keys the user sets replace the defaults key by key; binding
@@ -363,6 +357,10 @@ impl Config {
         let doc: toml::Table = toml::from_str(text).map_err(|e| to_config_error(text, e))?;
         let mut warnings = Vec::new();
         for (name, value) in &doc {
+            if name == RETIRED_WORKTREES {
+                warnings.push(ConfigWarning(retired_worktrees_warning(text)));
+                continue;
+            }
             if !KNOWN_TABLES.contains(&name.as_str()) {
                 let message = match line_of_key(text, name) {
                     Some(line) => format!(
@@ -400,7 +398,6 @@ impl Config {
         let config = Config {
             keys,
             terminal: user.terminal,
-            worktrees: user.worktrees,
             stay_awake: user.stay_awake,
             navigator: user.navigator,
             theme,
@@ -723,7 +720,7 @@ mod tests {
             "with no project named, so the key acts on the row under the cursor"
         );
         assert_eq!(
-            c.keys.list.get("N").map(String::as_str),
+            c.keys.list.get("R").map(String::as_str),
             Some("project.rename"),
             "with no project named, so the key names the project of the row under the cursor"
         );
@@ -734,19 +731,22 @@ mod tests {
         );
     }
 
-    /// MUX-50 gives the two workspace operations a key of their own. Neither names a target,
-    /// so each acts on the row under the cursor, the way `X` and `n` already do.
-    ///
-    /// The case carries the warning: a key that destroys is shifted and a key that makes is
-    /// not, which is the rule `n` and `X` already follow.
+    /// `n` makes a workspace, `r` names the one under the cursor, `R` its project, and `D`
+    /// deletes it (decision 0077). None names a target, so each acts on the row under the
+    /// cursor. `c` makes nothing.
     #[test]
-    fn the_default_list_table_binds_workspace_create_and_delete() {
+    fn the_default_list_table_binds_create_rename_and_delete() {
         let c = Config::default();
+        let list = |key: &str| c.keys.list.get(key).map(String::as_str);
         assert_eq!(
-            c.keys.list.get("c").map(String::as_str),
+            list("n"),
             Some("workspace.create"),
             "unshifted, because making a workspace takes nothing away"
         );
+        assert_eq!(list("r"), Some("workspace.rename"));
+        assert_eq!(list("R"), Some("project.rename"));
+        assert_eq!(list("c"), None);
+        assert_eq!(list("N"), None);
         assert_eq!(
             c.keys.list.get("D").map(String::as_str),
             Some("workspace.delete"),
@@ -936,19 +936,21 @@ mod tests {
         );
     }
 
+    /// domux makes no worktrees, so `[worktrees] base` has nothing to set (decision 0077). A
+    /// file that still sets it loads, with one warning that says so.
     #[test]
-    fn worktrees_base_parses_and_defaults_to_absent() {
-        let parsed = Config::parse("").unwrap();
+    fn a_worktrees_table_warns_that_it_is_no_longer_read_and_the_rest_loads() {
+        let parsed = Config::parse(
+            "[terminal]\nscrollback = 500\n[worktrees]\nbase = \"origin/develop\"\ndepth = 1\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.config.terminal.scrollback, 500);
         assert_eq!(
-            parsed.config.worktrees.base, None,
-            "no base means detect it from origin/HEAD"
+            parsed.warnings,
+            [ConfigWarning(
+                "[worktrees] (line 3) is no longer read: domux makes no worktrees, so base has nothing to set; remove the table".into()
+            )]
         );
-        let parsed = Config::parse("[worktrees]\nbase = \"origin/develop\"\n").unwrap();
-        assert_eq!(
-            parsed.config.worktrees.base.as_deref(),
-            Some("origin/develop")
-        );
-        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     }
 
     #[test]
@@ -1019,18 +1021,6 @@ mod tests {
         assert_eq!(
             parsed.warnings[0].0,
             "unknown key navigator.when (line 3) is ignored"
-        );
-    }
-
-    #[test]
-    fn an_unknown_key_under_worktrees_warns_with_its_line_and_keeps_the_rest() {
-        let parsed = Config::parse("[worktrees]\nbase = \"origin/main\"\ndepth = 1\n").unwrap();
-        assert_eq!(parsed.config.worktrees.base.as_deref(), Some("origin/main"));
-        assert_eq!(parsed.warnings.len(), 1);
-        assert!(
-            parsed.warnings[0].0.contains("depth"),
-            "{:?}",
-            parsed.warnings
         );
     }
 

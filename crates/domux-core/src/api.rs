@@ -130,10 +130,11 @@ pub enum Event {
         handle: String,
         path: PathBuf,
     },
-    #[serde(rename = "workspace.cleared")]
-    WorkspaceCleared {
+    /// The workspace took on a worktree, so its new panes open at `path` (decision 0077).
+    #[serde(rename = "workspace.took_worktree")]
+    WorkspaceTookWorktree {
         workspace: WorkspaceId,
-        base: String,
+        path: PathBuf,
     },
     #[serde(rename = "workspace.deleted")]
     WorkspaceDeleted {
@@ -263,7 +264,7 @@ event_names! {
     Event::ProjectRemoved { .. } => "project.removed",
     Event::ProjectRenamed { .. } => "project.renamed",
     Event::WorkspaceCreated { .. } => "workspace.created",
-    Event::WorkspaceCleared { .. } => "workspace.cleared",
+    Event::WorkspaceTookWorktree { .. } => "workspace.took_worktree",
     Event::WorkspaceDeleted { .. } => "workspace.deleted",
     Event::WorkspaceRenamed { .. } => "workspace.renamed",
     Event::WorkspaceSwitched { .. } => "workspace.switched",
@@ -885,10 +886,10 @@ methods! {
     ProjectRename = "project.rename": ProjectRenameParams => Ack,
     WorkspaceList = "workspace.list": WorkspaceListParams => Vec<WorkspaceInfo>,
     WorkspaceCreate = "workspace.create": WorkspaceCreateParams => WorkspaceCreated,
-    WorkspaceClear = "workspace.clear": WorkspaceClearParams => WorkspaceCleared,
     WorkspaceDelete = "workspace.delete": WorkspaceDeleteParams => Ack,
     WorkspaceRename = "workspace.rename": WorkspaceRenameParams => Ack,
     WorkspaceClearName = "workspace.clear_name": WorkspaceTargetParams => Ack,
+    WorkspaceWorktree = "workspace.worktree": WorkspaceWorktreeParams => WorkspaceInfo,
     WorkspaceFocus = "workspace.focus": WorkspaceFocusParams => WorkspaceInfo,
     SwitcherOpen = "switcher.open": ClientParams => Ack,
     SwitcherClose = "switcher.close": ClientParams => Ack,
@@ -1033,33 +1034,32 @@ pub struct WorkspaceCreateParams {
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
-    pub base: Option<String>,
-    #[serde(default)]
     pub client: Option<ClientId>,
 }
 impl Params for WorkspaceCreateParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
         Ok(WorkspaceCreateParams {
             project: args.first().cloned(),
-            base: args.get(1).cloned(),
             client: None,
         })
     }
 }
 
+/// `workspace.worktree`: ties a workspace to a worktree of its project (decision 0077).
+/// `None` is the caller's own workspace, found the way `workspace.rename` finds it. `path` is
+/// full: the CLI makes a relative one full against the directory it runs in.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceClearParams {
+pub struct WorkspaceWorktreeParams {
     #[serde(default)]
     pub workspace: Option<String>,
-    #[serde(default)]
-    pub yes: bool,
+    pub path: String,
 }
-impl Params for WorkspaceClearParams {
+impl Params for WorkspaceWorktreeParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
-        Ok(WorkspaceClearParams {
-            workspace: args.first().cloned(),
-            yes: false,
+        Ok(WorkspaceWorktreeParams {
+            workspace: None,
+            path: arg::<String>(args, 0, "path")?,
         })
     }
 }
@@ -1068,25 +1068,20 @@ impl Params for WorkspaceClearParams {
 #[serde(deny_unknown_fields)]
 /// `None` is "the workspace under the cursor", which is what `D` in a Projects box means.
 ///
-/// Optional the way `WorkspaceClearParams` is, and for the same reason: a key carries no
-/// argument. It does **not** follow `clear` in what an absent target resolves to. A clear
-/// falls back to the caller's own workspace; a delete goes through
-/// `Ctx::workspace_of_cursor`, which refuses a caller that has no cursor rather than
-/// removing the worktree the shell happens to be standing in.
+/// Optional because a key carries no argument. An absent target goes through
+/// `Ctx::workspace_of_cursor`, which refuses a caller that has no cursor rather than removing
+/// the workspace the shell happens to be standing in.
 pub struct WorkspaceDeleteParams {
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
     pub yes: bool,
-    #[serde(default)]
-    pub force: bool,
 }
 impl Params for WorkspaceDeleteParams {
     fn from_args(args: &[String]) -> Result<Self, ApiError> {
         Ok(WorkspaceDeleteParams {
             workspace: args.first().cloned(),
             yes: false,
-            force: false,
         })
     }
 }
@@ -1191,30 +1186,15 @@ pub struct WorkspaceInfo {
     pub tabs: usize,
 }
 
-/// What `workspace.create` answers with. `WorkspaceInfo` cannot serve: a create has two
-/// facts of its own that no other call has, and neither may be guessed later. `base` is the
-/// ref the slot was branched from, and `setup` is what `worktree.conf` did, `None` when the
-/// project has no `worktree.conf` at all (principle 4: absent, not "linked 0, copied 0").
+/// What `workspace.create` answers with: the empty workspace it made in the project's own
+/// directory, and its one tab (decision 0077).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceCreated {
     pub id: WorkspaceId,
     pub project: ProjectId,
     pub handle: String,
     pub path: PathBuf,
-    pub branch: String,
-    pub base: String,
-    pub setup: Option<String>,
     pub tabs: usize,
-}
-
-/// What `workspace.clear` answers with. A bare `Ack` left a shell caller with no way to tell
-/// what happened without a separate `workspace.list`, so this names the workspace and the ref
-/// its branch was put back at.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkspaceCleared {
-    pub id: WorkspaceId,
-    pub name: String,
-    pub base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1347,6 +1327,13 @@ pub struct AgentInfo {
     pub cwd: PathBuf,
     pub pane: Option<PaneId>,
     pub workspace: WorkspaceId,
+    /// The workspace's name, or its handle while it has none.
+    #[serde(default)]
+    pub workspace_name: String,
+    /// The worktree the workspace works in, absent while it works in its project's own
+    /// directory (decision 0077).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
     pub project: Option<ProjectId>,
     pub tab: Option<TabId>,
     pub place: String,
@@ -1478,10 +1465,10 @@ mod tests {
         "project.rename",
         "workspace.list",
         "workspace.create",
-        "workspace.clear",
         "workspace.delete",
         "workspace.rename",
         "workspace.clear_name",
+        "workspace.worktree",
         "workspace.focus",
         "switcher.open",
         "switcher.close",
@@ -1687,7 +1674,6 @@ mod tests {
             ),
             ("workspace.list", serde_json::json!({})),
             ("workspace.create", serde_json::json!({"project": "p"})),
-            ("workspace.clear", serde_json::json!({"workspace": "w"})),
             ("workspace.delete", serde_json::json!({"workspace": "w"})),
             (
                 "workspace.rename",
@@ -1696,6 +1682,10 @@ mod tests {
             (
                 "workspace.clear_name",
                 serde_json::json!({"workspace": "w"}),
+            ),
+            (
+                "workspace.worktree",
+                serde_json::json!({"workspace": "w", "path": "/x"}),
             ),
             ("workspace.focus", serde_json::json!({"workspace": "w"})),
             ("switcher.open", serde_json::json!({})),
@@ -1818,7 +1808,6 @@ mod tests {
             ),
             ("workspace.list", serde_json::json!({})),
             ("workspace.create", serde_json::json!({"project": "p"})),
-            ("workspace.clear", serde_json::json!({"workspace": "w"})),
             ("workspace.delete", serde_json::json!({"workspace": "w"})),
             (
                 "workspace.rename",
@@ -1827,6 +1816,10 @@ mod tests {
             (
                 "workspace.clear_name",
                 serde_json::json!({"workspace": "w"}),
+            ),
+            (
+                "workspace.worktree",
+                serde_json::json!({"workspace": "w", "path": "/x"}),
             ),
             ("workspace.focus", serde_json::json!({"workspace": "w"})),
             ("switcher.open", serde_json::json!({})),
@@ -1867,7 +1860,7 @@ mod tests {
             ("project.rename", &["audrey-app", "web", "app"]),
             ("workspace.list", &[]),
             ("workspace.create", &["audrey-app"]),
-            ("workspace.clear", &[]),
+            ("workspace.worktree", &["/x/.claude/worktrees/auth"]),
             ("workspace.delete", &["workspace-1"]),
             // `D` in a Projects box, the way `X` names no project: the workspace is the row
             // under the cursor (MUX-50).
@@ -1954,7 +1947,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&del, Method::WorkspaceDelete(p) if !p.yes && !p.force),
+            matches!(&del, Method::WorkspaceDelete(p) if !p.yes),
             "delete confirms unless told not to"
         );
         let rm = Method::from_request(
@@ -1987,9 +1980,9 @@ mod tests {
                 handle: "workspace-1".into(),
                 path: PathBuf::from("/x"),
             },
-            Event::WorkspaceCleared {
+            Event::WorkspaceTookWorktree {
                 workspace: WorkspaceId("w_1".into()),
-                base: "origin/main".into(),
+                path: PathBuf::from("/x/.claude/worktrees/auth"),
             },
             Event::WorkspaceDeleted {
                 project: ProjectId("pr_1".into()),
@@ -2070,9 +2063,9 @@ mod tests {
                 handle: "workspace-1".into(),
                 path: PathBuf::from("/x"),
             },
-            Event::WorkspaceCleared {
+            Event::WorkspaceTookWorktree {
                 workspace: WorkspaceId("w_1".into()),
-                base: "origin/main".into(),
+                path: PathBuf::from("/x/.claude/worktrees/auth"),
             },
             Event::WorkspaceDeleted {
                 project: ProjectId("pr_1".into()),
@@ -2300,10 +2293,9 @@ mod tests {
     /// The M2 results, the same way `result_fields_match_the_wire_contract` pins M1's: one
     /// full literal string per struct. Params are pinned elsewhere by `deny_unknown_fields`
     /// seeing real request JSON; a result is never sent back through it, so nothing else in
-    /// this file would notice a renamed, reordered, dropped or newly added field. `setup`
-    /// and `name` are asserted as `null` on purpose, not omitted: an absent key and a `null`
-    /// key are different wire shapes, and `WorkspaceCreated.setup` in particular exists to
-    /// say "no worktree.conf at all" (principle 4), which only holds if the key is there.
+    /// this file would notice a renamed, reordered, dropped or newly added field. `name`
+    /// is asserted as `null` on purpose, not omitted: an absent key and a `null` key are
+    /// different wire shapes.
     #[test]
     fn every_m2_result_serializes_with_the_field_names_the_contract_names() {
         let project = ProjectInfo {
@@ -2368,16 +2360,13 @@ mod tests {
         let created = WorkspaceCreated {
             id: WorkspaceId("w_1".into()),
             project: ProjectId("pr_1".into()),
-            handle: "workspace-1".into(),
+            handle: "untitled".into(),
             path: PathBuf::from("/x"),
-            branch: "workspace-1".into(),
-            base: "origin/main".into(),
-            setup: None,
             tabs: 1,
         };
         assert_eq!(
             serde_json::to_string(&created).unwrap(),
-            r#"{"id":"w_1","project":"pr_1","handle":"workspace-1","path":"/x","branch":"workspace-1","base":"origin/main","setup":null,"tabs":1}"#
+            r#"{"id":"w_1","project":"pr_1","handle":"untitled","path":"/x","tabs":1}"#
         );
 
         let sidebar = SidebarResult {
@@ -2486,8 +2475,8 @@ mod tests {
         assert_eq!(m.name(), "focus.next_region");
     }
 
-    /// The two verbs that act on one record take their target the way M2's `workspace.clear`
-    /// takes its own: one optional positional, so a key can name the record it means and a key
+    /// The two verbs that act on one record take their target the way M2's
+    /// `workspace.clear_name` takes its own: one optional positional, so a key can name the record it means and a key
     /// with no argument means the record in this pane.
     #[test]
     fn the_agent_verbs_take_their_target_as_one_optional_positional_argument() {
@@ -2507,7 +2496,7 @@ mod tests {
         }
     }
 
-    /// `workspace.delete` takes its target the way `workspace.clear` and the agent verbs take
+    /// `workspace.delete` takes its target the way `workspace.clear_name` and the agent verbs take
     /// theirs: one optional positional, so `D` on a row can mean "this one" (MUX-50).
     ///
     /// Absent is not the same as "the workspace this shell is in". What an absent target
@@ -2603,6 +2592,8 @@ mod tests {
             cwd: PathBuf::from("/x"),
             pane: Some(PaneId("p_1234".into())),
             workspace: WorkspaceId("w_1".into()),
+            workspace_name: "auth".into(),
+            worktree: None,
             project: Some(ProjectId("pr_1".into())),
             tab: Some(TabId("t_1".into())),
             place: "audrey-app › workspace-1 › 2".into(),
@@ -2612,7 +2603,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
-            r#"{"id":"a_5e21","kind":"claude","name":"auth cleanup","session_id":"s1","state":"working","unseen":false,"recap":"ran the tests","reason":null,"cwd":"/x","pane":"p_1234","workspace":"w_1","project":"pr_1","tab":"t_1","place":"audrey-app › workspace-1 › 2","started_at":"2026-09-09T12:00:00Z","last_activity_at":"2026-09-09T12:05:00Z"}"#
+            r#"{"id":"a_5e21","kind":"claude","name":"auth cleanup","session_id":"s1","state":"working","unseen":false,"recap":"ran the tests","reason":null,"cwd":"/x","pane":"p_1234","workspace":"w_1","workspace_name":"auth","project":"pr_1","tab":"t_1","place":"audrey-app › workspace-1 › 2","started_at":"2026-09-09T12:00:00Z","last_activity_at":"2026-09-09T12:05:00Z"}"#
         );
         // A machine's record names its host, and only a machine's record has the key at all
         // (decision 0069).

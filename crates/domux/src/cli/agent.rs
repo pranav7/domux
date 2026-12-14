@@ -171,11 +171,22 @@ pub fn lines_for(a: &AgentInfo) -> String {
     out
 }
 
-/// `whoami`: the agent in this pane.
+/// `whoami`: the agent in this pane, then its workspace and the worktree that workspace
+/// works in (decision 0077).
 pub async fn whoami() -> anyhow::Result<()> {
     let pane = location::pane_from_env();
     let a: AgentInfo = call_as("agent.self", json!({ "pane": pane })).await?;
-    print_line(&lines_for(&a))
+    print_line(&format!("{}\n{}", lines_for(&a), workspace_line(&a)))
+}
+
+/// `workspace auth · worktree /repo/.claude/worktrees/auth`, or `no worktree` while the
+/// workspace works in its project's own directory.
+pub fn workspace_line(a: &AgentInfo) -> String {
+    let worktree = match &a.worktree {
+        Some(path) => format!("worktree {}", path.display()),
+        None => "no worktree".to_string(),
+    };
+    format!("  workspace {} · {worktree}", a.workspace_name)
 }
 
 // `send`, `read` and `wait`: the three messaging verbs the `SessionStart` block names. Their
@@ -253,6 +264,8 @@ mod tests {
             cwd: PathBuf::from("/repo/audrey-app"),
             pane: Some(PaneId("p_8f2a".into())),
             workspace: WorkspaceId("w_c3a1".into()),
+            workspace_name: "main".into(),
+            worktree: None,
             project: None,
             tab: None,
             place: "audrey-app › main › 1".into(),
@@ -260,6 +273,18 @@ mod tests {
             last_activity_at: "2026-09-04T14:32:00+00:00".into(),
             machine: None,
         }
+    }
+
+    #[test]
+    fn whoami_names_the_workspace_and_its_worktree_or_says_it_has_none() {
+        let mut a = info();
+        assert_eq!(workspace_line(&a), "  workspace main · no worktree");
+        a.workspace_name = "feat/auth".into();
+        a.worktree = Some(PathBuf::from("/repo/audrey-app/.claude/worktrees/auth"));
+        assert_eq!(
+            workspace_line(&a),
+            "  workspace feat/auth · worktree /repo/audrey-app/.claude/worktrees/auth"
+        );
     }
 
     #[test]

@@ -579,8 +579,9 @@ mod tests {
         assert_eq!(list("list.down").as_deref(), Some("j"));
         assert_eq!(list("list.activate").as_deref(), Some("Enter"));
         assert_eq!(list("focus.pane").as_deref(), Some("Esc"));
-        assert_eq!(list("workspace.rename").as_deref(), Some("n"));
-        assert_eq!(list("project.rename").as_deref(), Some("N"));
+        assert_eq!(list("workspace.create").as_deref(), Some("n"));
+        assert_eq!(list("workspace.rename").as_deref(), Some("r"));
+        assert_eq!(list("project.rename").as_deref(), Some("R"));
     }
 
     #[test]

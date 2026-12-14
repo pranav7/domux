@@ -695,11 +695,6 @@ impl Core {
                     self.set_pill(Some(client), api::workspace::created_pill(handle), true);
                 }
             }
-            FollowUp::SayCleared => {
-                if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
-                    self.set_pill(Some(client), api::workspace::cleared_pill(name), true);
-                }
-            }
         }
     }
 
@@ -1567,11 +1562,10 @@ mod tests {
         assert_eq!(params["dir"], "right");
     }
 
-    /// A `workspace.create` on a machine runs git there for seconds. It moves no input, so
-    /// nothing waits behind it: not the leader, not a key to the machine's pane, not a key to a
-    /// pane of this machine.
+    /// A `workspace.create` on a machine moves no input, so nothing waits behind it: not the
+    /// leader, not a key to the machine's pane, not a key to a pane of this machine.
     #[test]
-    fn a_slow_workspace_create_on_a_machine_holds_no_key() {
+    fn a_workspace_create_on_a_machine_holds_no_key() {
         let dir = tempfile::tempdir().unwrap();
         let (mut core, mut rx, client) = core_on_a_machine_tab(dir.path());
         sent(&mut rx);
@@ -1579,7 +1573,6 @@ mod tests {
         core.dispatch(
             Method::WorkspaceCreate(domux_core::api::WorkspaceCreateParams {
                 project: Some(project),
-                base: None,
                 client: Some(client.clone()),
             }),
             Some(client.clone()),
@@ -1635,7 +1628,6 @@ mod tests {
         core.dispatch(
             Method::WorkspaceCreate(domux_core::api::WorkspaceCreateParams {
                 project: Some(project),
-                base: None,
                 client: Some(client.clone()),
             }),
             Some(client.clone()),

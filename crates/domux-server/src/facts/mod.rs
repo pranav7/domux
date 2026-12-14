@@ -224,6 +224,15 @@ impl FactRegistry {
         }
     }
 
+    /// Drops everything about one workspace, so the next tick reads it afresh. A workspace
+    /// that took on a worktree works somewhere else now, and its branch and pull request were
+    /// read from where it worked before (decision 0077).
+    pub fn forget_workspace(&mut self, workspace: &WorkspaceId) {
+        let other = |key: &FactKey| key.workspace_id() != Some(workspace);
+        self.facts.retain(|k, _| other(k));
+        self.started.retain(|k, _| other(k));
+    }
+
     /// Drops everything about a workspace or a project the model no longer holds.
     ///
     /// Ids are drawn from a 16 bit space and `retire` only remembers the closed ones while
@@ -406,7 +415,13 @@ fn targets(
                 now,
             }),
             ProviderScope::Workspace => {
-                for w in &project.workspaces {
+                // An untitled workspace in the project's own directory has no branch of its
+                // own: the branch there is main's (decision 0077).
+                let own = |w: &&domux_core::model::Workspace| {
+                    !matches!(w.handle, domux_core::model::WorkspaceHandle::Untitled(_))
+                        || w.path != project.root
+                };
+                for w in project.workspaces.iter().filter(own) {
                     let branch = facts
                         .get(&FactKey::workspace(&w.id, domux_core::facts::FACT_BRANCH))
                         .map(|f| f.text.clone());

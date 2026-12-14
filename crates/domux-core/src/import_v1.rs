@@ -246,10 +246,9 @@ pub fn plan(sessions: &[V1Session], exists: &dyn Fn(&Path) -> bool) -> ImportPla
         projects: projects
             .into_iter()
             .map(|mut building| {
-                building.workspaces.sort_by_key(|(handle, _)| match handle {
-                    WorkspaceHandle::Main => (0, 0),
-                    WorkspaceHandle::Slot(n) => (1, *n),
-                });
+                building
+                    .workspaces
+                    .sort_by_key(|(handle, _)| handle.order());
                 PlannedProject {
                     root: building.root,
                     workspaces: building.workspaces.into_iter().map(|(_, w)| w).collect(),
