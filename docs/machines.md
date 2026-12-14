@@ -18,7 +18,7 @@ AUDREY ─────────────────────
 
 AUDREY-APP ─────────────────
   main
-  └ claude ◉
+  └ ■ claude ◉
 ```
 
 The globe is the Nerd Font glyph U+F0AC. Ghostty bundles the Nerd Font symbols; another terminal
