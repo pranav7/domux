@@ -18,6 +18,12 @@ notes, and a missing or empty section stops the release. Versions follow
   image under `pasted/` in its state directory and the agent is given its path. Both machines
   need this version.
 
+### Fixed
+
+- An agent whose tool runs for more than ten minutes, such as a long build or a
+  `gh pr checks --watch`, stays on working rather than moving to unknown. Run
+  `domux install claude --apply` again so that a tool that fails or is cancelled is seen to end.
+
 ## [0.1.5] - 2026-12-09
 
 Machine rows, project names, ssh fixes

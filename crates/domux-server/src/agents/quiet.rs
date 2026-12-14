@@ -11,6 +11,11 @@
 //! standing still is the session standing still. It costs one `stat` per busy record per tick,
 //! beside the read `agents::recap` already does.
 //!
+//! A tool call is the one silence that is not a stop. Claude Code writes the call and then
+//! nothing until the tool returns, so a `gh pr checks --watch`, a long build or a wait on a
+//! background task leaves the file standing for as long as it runs. A record whose hooks say a
+//! tool is running does not go quiet, however long it takes (decision record 0075).
+//!
 //! Nothing here guesses what the agent is doing. `unknown` says an agent is running and
 //! nothing is reporting, which is exactly what has been established, and the next hook takes
 //! the row back.
@@ -41,6 +46,7 @@ pub fn poll(model: &mut Model, now: SystemTime) -> Vec<Event> {
         // A machine's record goes quiet on the machine, whose tree says so (decision 0069).
         .filter(|a| a.machine.is_none())
         .filter(|a| matches!(a.state, AgentState::Working | AgentState::Compacting))
+        .filter(|a| a.open_tools == 0)
         .filter(|a| {
             a.transcript_path
                 .as_deref()
@@ -156,6 +162,19 @@ mod tests {
             poll(&mut model, now).is_empty(),
             "a second pass has nothing left to move"
         );
+    }
+
+    /// A tool that runs for an hour writes nothing to the transcript while it runs, and the
+    /// agent is working the whole time (decision record 0075).
+    #[test]
+    fn a_working_record_with_a_tool_running_stands_however_long_its_transcript_stands_still() {
+        let (mut model, now, _dir) = model_with(AgentState::Working, AFTER * 6);
+        model.agents[0].open_tools = 1;
+        assert!(poll(&mut model, now).is_empty());
+        assert_eq!(model.agents[0].state, AgentState::Working);
+        model.agents[0].open_tools = 0;
+        poll(&mut model, now);
+        assert_eq!(model.agents[0].state, AgentState::Unknown, "the tool ended");
     }
 
     #[test]

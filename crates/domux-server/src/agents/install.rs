@@ -326,7 +326,7 @@ fn patch_hooks(root: &mut Map<String, Value>, events: &[&str], command: &str) {
     }
     for event in events {
         let entry = match *event {
-            "PreToolUse" | "PostToolUse" | "PermissionRequest" => {
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest" => {
                 json!({"matcher": "*", "hooks": [{"type": "command", "command": command}]})
             }
             _ => json!({"hooks": [{"type": "command", "command": command}]}),

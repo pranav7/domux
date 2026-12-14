@@ -227,6 +227,56 @@ async fn a_working_record_nothing_reports_on_falls_back_to_unknown() {
     assert_eq!(only_agent(&h).state, AgentState::Working);
 }
 
+/// A tool call writes nothing to the transcript while it runs, so a `gh pr checks --watch` that
+/// ran for half an hour moved a working row to `unknown` ten minutes in. A record whose hooks
+/// say a tool is running stands, and goes quiet again once the tool ends, including a tool that
+/// was cancelled, which sends `PostToolUseFailure` (decision record 0075).
+#[tokio::test]
+async fn a_working_record_with_a_tool_running_does_not_go_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("s.jsonl");
+    std::fs::write(&transcript, "{}\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&transcript)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::now()
+                - domux_server::agents::quiet::AFTER
+                - std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let pane = h.focused_pane(h.client.clone());
+    let with_path = |event: &str| {
+        payload(
+            event,
+            json!({"transcript_path": transcript.to_str().unwrap()}),
+        )
+    };
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+        h.report(pane.clone(), AgentKind::Claude, &with_path(event))
+            .await;
+    }
+    tokio::time::sleep(A_TICK).await;
+    let a = only_agent(&h);
+    assert_eq!(a.state, AgentState::Working, "the tool is still running");
+    assert_eq!(a.open_tools, 1);
+
+    // The tool was cancelled. Nothing runs, and the transcript still stands.
+    h.report(
+        pane.clone(),
+        AgentKind::Claude,
+        &with_path("PostToolUseFailure"),
+    )
+    .await;
+    let a = h
+        .wait_for_agent(|a| a.state == AgentState::Unknown, TICK)
+        .await;
+    assert_eq!(a.state, AgentState::Unknown);
+    assert_eq!(a.open_tools, 0);
+}
+
 /// MUX-28, both halves, at the level the author met them.
 ///
 /// A turn the agent has not recapped shows no recap, however much it has said: M3 filled the

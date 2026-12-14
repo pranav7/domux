@@ -1923,6 +1923,7 @@ impl Model {
         }
         a.last_activity_at = now.to_string();
         a.state = to;
+        a.open_tools = agent::open_tools(a.open_tools, event);
         let id = a.id.clone();
         if from != to {
             events.push(Event::AgentStateChanged {

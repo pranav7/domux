@@ -176,6 +176,26 @@ pub fn transition(state: AgentState, event: AgentEvent) -> Option<AgentState> {
     })
 }
 
+/// How many tool calls are open after `event`, given `open` before it (decision record 0075).
+///
+/// A tool call is open from its `PreToolUse` to its `PostToolUse`. Claude Code's
+/// `PostToolUseFailure`, which is what a tool that failed or was cancelled sends, reads as
+/// `PostToolUse`. The count is a count rather than a flag because an agent can run tools side
+/// by side, and one that ends does not end the other. The hooks that bound a turn, its start,
+/// its prompt and its end, set it to zero, so a close that never arrived does not outlive the
+/// turn it belonged to. Every other event leaves it as it is.
+pub fn open_tools(open: u32, event: AgentEvent) -> u32 {
+    use AgentEvent::*;
+    match event {
+        PreToolUse => open.saturating_add(1),
+        PostToolUse => open.saturating_sub(1),
+        SessionStart | UserPromptSubmit | Stop => 0,
+        Observed | Notification | PreCompact | PostCompact | SessionEnd | ProcessGone | Quiet => {
+            open
+        }
+    }
+}
+
 /// True when moving from `from` to `to` turns `unseen` on: an agent arrives at waiting, or goes
 /// from working to idle (interface spec 6.5).
 ///
@@ -227,6 +247,11 @@ pub struct Agent {
     /// From the hook payload; the recap reader reads its tail.
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
+    /// The tool calls the hooks say are running, from `open_tools`. While one is, the
+    /// transcript can stand still for as long as the tool takes, so the record does not go
+    /// quiet (decision record 0075).
+    #[serde(default)]
+    pub open_tools: u32,
     pub source: AgentSource,
     /// The host of the machine whose record this is a copy of, or `None` for a record of this
     /// machine (decision 0069). Absent from a local record's JSON, so a machine's own
@@ -265,6 +290,7 @@ impl Agent {
             workspace,
             last_pane: Some(pane),
             transcript_path: None,
+            open_tools: 0,
             source,
             machine: None,
         }
@@ -402,6 +428,29 @@ mod tests {
             ],
         ),
     ];
+
+    /// Every event, in `AgentEvent::ALL` order, from one open tool call.
+    const OPEN_TOOLS_FROM_ONE: [u32; 12] = [1, 0, 0, 2, 0, 1, 1, 1, 0, 1, 1, 1];
+
+    #[test]
+    fn open_tools_matches_the_table_for_every_event() {
+        for (i, event) in AgentEvent::ALL.iter().enumerate() {
+            assert_eq!(open_tools(1, *event), OPEN_TOOLS_FROM_ONE[i], "{event:?}");
+        }
+    }
+
+    #[test]
+    fn open_tools_never_goes_below_zero() {
+        assert_eq!(open_tools(0, PostToolUse), 0);
+    }
+
+    #[test]
+    fn open_tools_counts_tools_run_side_by_side() {
+        let open = [PreToolUse, PreToolUse, PostToolUse]
+            .into_iter()
+            .fold(0, open_tools);
+        assert_eq!(open, 1, "one tool ended and the other still runs");
+    }
 
     #[test]
     fn transition_matches_the_table_for_every_state_and_event_pair() {
