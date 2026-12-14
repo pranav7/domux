@@ -12,13 +12,16 @@ use std::path::PathBuf;
 /// The Claude Code events the installer writes for Claude, in the order it writes them. V1
 /// installs eight; V2 adds `PostToolUse` because the state machine names it as a working event
 /// (architecture spec 3.3, M3 plan assumption 19), and `StopFailure` because a turn that dies
-/// on an API error ends there and never reaches `Stop` (decision record 0057).
-pub const EVENTS_CLAUDE: [&str; 10] = [
+/// on an API error ends there and never reaches `Stop` (decision record 0057), and
+/// `PostToolUseFailure` because a tool that failed or was cancelled ends there and never
+/// reaches `PostToolUse` (decision record 0075).
+pub const EVENTS_CLAUDE: [&str; 11] = [
     "SessionStart",
     "SessionEnd",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PostToolUseFailure",
     "Notification",
     "PreCompact",
     "PostCompact",
@@ -116,13 +119,15 @@ pub const CLAUDE_NOTIFICATIONS_THAT_WAIT: [&str; 5] = [
 ///
 /// `StopFailure` is the other end of a turn: Claude Code sends it in place of `Stop` when the
 /// turn died on an API error, so it is the same event here (decision record 0057).
+/// `PostToolUseFailure` is the same for a tool: it ends a tool call that failed or was
+/// cancelled, so it reads as `PostToolUse` (decision record 0075).
 pub fn parse_claude(v: &Value) -> AgentReport {
     let event = match string(v, "hook_event_name").as_deref() {
         Some("SessionStart") => Some(AgentEvent::SessionStart),
         Some("SessionEnd") => Some(AgentEvent::SessionEnd),
         Some("UserPromptSubmit") => Some(AgentEvent::UserPromptSubmit),
         Some("PreToolUse") => Some(AgentEvent::PreToolUse),
-        Some("PostToolUse") => Some(AgentEvent::PostToolUse),
+        Some("PostToolUse") | Some("PostToolUseFailure") => Some(AgentEvent::PostToolUse),
         Some("Notification") => claude_notification_event(v),
         Some("PreCompact") => Some(AgentEvent::PreCompact),
         Some("PostCompact") => Some(AgentEvent::PostCompact),
@@ -253,6 +258,7 @@ mod tests {
             ("user_prompt_submit", AgentEvent::UserPromptSubmit),
             ("pre_tool_use", AgentEvent::PreToolUse),
             ("post_tool_use", AgentEvent::PostToolUse),
+            ("post_tool_use_failure", AgentEvent::PostToolUse),
             ("notification", AgentEvent::Notification),
             ("pre_compact", AgentEvent::PreCompact),
             ("post_compact", AgentEvent::PostCompact),

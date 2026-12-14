@@ -347,6 +347,8 @@ impl Model {
                     workspace: WorkspaceId(pass.get(&a.workspace)),
                     last_pane: pane,
                     transcript_path: None,
+                    // Only the machine's own quiet reads it.
+                    open_tools: 0,
                     // The tree does not say who made the record on the machine.
                     source: AgentSource::Hook,
                     machine: Some(host.to_string()),
