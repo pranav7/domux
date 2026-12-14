@@ -2174,6 +2174,7 @@ impl Core {
         let links = self.links.states();
         let agents = agents_view(&self.model, &self.facts, &mut self.agents, &links, now);
         let view = self.model.client(client)?;
+        let agents = agents.for_client(focused_pane(&self.model, view));
         let input = RenderInput {
             model: &self.model,
             facts: &self.facts,
@@ -3842,6 +3843,8 @@ impl Core {
                     .theme
                     .get(&self.config.themes, &view.caps.colors, view.desktop),
             };
+            // The shared view, with this client's focused pane, which decides the accented mark.
+            let agents = agents.for_client(focused_pane(&self.model, &view));
             let input = RenderInput {
                 model: &self.model,
                 facts: &self.facts,
@@ -4247,6 +4250,11 @@ fn slot_directory(root: &Path, slot: u32) -> PathBuf {
         .join(crate::git::slot_branch(slot))
 }
 
+/// The pane focused in `view`'s tab, which is the pane the reader is in or last left.
+fn focused_pane(model: &Model, view: &ClientView) -> Option<PaneId> {
+    model.tab(&view.tab).map(|t| t.focused.clone())
+}
+
 /// One `AgentsView`: the records in sort order, their places, and this frame's glyph and
 /// working words.
 ///
@@ -4285,6 +4293,12 @@ pub(crate) fn agents_view(
         let pr = branch
             .as_ref()
             .and_then(|_| facts.get(&FactKey::agent(&a.id, FACT_PR)).cloned());
+        // The tab holding the agent's pane, whose layout says where the pane sits in it.
+        let tab = a
+            .pane
+            .as_ref()
+            .and_then(|pane| model.pane_location(pane))
+            .and_then(|at| model.tab(&at.tab));
         entries.push(AgentEntry {
             id: a.id.clone(),
             pane_name: a
@@ -4309,12 +4323,20 @@ pub(crate) fn agents_view(
             branch,
             pr,
             number: numbered.iter().position(|id| *id == &a.id).map(|i| i + 1),
+            pane: a.pane.clone(),
+            tab: tab.map(|t| t.id.clone()),
+            mark: a
+                .pane
+                .as_ref()
+                .zip(tab)
+                .and_then(|(pane, t)| t.layout.mark_of(pane)),
         });
     }
     AgentsView {
         agents: entries,
         tick: state.tick,
         now,
+        focused: None,
     }
 }
 

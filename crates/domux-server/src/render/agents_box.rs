@@ -1,4 +1,4 @@
-//! The Agents box's rows: `[dot] [session name or kind] [activity]` over
+//! The Agents box's rows: `[pane mark] [session name or kind] [activity]` over
 //! `[kind ·] project › workspace [› tab]`, then the recap in the agents overlay (interface
 //! spec 6.2 and 6.3). One grammar on every surface, written once here: the sidebar drops the
 //! tab and the recap, the agents overlay keeps both, and nothing else differs.
@@ -12,8 +12,9 @@ use crate::render::theme::{self, color};
 use chrono::{DateTime, Local};
 use domux_core::facts::Fact;
 use domux_core::fuzzy::FIELD_SEPARATOR;
-use domux_core::ids::{AgentId, WorkspaceId};
+use domux_core::ids::{AgentId, PaneId, TabId, WorkspaceId};
 use domux_core::model::agent::{AgentKind, AgentState};
+use domux_core::model::layout::PaneMark;
 use domux_core::text::{display_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
 use ratatui::style::{Color, Modifier, Style};
@@ -50,6 +51,10 @@ pub const MAX_NUMBER: usize = 9;
 /// The corner an agent row wears under its workspace in the Navigator. Two cells, like the
 /// hollow glyph on an untouched slot, so every name in the box starts in one column.
 pub const NEST: &str = "└ ";
+
+/// The cells the pane mark takes before the name: the mark, or a blank where it cannot be
+/// known, then one blank (decision record 0076).
+const MARK_CELLS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowForm {
@@ -126,6 +131,14 @@ pub struct AgentEntry {
     /// lists a workspace's agents in this order and writes the number at the end of the row
     /// while a key opens it (decision record 0064). Absent for an agent with no row there.
     pub number: Option<usize>,
+    /// The pane the agent runs in, and the tab that holds it. Absent when the model holds
+    /// neither, as for a record whose pane has gone.
+    pub pane: Option<PaneId>,
+    pub tab: Option<TabId>,
+    /// Where that pane sits in its tab's layout, which the row draws before the name. Absent
+    /// when the tab's layout is not known, and then the row draws a blank cell rather than a
+    /// guess (decision record 0076).
+    pub mark: Option<PaneMark>,
 }
 
 /// What the renderer reads. The core builds one per frame.
@@ -138,6 +151,10 @@ pub struct AgentsView {
     /// counter is the core's, so every client on the same server draws the same frame.
     pub tick: u64,
     pub now: DateTime<Local>,
+    /// The pane focused in the tab of the client this view is drawn for. The view is built
+    /// once a frame with none, and `for_client` names it for each client, because each client
+    /// has a tab of its own. It decides which mark is drawn in `accent` (decision record 0076).
+    pub focused: Option<PaneId>,
 }
 
 impl AgentsView {
@@ -148,7 +165,31 @@ impl AgentsView {
             agents: Vec::new(),
             tick: 0,
             now,
+            focused: None,
         }
+    }
+
+    /// This view as one client draws it: the same rows, with `focused` naming that client's
+    /// focused pane.
+    pub fn for_client(&self, focused: Option<PaneId>) -> AgentsView {
+        AgentsView {
+            focused,
+            ..self.clone()
+        }
+    }
+
+    /// Whether `a` is the other agent in the tab whose focused pane holds an agent: the half
+    /// the reader is not in, whose mark is drawn in `accent` (decision record 0076).
+    fn is_partner(&self, a: &AgentEntry) -> bool {
+        let Some(focused) = &self.focused else {
+            return false;
+        };
+        a.tab.is_some()
+            && a.pane.as_ref() != Some(focused)
+            && self
+                .agents
+                .iter()
+                .any(|b| b.pane.as_ref() == Some(focused) && b.tab == a.tab)
     }
 }
 
@@ -309,8 +350,9 @@ fn row(theme: &Theme, a: &AgentEntry, view: &AgentsView, form: RowForm, width: u
     )
 }
 
-/// One agent under the workspace it runs in: the arrow, then the name and the activity
-/// (decision record 0030; artboard 9, frame 9.2 is the specification).
+/// One agent under the workspace it runs in: the arrow, the pane mark, then the name and the
+/// activity (decision record 0030; artboard 9, frame 9.2 is the specification; decision record
+/// 0076 adds the mark).
 ///
 /// The place is not on it. The project is the header above and the workspace is the row above
 /// that, so repeating either here is the reading MUX-21 complained of, one level deeper. What
@@ -341,7 +383,7 @@ fn nested_row(
         Style::default().fg(color(theme, Role::FaintText)),
     )];
     let tail = if form == RowForm::NestedWide {
-        let name = display_width(&label_text(a)).min(NAME_FLOOR);
+        let name = MARK_CELLS + display_width(&label_text(a)).min(NAME_FLOOR);
         let activity: usize = activity(theme, a, view, form)
             .iter()
             .map(|s| display_width(&s.content))
@@ -376,7 +418,9 @@ fn nested_row(
     let mut lines = vec![Line::from(first)];
     if form == RowForm::NestedWide {
         if let Some(recap) = &a.recap {
-            // The same two-cell lead the arrow takes, so the recap sits under the name.
+            // The lead the arrow and the pane mark take, so the recap sits under the name.
+            let lead = lead + MARK_CELLS;
+            let room = width.saturating_sub(lead + number_cells);
             lines.extend(recap_lines(theme, recap, a, room).into_iter().map(|spans| {
                 let mut line = vec![Span::raw(" ".repeat(lead))];
                 line.extend(spans);
@@ -442,8 +486,9 @@ fn filter_text(a: &AgentEntry) -> String {
     fields.join(&FIELD_SEPARATOR.to_string())
 }
 
-/// `[name] [activity]`, one space between them. The name is what gives way when the row is
-/// too narrow: the activity says what the agent is doing and is short.
+/// `[mark] [name] [activity]`, one space between each. The name is what gives way when the row
+/// is too narrow: the mark is one cell and the activity says what the agent is doing and is
+/// short.
 ///
 /// No leading dot. A dot is drawn only while the agent is waiting, and `activity` puts it in
 /// the slot the glyph would have taken, because a waiting agent draws no glyph and a mark in
@@ -464,16 +509,35 @@ fn line_one(
     } else {
         display_width(GAP)
     };
-    let room = width.saturating_sub(lead + activity_width);
-    let mut spans = vec![Span::styled(
+    let room = width.saturating_sub(MARK_CELLS + lead + activity_width);
+    let mut spans = pane_mark(theme, a, view);
+    spans.push(Span::styled(
         truncate_with_ellipsis(&label, room),
         label_style(theme, a, form),
-    )];
+    ));
     if !activity.is_empty() {
         spans.push(Span::raw(GAP));
         spans.extend(activity);
     }
     spans
+}
+
+/// The pane mark and the blank after it: where the agent's pane sits in its tab, in `dim_text`,
+/// or in `accent` on the other agent of the tab whose focused pane holds an agent. A blank cell
+/// when the layout is not known (decision record 0076).
+fn pane_mark(theme: &Theme, a: &AgentEntry, view: &AgentsView) -> Vec<Span<'static>> {
+    let role = if view.is_partner(a) {
+        Role::Accent
+    } else {
+        Role::DimText
+    };
+    vec![
+        Span::styled(
+            a.mark.map(PaneMark::glyph).unwrap_or(" "),
+            Style::default().fg(color(theme, role)),
+        ),
+        Span::raw(" "),
+    ]
 }
 
 /// The session name, or the kind standing in for one.
@@ -775,6 +839,9 @@ mod tests {
             branch: None,
             pr: None,
             number: None,
+            pane: Some(PaneId("p_0001".into())),
+            tab: Some(TabId("t_0001".into())),
+            mark: Some(PaneMark::Whole),
         }
     }
 
@@ -784,6 +851,7 @@ mod tests {
             // `frame_at(4)` is `✶`, the glyph every row below is written against.
             tick: 4,
             now: now(),
+            focused: None,
         }
     }
 
@@ -835,12 +903,12 @@ mod tests {
         assert_eq!(
             text(&rows[0]),
             vec![
-                "auth-cleanup ✶ Percolating…",
+                "■ auth-cleanup ✶ Percolating…",
                 "claude · auth cleanup › pr1",
                 "※ Replaced three session checks with one guard in auth/middleware.go.",
             ]
         );
-        let name = &rows[0].lines[0].spans[0];
+        let name = &rows[0].lines[0].spans[2];
         assert_eq!(name.content, "auth-cleanup");
         assert_eq!(
             name.style.fg,
@@ -876,7 +944,7 @@ mod tests {
         for form in [RowForm::Nested, RowForm::NestedWide] {
             let row = one_row(Theme::domux(), &v.agents[0], &v, form, 30, true);
             let line = &text(&row)[0];
-            assert_eq!(line, &format!("└ auth-cleanup{}3", " ".repeat(15)));
+            assert_eq!(line, &format!("└ ■ auth-cleanup{}3", " ".repeat(13)));
             assert_eq!(display_width(line), 30, "{form:?}: the row's whole width");
             let digit = row.lines[0].spans.last().unwrap();
             assert_eq!(
@@ -894,12 +962,12 @@ mod tests {
         a.number = Some(9);
         let v = view(vec![a]);
         let row = one_row(Theme::domux(), &v.agents[0], &v, RowForm::Nested, 20, true);
-        assert_eq!(text(&row)[0], "└ a-session-name-… 9");
+        assert_eq!(text(&row)[0], "└ ■ a-session-nam… 9");
         let mut a = entry(AgentState::Idle, Some("auth-cleanup"), AgentKind::Claude);
         a.number = Some(10);
         let v = view(vec![a]);
         let row = one_row(Theme::domux(), &v.agents[0], &v, RowForm::Nested, 30, true);
-        assert_eq!(text(&row)[0], "└ auth-cleanup", "no key reaches 10");
+        assert_eq!(text(&row)[0], "└ ■ auth-cleanup", "no key reaches 10");
     }
 
     /// While the number is not shown its cells stay, so a name the number shortened is the
@@ -917,8 +985,8 @@ mod tests {
         for form in [RowForm::Nested, RowForm::NestedWide] {
             let shown = one_row(Theme::domux(), &v.agents[0], &v, form, 20, true);
             let hidden = one_row(Theme::domux(), &v.agents[0], &v, form, 20, false);
-            assert_eq!(text(&shown)[0], "└ a-session-name-… 9", "{form:?}");
-            assert_eq!(text(&hidden)[0], "└ a-session-name-…", "{form:?}");
+            assert_eq!(text(&shown)[0], "└ ■ a-session-nam… 9", "{form:?}");
+            assert_eq!(text(&hidden)[0], "└ ■ a-session-nam…", "{form:?}");
         }
     }
 
@@ -933,7 +1001,7 @@ mod tests {
             AgentKind::Codex,
         )]);
         let row = one_row(Theme::domux(), &v.agents[0], &v, RowForm::Nested, 72, true);
-        let label = &row.lines[0].spans[1];
+        let label = &row.lines[0].spans[3];
         assert_eq!(label.content, "auth-cleanup");
         assert_eq!(
             label.style.fg,
@@ -946,13 +1014,13 @@ mod tests {
     fn an_unnamed_agent_puts_the_kind_on_line_1_and_the_place_alone_on_line_2() {
         let v = view(vec![entry(AgentState::Working, None, AgentKind::Codex)]);
         let rows = overlay_rows(&v, 72);
-        assert_eq!(text(&rows[0])[0], "codex ✶ Percolating…");
+        assert_eq!(text(&rows[0])[0], "■ codex ✶ Percolating…");
         assert_eq!(
             text(&rows[0])[1],
             "auth cleanup › pr1",
             "the project is on the header, not on the row (MUX-21)"
         );
-        let label = &rows[0].lines[0].spans[0];
+        let label = &rows[0].lines[0].spans[2];
         assert_eq!(label.content, "codex");
         assert_eq!(
             label.style.fg,
@@ -975,7 +1043,7 @@ mod tests {
         let rows = rows(Theme::domux(), &v, RowForm::Sidebar, 36);
         assert_eq!(
             text(&rows[0]),
-            vec!["auth-cleanup ✶", "claude · audrey-app › auth cleanup"]
+            vec!["■ auth-cleanup ✶", "claude · audrey-app › auth cleanup"]
         );
         assert_eq!(
             rows[0].lines[1].spans[2].style.fg,
@@ -987,8 +1055,8 @@ mod tests {
     #[test]
     fn waiting_and_idle_rows_carry_no_state_word() {
         for (state, line) in [
-            (AgentState::Waiting, "auth-cleanup ◉"),
-            (AgentState::Idle, "auth-cleanup"),
+            (AgentState::Waiting, "■ auth-cleanup ◉"),
+            (AgentState::Idle, "■ auth-cleanup"),
         ] {
             let v = view(vec![entry(state, Some("auth-cleanup"), AgentKind::Claude)]);
             assert_eq!(text(&overlay_rows(&v, 72)[0])[0], line, "{state}");
@@ -1003,15 +1071,15 @@ mod tests {
             AgentKind::Claude,
         )]);
         let rows = overlay_rows(&v, 72);
-        assert_eq!(text(&rows[0])[0], "auth-cleanup ↓ Compacting…");
+        assert_eq!(text(&rows[0])[0], "■ auth-cleanup ↓ Compacting…");
         let spans = &rows[0].lines[0].spans;
         assert!(
             spans.iter().all(|s| s.content != DOT),
             "compacting draws no dot; the arrow and the word say it"
         );
-        // The name, the gap, the arrow and its space, then one span per character of
-        // "Compacting…".
-        let word: Vec<Option<Color>> = spans[4..].iter().map(|s| s.style.fg).collect();
+        // The mark and its blank, the name, the gap, the arrow and its space, then one span per
+        // character of "Compacting…".
+        let word: Vec<Option<Color>> = spans[6..].iter().map(|s| s.style.fg).collect();
         assert_eq!(
             word,
             lit_by(
@@ -1101,11 +1169,11 @@ mod tests {
             v.tick = tick;
             let rows = overlay_rows(&v, 72);
             let spans = rows[0].lines[0].spans.clone();
-            // The name, the gap, the glyph and its space, then one span per character of
-            // "Percolating…".
+            // The mark and its blank, the name, the gap, the glyph and its space, then one span
+            // per character of "Percolating…".
             (
-                spans[2].style.fg,
-                spans[4..].iter().map(|s| s.style.fg).collect::<Vec<_>>(),
+                spans[4].style.fg,
+                spans[6..].iter().map(|s| s.style.fg).collect::<Vec<_>>(),
             )
         };
         // Tick 10 has the band in the middle of a twelve character word, which is where it
@@ -1146,8 +1214,11 @@ mod tests {
         e.recap = None;
         let v = view(vec![e]);
         let rows = overlay_rows(&v, 72);
-        assert_eq!(text(&rows[0]), vec!["claude unknown", "auth cleanup › pr1"]);
-        let label = &rows[0].lines[0].spans[0];
+        assert_eq!(
+            text(&rows[0]),
+            vec!["■ claude unknown", "auth cleanup › pr1"]
+        );
+        let label = &rows[0].lines[0].spans[2];
         assert_eq!(label.content, "claude");
         assert_eq!(
             label.style.fg,
@@ -1172,22 +1243,22 @@ mod tests {
             };
             assert_eq!(
                 first(RowForm::Nested),
-                format!("└ auth-cleanup {glyph}"),
+                format!("└ ■ auth-cleanup {glyph}"),
                 "{state}"
             );
             assert_eq!(
                 first(RowForm::Sidebar),
-                format!("auth-cleanup {glyph}"),
+                format!("■ auth-cleanup {glyph}"),
                 "{state}"
             );
             assert_eq!(
                 first(RowForm::Overlay),
-                format!("auth-cleanup {glyph} {word}"),
+                format!("■ auth-cleanup {glyph} {word}"),
                 "{state}"
             );
             assert_eq!(
                 first(RowForm::NestedWide),
-                format!("└ auth-cleanup {glyph}"),
+                format!("└ ■ auth-cleanup {glyph}"),
                 "{state}: the switcher dropped the word too (MUX-55)"
             );
         }
@@ -1226,12 +1297,12 @@ mod tests {
         );
         assert_eq!(
             text(&row)[0],
-            "└ audit-planning ✶  feature/eng-533-session-polish · PR#1287"
+            "└ ■ audit-planning ✶  feature/eng-533-session-polish · PR#1287"
         );
         let spans = &row.lines[0].spans;
         let theme = Theme::domux();
         assert_eq!(
-            spans[1].style.fg,
+            spans[3].style.fg,
             Some(theme::agent_color(theme, AgentKind::Claude)),
             "a name keeps the kind's colour, since nothing else on the row says the kind"
         );
@@ -1268,7 +1339,7 @@ mod tests {
             80,
             true,
         );
-        assert_eq!(text(&row)[0], "└ codex");
+        assert_eq!(text(&row)[0], "└ ■ codex");
     }
 
     /// A narrow switcher shortens the branch first, keeps the number whole, keeps the start of
@@ -1296,7 +1367,7 @@ mod tests {
         };
         let row = at(48);
         assert!(
-            row.starts_with("└ audit-planning-… ◉  feature/") && row.ends_with("… · PR#1287"),
+            row.starts_with("└ ■ audit-planning-… ◉  feature/") && row.ends_with("… · PR#1287"),
             "{row:?}"
         );
         assert!(row.contains("feature/"), "{row:?}");
@@ -1306,7 +1377,7 @@ mod tests {
             !narrow.contains("PR#"),
             "no room for the number, so no tail: {narrow:?}"
         );
-        assert!(narrow.starts_with("└ audit-planning"), "{narrow:?}");
+        assert!(narrow.starts_with("└ ■ audit-planning"), "{narrow:?}");
     }
 
     /// A dot is drawn only while an agent is waiting on you (decision record 0030). Every other
@@ -1445,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn every_row_leads_with_its_name_and_carries_the_agents_id_as_its_key() {
+    fn every_row_leads_with_its_pane_mark_then_its_name_and_carries_the_agents_id_as_its_key() {
         let v = view(vec![entry(AgentState::Idle, None, AgentKind::Opencode)]);
         let rows = overlay_rows(&v, 72);
         assert_eq!(rows[0].key.as_deref(), Some("a_5e21"));
@@ -1455,9 +1526,14 @@ mod tests {
             rows[0].filter_text
         );
         assert_eq!(
-            rows[0].lines[0].spans[0].content, "opencode",
-            "the row leads with the label, and an idle row draws nothing after it"
+            rows[0].lines[0].spans[0].content, "■",
+            "the pane mark leads"
         );
+        assert_eq!(
+            rows[0].lines[0].spans[2].content, "opencode",
+            "then the label, and an idle row draws nothing after it"
+        );
+        assert_eq!(text(&rows[0])[0], "■ opencode");
     }
 
     #[test]
@@ -1480,10 +1556,10 @@ mod tests {
         );
         assert!(text(&rows[0])[0].starts_with("AUDREY-APP "));
         assert_eq!(rows[1].key.as_deref(), Some("a_5e21"));
-        assert_eq!(text(&rows[1])[0], "  auth-cleanup ◉", "indented under it");
+        assert_eq!(text(&rows[1])[0], "  ■ auth-cleanup ◉", "indented under it");
         assert!(rows[2].is_blank(), "{:?}", text(&rows[2]));
         assert_eq!(rows[3].key.as_deref(), Some("a_9c04"));
-        assert_eq!(text(&rows[3])[0], "  billing-export");
+        assert_eq!(text(&rows[3])[0], "  ■ billing-export");
         // `/` changes what the list holds and never its shape: the filter drops these blanks
         // and rebuilds the same ones between the rows it keeps, header included.
         let both = filter_rows(&rows, "audrey-app");
@@ -1552,7 +1628,7 @@ mod tests {
             34,
         );
         assert_eq!(rows.len(), 3, "two agents and the blank between them");
-        assert_eq!(text(&rows[0])[0], "auth-cleanup ◉");
+        assert_eq!(text(&rows[0])[0], "■ auth-cleanup ◉");
         assert_eq!(text(&rows[0])[1], "claude · audrey-app › auth cleanup");
     }
 
@@ -1564,7 +1640,7 @@ mod tests {
         e.project = String::new();
         let rows = rows(Theme::domux(), &view(vec![e]), RowForm::Overlay, 72);
         assert_eq!(rows.len(), 1);
-        assert_eq!(text(&rows[0])[0], "orphan");
+        assert_eq!(text(&rows[0])[0], "■ orphan");
     }
 
     #[test]
@@ -1582,5 +1658,92 @@ mod tests {
             "※ Replaced three session checks with one guard in auth"
         );
         assert_eq!(lines[3], "  middleware and then rewrote the token refresh");
+    }
+    /// A row whose tab layout is not known draws a blank cell where the mark goes, so the name
+    /// keeps its column and nothing is guessed (decision record 0076).
+    #[test]
+    fn pane_mark_is_a_blank_cell_when_the_layout_is_not_known() {
+        let mut e = entry(AgentState::Idle, Some("auth-cleanup"), AgentKind::Claude);
+        e.mark = None;
+        let v = view(vec![e]);
+        let row = one_row(Theme::domux(), &v.agents[0], &v, RowForm::Nested, 30, true);
+        assert_eq!(text(&row)[0], "└   auth-cleanup");
+        assert_eq!(text(&overlay_rows(&v, 72)[0])[0], "  auth-cleanup");
+    }
+
+    /// Each mark is the glyph of where its pane sits, in `dim_text`, and the other agent of the
+    /// tab whose focused pane holds an agent draws its mark in `accent` (decision record 0076).
+    #[test]
+    fn pane_mark_is_accent_only_on_the_other_agent_of_the_focused_pane_s_tab() {
+        let pane = |id: &str| Some(PaneId(id.into()));
+        let mut left = entry(AgentState::Idle, Some("left"), AgentKind::Claude);
+        left.pane = pane("p_0001");
+        left.mark = Some(PaneMark::Left);
+        let mut right = entry(AgentState::Idle, Some("right"), AgentKind::Codex);
+        right.id = AgentId("a_0002".into());
+        right.pane = pane("p_0002");
+        right.mark = Some(PaneMark::Right);
+        let mut other = entry(AgentState::Idle, Some("other"), AgentKind::Claude);
+        other.id = AgentId("a_0003".into());
+        other.pane = pane("p_0003");
+        other.tab = Some(TabId("t_0002".into()));
+        let theme = Theme::domux();
+        let mark_of = |v: &AgentsView, i: usize| {
+            let row = one_row(theme, &v.agents[i], v, RowForm::Nested, 30, true);
+            row.lines[0].spans[1].clone()
+        };
+        let unfocused = view(vec![left.clone(), right.clone(), other.clone()]);
+        let focused = unfocused.for_client(pane("p_0002"));
+        assert_eq!(mark_of(&focused, 0).content, "◧");
+        assert_eq!(mark_of(&focused, 1).content, "◨");
+        assert_eq!(
+            mark_of(&focused, 0).style.fg,
+            Some(color(theme, Role::Accent)),
+            "the other half of the focused tab"
+        );
+        assert_eq!(
+            mark_of(&focused, 1).style.fg,
+            Some(color(theme, Role::DimText)),
+            "the focused agent's own mark"
+        );
+        assert_eq!(
+            mark_of(&focused, 2).style.fg,
+            Some(color(theme, Role::DimText)),
+            "an agent in another tab"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                mark_of(&unfocused, i).style.fg,
+                Some(color(theme, Role::DimText)),
+                "no focused pane, no accent"
+            );
+        }
+        // A focused pane that holds no agent accents nothing, though its tab holds two.
+        let empty = unfocused.for_client(pane("p_0009"));
+        assert_eq!(
+            mark_of(&empty, 0).style.fg,
+            Some(color(theme, Role::DimText))
+        );
+    }
+
+    /// The switcher's recap sits under the name, past the corner and the pane mark.
+    #[test]
+    fn the_switcher_recap_sits_under_the_name_after_the_pane_mark() {
+        let v = view(vec![entry(
+            AgentState::Idle,
+            Some("auth-cleanup"),
+            AgentKind::Claude,
+        )]);
+        let row = one_row(
+            Theme::domux(),
+            &v.agents[0],
+            &v,
+            RowForm::NestedWide,
+            80,
+            true,
+        );
+        let lines = text(&row);
+        assert_eq!(lines[0], "└ ■ auth-cleanup");
+        assert!(lines[1].starts_with("    ※ Replaced"), "{:?}", lines[1]);
     }
 }

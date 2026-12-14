@@ -591,7 +591,7 @@ async fn a_codex_session_renamed_with_rename_shows_the_name_on_its_row() {
         .await;
     h.api("sidebar.show", json!({})).await.unwrap();
     let f = h
-        .wait_for(h.client.clone(), |f| f.contains("└ codex"), TICK)
+        .wait_for(h.client.clone(), |f| f.contains("└ ■ codex"), TICK)
         .await;
     assert!(
         !f.contains("agent-harness"),
@@ -604,17 +604,17 @@ async fn a_codex_session_renamed_with_rename_shows_the_name_on_its_row() {
     let a = h.wait_for_agent(|a| a.name.is_some(), TICK).await;
     assert_eq!(a.name.as_deref(), Some("babysit-1244"));
     let f = h
-        .wait_for(h.client.clone(), |f| f.contains("└ babysit-1244"), TICK)
+        .wait_for(h.client.clone(), |f| f.contains("└ ■ babysit-1244"), TICK)
         .await;
     assert!(
-        !f.contains("└ codex"),
+        !f.contains("└ ■ codex"),
         "the name stands in for the kind:\n{f}"
     );
 
     // Renamed again, and the newest line is the name.
     appended.push_str(&named("t-1", "babysit-1250"));
     std::fs::write(&index, &appended).unwrap();
-    h.wait_for(h.client.clone(), |f| f.contains("└ babysit-1250"), TICK)
+    h.wait_for(h.client.clone(), |f| f.contains("└ ■ babysit-1250"), TICK)
         .await;
 }
 
