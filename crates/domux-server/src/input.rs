@@ -423,24 +423,10 @@ fn overlay_key(core: &mut Core, client: &ClientId, key: KeyEvent) {
         // `resolve_workspace_with` answers an id first, so a workspace named while the
         // question was open is still the workspace the question was about.
         //
-        // `force` is not passed. Consent to delete a slot is not consent to throw away
-        // commits that were never pushed, and the job's refusal names the state and what to
-        // do about it.
         Overlay::Confirm(ConfirmKind::DeleteWorkspace(workspace)) => {
             close_overlay(core, client);
             if confirmed(&key) {
                 let method = Method::WorkspaceDelete(domux_core::api::WorkspaceDeleteParams {
-                    workspace: Some(workspace.to_string()),
-                    yes: true,
-                    force: false,
-                });
-                let _ = core.dispatch_from_key(method, Some(client.clone()));
-            }
-        }
-        Overlay::Confirm(ConfirmKind::ClearWorkspace(workspace)) => {
-            close_overlay(core, client);
-            if confirmed(&key) {
-                let method = Method::WorkspaceClear(domux_core::api::WorkspaceClearParams {
                     workspace: Some(workspace.to_string()),
                     yes: true,
                 });

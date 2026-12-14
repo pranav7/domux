@@ -363,11 +363,10 @@ async fn the_messaging_verbs_answer_unavailable_and_say_why() {
 }
 
 /// M3 plan assumption 32, as decision record 0030 leaves it. A delete takes the workspace, so
-/// it takes the records in it; a clear keeps the workspace and its panes, so the agents running
-/// there keep running. The other workspace's record is untouched by either, so neither passes
-/// by removing every record there is.
+/// it takes the records in it. The other workspace's record is untouched, so the delete does
+/// not pass by removing every record there is.
 #[tokio::test]
-async fn deleting_a_workspace_removes_its_records_and_clearing_one_does_not() {
+async fn deleting_a_workspace_removes_its_records_and_no_others() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
     let (_root, w1, w2) = h.git_project_with_two_slots().await;
     let p1 = h.first_pane_of(&w1.to_string()).await;
@@ -375,19 +374,6 @@ async fn deleting_a_workspace_removes_its_records_and_clearing_one_does_not() {
     h.report(p1.clone(), AgentKind::Claude, START_CLAUDE).await;
     h.report(p2.clone(), AgentKind::Codex, START_CODEX).await;
     assert_eq!(h.agents().await.len(), 2);
-
-    support::api_at(
-        h.socket_path(),
-        "workspace.clear",
-        json!({"workspace": w1.to_string(), "yes": true}),
-    )
-    .await
-    .expect("workspace.clear");
-    assert_eq!(
-        h.agents().await.len(),
-        2,
-        "a clear keeps the panes, so it keeps the sessions running in them"
-    );
 
     support::api_at(
         h.socket_path(),
@@ -403,35 +389,6 @@ async fn deleting_a_workspace_removes_its_records_and_clearing_one_does_not() {
         "the deleted slot's record went with the slot"
     );
     assert_eq!(left[0].workspace, w1, "and only that slot's");
-}
-
-/// A clear keeps the workspace and its panes, so the agents running in the slot are still
-/// running and still own their records (decision record 0030). It used to take the records
-/// whose session was over, and there are none of those to take.
-#[tokio::test]
-async fn a_clear_leaves_the_agents_running_in_the_slot_alone() {
-    let mut h = Harness::start(Config::default(), 120, 24).await;
-    let (_root, w1, _w2) = h.git_project_with_two_slots().await;
-    let live_pane = h.first_pane_of(&w1.to_string()).await;
-    h.report(live_pane.clone(), AgentKind::Claude, START_CLAUDE)
-        .await;
-    let before = h.agents().await;
-    assert_eq!(before.len(), 1);
-    let live = before[0].clone();
-
-    support::api_at(
-        h.socket_path(),
-        "workspace.clear",
-        json!({"workspace": w1.to_string(), "yes": true}),
-    )
-    .await
-    .expect("workspace.clear");
-
-    let left = h.agents().await;
-    assert_eq!(left.len(), 1, "the session is still running");
-    // The same record, not a fresh one the observer put back: an id is never reissued, so an
-    // id that survived is the record that survived.
-    assert_eq!(left[0].id, live.id);
 }
 
 #[tokio::test]

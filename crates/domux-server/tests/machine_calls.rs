@@ -399,31 +399,34 @@ async fn workspace_create_in_a_machine_project_runs_on_the_machine() {
         .await
         .unwrap();
 
-    assert_eq!(created["handle"], "workspace-1");
+    assert_eq!(created["handle"], "untitled");
     assert_eq!(created["project"], project.as_str(), "{created}");
-    let path = std::path::PathBuf::from(created["path"].as_str().unwrap());
-    assert!(path.is_dir(), "the machine made the worktree at {path:?}");
+    assert_eq!(
+        created["path"],
+        root.to_str().unwrap(),
+        "in the machine's project directory"
+    );
     let theirs = machine.model();
     let machine_project = theirs.projects.iter().find(|p| p.root == root).unwrap();
     assert_eq!(
         machine_project.workspaces.len(),
         2,
-        "the machine holds the slot"
+        "the machine holds the workspace"
     );
     let id = WorkspaceId(created["id"].as_str().unwrap().to_string());
     assert_eq!(
         local_of(&local, machine_project.workspaces[1].id.as_str()),
         id.as_str(),
-        "the answer names the slot by its local id"
+        "the answer names the workspace by its local id"
     );
-    wait_for_model(&mut local, "the slot in the copy", |m| {
+    wait_for_model(&mut local, "the workspace in the copy", |m| {
         m.workspace(&id).is_some()
     })
     .await;
 }
 
-/// A key in a machine's project makes the slot on the machine, and the hint row says so in the words
-/// a key in a project of this machine does.
+/// A key in a machine's project makes the workspace on the machine, and the hint row says so in
+/// the words a key in a project of this machine does.
 #[tokio::test]
 async fn a_machine_workspace_create_from_a_key_says_what_a_local_one_says() {
     let (mut local, mut machine) = linked().await;
@@ -445,19 +448,19 @@ async fn a_machine_workspace_create_from_a_key_says_what_a_local_one_says() {
     let client = local.client.clone();
     local.api("sidebar.show", json!({})).await.unwrap();
 
-    // `c` on the row of the workspace the client is in: the Navigator's cursor starts there.
+    // `n` on the row of the workspace the client is in: the Navigator's cursor starts there.
     local
         .api("workspace.focus", json!({"workspace": main_here}))
         .await
         .unwrap();
     local.key(client.clone(), "C-h").await;
-    local.key(client.clone(), "c").await;
+    local.key(client.clone(), "n").await;
     let pill = |m: &domux_core::model::Model| {
         m.client(&client)
             .and_then(|v| v.pill.clone())
             .map(|p| (p.text, p.ok))
     };
-    let model = wait_for_model(&mut local, "the machine's slot in the copy", |m| {
+    let model = wait_for_model(&mut local, "the machine's workspace in the copy", |m| {
         m.projects
             .iter()
             .any(|p| p.machine.is_some() && p.workspaces.len() == 2)
@@ -467,7 +470,7 @@ async fn a_machine_workspace_create_from_a_key_says_what_a_local_one_says() {
     let there = pill(&model);
     assert_eq!(
         there,
-        Some(("Created workspace-1".to_string(), true)),
+        Some(("Created untitled".to_string(), true)),
         "a key's call to the machine answers in the hint row"
     );
 
@@ -489,8 +492,8 @@ async fn a_machine_workspace_create_from_a_key_says_what_a_local_one_says() {
         .await
         .unwrap();
     local.key(client.clone(), "C-h").await;
-    local.key(client.clone(), "c").await;
-    let model = wait_for_model(&mut local, "the local slot", |m| {
+    local.key(client.clone(), "n").await;
+    let model = wait_for_model(&mut local, "the local workspace", |m| {
         m.projects
             .iter()
             .filter(own_git)
@@ -631,7 +634,7 @@ async fn the_name_box_closes_when_the_machine_drops_its_project() {
         Some(RowTarget::Workspace(workspace)),
         "the cursor is on the machine's row"
     );
-    local.key(client.clone(), "N").await;
+    local.key(client.clone(), "R").await;
     local
         .wait_for(
             client.clone(),
@@ -705,6 +708,89 @@ async fn renaming_a_project_on_a_machine_without_the_capability_is_refused_namin
         )
     );
     assert_eq!(machine.model().projects[0].name, before);
+}
+
+/// A machine whose hello does not name `workspace.worktree` is an older build, so the call is
+/// refused here in words that name its version (decision 0077).
+#[tokio::test]
+async fn a_worktree_on_a_machine_without_the_capability_is_refused_naming_its_version() {
+    let machine = support::machine::harness().await;
+    let mut local = support::machine::harness().await;
+    let older = LinkHello {
+        version: "0.1.5".to_string(),
+        link: LINK_VERSION,
+        capabilities: vec!["project.rename".to_string()],
+    };
+    local
+        .links
+        .route_saying(HOST, machine.socket_path().to_path_buf(), older);
+    local
+        .api("machine.add", json!({"host": HOST}))
+        .await
+        .unwrap();
+    wait_for_model(&mut local, "the copy", |m| {
+        !support::machine::copy(m).is_empty()
+    })
+    .await;
+    let there = machine.model().projects[0].workspaces[0].id.clone();
+    let workspace = local_of(&local, there.as_str());
+
+    let refused = local
+        .api(
+            "workspace.worktree",
+            json!({"workspace": workspace, "path": "/srv/app/.claude/worktrees/auth"}),
+        )
+        .await
+        .expect_err("the machine cannot take on a worktree");
+
+    assert_eq!(refused.code, ErrorCode::Unavailable);
+    assert_eq!(
+        refused.message,
+        format!(
+            "devbox runs domux 0.1.5, which cannot tie a workspace to a worktree; install domux {} there",
+            domux_core::VERSION
+        )
+    );
+}
+
+/// `workspace.worktree` on a machine's workspace runs on the machine, whose git lists the
+/// worktree, and the copy follows (decision 0077).
+#[tokio::test]
+async fn a_worktree_for_a_machines_workspace_is_taken_on_by_the_machine() {
+    let (mut local, mut machine) = linked().await;
+    let root = machine.git_project("main").await;
+    let made = machine
+        .api("workspace.create", json!({"project": "audrey-app"}))
+        .await
+        .unwrap();
+    let there = made["id"].as_str().unwrap().to_string();
+    let worktree = root.join(".claude/worktrees/auth");
+    domux_server::testing::worktree_add(&root, &worktree, "feat/auth", "origin/main").unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+    wait_for_model(&mut local, "the machine's workspace in the copy", |m| {
+        m.local_id(HOST, &there).is_some()
+    })
+    .await;
+    let here = WorkspaceId(local_of(&local, &there));
+
+    let took = local
+        .api(
+            "workspace.worktree",
+            json!({"workspace": here.as_str(), "path": worktree}),
+        )
+        .await
+        .expect("the machine takes it on");
+
+    assert_eq!(took["id"], here.as_str(), "named in this machine's ids");
+    let theirs = machine.model();
+    let w = theirs.workspace(&WorkspaceId(there.clone())).unwrap();
+    assert_eq!(w.path, worktree);
+    assert_eq!(w.name.as_deref(), Some("feat/auth"));
+    wait_for_model(&mut local, "the name in the copy", |m| {
+        m.workspace(&here)
+            .is_some_and(|w| w.name.as_deref() == Some("feat/auth"))
+    })
+    .await;
 }
 
 /// `project.add` with `machine` registers the folder on that machine, which reads `~` against

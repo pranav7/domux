@@ -297,7 +297,7 @@ async fn focusing_a_workspace_with_the_sidebar_open_keeps_it_open_and_moves_the_
 async fn switching_to_a_workspace_lands_on_a_tab_with_a_shell_in_its_own_worktree() {
     let (_tmp, repo) = repo_with_origin("main");
     let slot = git::slot_path(&repo, 1);
-    git::worktree_add(&repo, &slot, "workspace-1", "origin/main").unwrap();
+    domux_server::testing::worktree_add(&repo, &slot, "workspace-1", "origin/main").unwrap();
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let client = h.client.clone();
     h.api("project.add", json!({"path": repo.to_str().unwrap()}))
@@ -632,8 +632,8 @@ async fn workspace_list_scopes_to_a_named_project_and_lists_every_project_withou
 }
 
 /// Naming a workspace is what a name is for: it replaces the handle on the row and it
-/// resolves the workspace afterwards, which is how `workspace.clear` and `workspace.delete`
-/// take a target the reader typed.
+/// resolves the workspace afterwards, which is how `workspace.delete` and
+/// `workspace.worktree` take a target the reader typed.
 #[tokio::test]
 async fn naming_a_workspace_sets_the_name_and_the_name_then_resolves_it() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
@@ -766,7 +766,7 @@ async fn clearing_a_name_with_no_target_clears_the_one_the_view_is_in() {
 #[tokio::test]
 async fn a_workspace_resolves_by_the_branch_it_is_on() {
     let (_tmp, repo) = repo_with_origin("main");
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 1),
         "feat/auth-cleanup",
@@ -874,9 +874,9 @@ async fn switching_workspaces_reaches_the_state_file_while_the_server_is_still_r
 /// `Model::resolve_workspace_with` runs the handle pass before the name pass and returns on
 /// the first pass with one hit. So without this guard, naming `workspace-1` the string
 /// `workspace-2` would leave that string resolving to the **other** workspace, the chosen name
-/// unreachable, and two rows in the Projects box reading the same words. `workspace.clear` and
-/// `workspace.delete` take their target through that resolver, so the reader who types the
-/// name they chose acts on the worktree they did not.
+/// unreachable, and two rows in the Projects box reading the same words. `workspace.delete`
+/// takes its target through that resolver, so the reader who types the name they chose acts on
+/// the workspace they did not.
 ///
 /// The fixture has both slots, because that is what makes the shadowing observable: with only
 /// `workspace-1` in the model the refused string would resolve to nothing and the two

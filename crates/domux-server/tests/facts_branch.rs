@@ -33,7 +33,7 @@ fn target(path: PathBuf, root: PathBuf) -> FactTarget {
 fn the_branch_provider_reports_the_workspace_s_branch() {
     let (_tmp, repo) = repo_with_origin("main");
     let path = git::slot_path(&repo, 1);
-    git::worktree_add(&repo, &path, "workspace-1", "origin/main").unwrap();
+    domux_server::testing::worktree_add(&repo, &path, "workspace-1", "origin/main").unwrap();
     let p = BranchProvider;
     assert_eq!(p.name(), FACT_BRANCH);
     assert_eq!(p.scope(), ProviderScope::Workspace);

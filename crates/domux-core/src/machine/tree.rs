@@ -282,6 +282,16 @@ mod tests {
                         "branch": null,
                         "pr": null,
                     },
+                    {
+                        "id": "w_0003",
+                        "handle": {"untitled": 2},
+                        "name": null,
+                        "path": "/home/me/api",
+                        "tabs": [],
+                        "last_tab": null,
+                        "branch": null,
+                        "pr": null,
+                    },
                 ],
             }, {
                 "id": "pr_0002",

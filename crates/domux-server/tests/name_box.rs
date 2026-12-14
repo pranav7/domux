@@ -180,7 +180,7 @@ async fn the_box_opens_on_the_current_name_and_a_blank_field_clears_it() {
 /// the row under the cursor. The keys leave the sidebar while the box is open, so the box is
 /// the one thing on the screen carrying the accent (principle 2).
 #[tokio::test]
-async fn n_in_the_sidebar_box_names_the_cursor_row_and_takes_the_keys_off_the_sidebar() {
+async fn r_in_the_sidebar_box_names_the_cursor_row_and_takes_the_keys_off_the_sidebar() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
     let (_root, w1, _w2) = h.git_project_with_two_slots().await;
     let client = h.client.clone();
@@ -200,7 +200,7 @@ async fn n_in_the_sidebar_box_names_the_cursor_row_and_takes_the_keys_off_the_si
         "the cursor is on workspace-1 before the key under test"
     );
 
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
 
     let f = h
         .wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
@@ -307,7 +307,7 @@ async fn leader_n_clears_the_name_with_no_prompt() {
 /// `workspace-1`, so the two candidate answers are workspaces in different projects: a `n`
 /// that read the client's own workspace would name `main` here and fail loudly.
 #[tokio::test]
-async fn n_on_a_row_names_that_row_and_the_box_sits_over_the_switcher_it_came_from() {
+async fn r_on_a_row_names_that_row_and_the_box_sits_over_the_switcher_it_came_from() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let (_root, w1, _w2) = h.git_project_with_two_slots().await;
     let client = h.client.clone();
@@ -327,7 +327,7 @@ async fn n_on_a_row_names_that_row_and_the_box_sits_over_the_switcher_it_came_fr
         "the cursor is on workspace-1 before the key under test"
     );
 
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
 
     let f = h
         .wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
@@ -392,7 +392,7 @@ async fn esc_over_the_switcher_gives_the_switcher_back() {
     h.key(client.clone(), "Tab").await;
     h.key(client.clone(), "k").await;
     h.key(client.clone(), "k").await;
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
     h.wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
         .await;
 
@@ -429,7 +429,7 @@ async fn esc_over_the_switcher_gives_the_switcher_back() {
 /// The client is in `proj`'s `main` throughout, so a second `n` that fell back to the client's
 /// own workspace would open `Name main` and this would fail rather than pass quietly.
 #[tokio::test]
-async fn a_second_n_after_esc_still_names_the_row_under_the_cursor() {
+async fn a_second_r_after_esc_still_names_the_row_under_the_cursor() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let (_root, w1, _w2) = h.git_project_with_two_slots().await;
     let client = h.client.clone();
@@ -440,14 +440,14 @@ async fn a_second_n_after_esc_still_names_the_row_under_the_cursor() {
     h.key(client.clone(), "Tab").await;
     h.key(client.clone(), "k").await;
     h.key(client.clone(), "k").await;
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
     h.wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
         .await;
     h.key(client.clone(), "Esc").await;
     h.wait_for(client.clone(), |f| !f.contains("Name workspace-1"), WAIT)
         .await;
 
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
 
     let f = h
         .wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
@@ -615,7 +615,7 @@ async fn opening_the_box_over_an_open_one_replaces_it_and_keeps_the_switcher() {
     h.key(client.clone(), "Tab").await;
     h.key(client.clone(), "k").await;
     h.key(client.clone(), "k").await;
-    h.key(client.clone(), "n").await;
+    h.key(client.clone(), "r").await;
     h.wait_for(client.clone(), |f| f.contains("Name workspace-1"), WAIT)
         .await;
 

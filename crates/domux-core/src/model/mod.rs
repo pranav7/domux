@@ -164,17 +164,27 @@ pub struct Project {
     pub machine: Option<String>,
 }
 
+/// Why `main` never takes on a worktree, in one spelling: `workspace.worktree` refuses it
+/// before it asks git and `Model::take_worktree` refuses it again after (decision 0077).
+pub const MAIN_TAKES_NO_WORKTREE: &str =
+    "main is the project's own checkout and does not take on a worktree; run it in another workspace";
+
 /// The refusal `main` earns, in one spelling. `Model::remove_workspace` is the last guard
 /// and `api::workspace::delete` is the first, and a reader who met one and then the other
 /// must not be told two different things (principle 10).
 pub const MAIN_CANNOT_BE_DELETED: &str =
-    "main is the project's checkout and cannot be deleted; delete a workspace-N slot instead";
+    "main is the project's checkout and cannot be deleted; delete another workspace instead";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceHandle {
     Main,
+    /// A worktree domux made under `.domux/worktrees/workspace-N`. Read from state files and
+    /// found by `project.add`, and never made new: domux makes no worktrees (decision 0077).
     Slot(u32),
+    /// A workspace `workspace.create` made: `untitled`, then `untitled-2` and on (decision
+    /// 0077). Its path is the project's own directory until it takes on a worktree.
+    Untitled(u32),
 }
 
 impl fmt::Display for WorkspaceHandle {
@@ -182,13 +192,15 @@ impl fmt::Display for WorkspaceHandle {
         match self {
             WorkspaceHandle::Main => f.write_str("main"),
             WorkspaceHandle::Slot(n) => write!(f, "workspace-{n}"),
+            WorkspaceHandle::Untitled(1) => f.write_str("untitled"),
+            WorkspaceHandle::Untitled(n) => write!(f, "untitled-{n}"),
         }
     }
 }
 
 impl WorkspaceHandle {
-    /// True when `text` reads as a handle: `main`, or `workspace-` and a number, in any case
-    /// and ignoring surrounding space. That is exactly what the handle pass of
+    /// True when `text` reads as a handle: `main`, `workspace-` and a number, `untitled`, or
+    /// `untitled-` and a number, in any case and ignoring surrounding space. That is exactly what the handle pass of
     /// `Model::resolve_workspace_with` can match, so a name that answers true here could
     /// never resolve to the workspace it was given to: the handle pass runs first and returns
     /// the workspace whose handle it is.
@@ -201,12 +213,28 @@ impl WorkspaceHandle {
     /// good name.
     pub fn reads_as_handle(text: &str) -> bool {
         let text = text.trim().to_ascii_lowercase();
-        if text == WorkspaceHandle::Main.to_string() {
+        if text == WorkspaceHandle::Main.to_string()
+            || text == WorkspaceHandle::Untitled(1).to_string()
+        {
             return true;
         }
-        text.strip_prefix("workspace-")
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| WorkspaceHandle::Slot(n).to_string() == text)
+        let numbered = |prefix: &str, handle: fn(u32) -> WorkspaceHandle| {
+            text.strip_prefix(prefix)
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| handle(n).to_string() == text)
+        };
+        numbered("workspace-", WorkspaceHandle::Slot)
+            || numbered("untitled-", WorkspaceHandle::Untitled)
+    }
+
+    /// Where a workspace sorts among its project's: `main` first, then the slots by number,
+    /// then the untitled ones by number. `Model::add_slot` and `Model::add_untitled` keep it.
+    pub fn order(&self) -> (u8, u32) {
+        match self {
+            WorkspaceHandle::Main => (0, 0),
+            WorkspaceHandle::Slot(n) => (1, *n),
+            WorkspaceHandle::Untitled(n) => (2, *n),
+        }
     }
 }
 
@@ -232,16 +260,23 @@ impl Workspace {
     /// either: absent is not "equal to the handle" (principle 4).
     ///
     /// M3 adds "no agent" with a third argument; two are what M2 can know.
+    ///
+    /// An untitled workspace with no name is untouched whatever its branch says: it is new
+    /// work nobody has named yet, and taking on a worktree names it (decision 0077).
     pub fn is_untouched(&self, branch: Option<&str>, has_pr: bool) -> bool {
-        self.handle != WorkspaceHandle::Main
-            && self.name.is_none()
-            && !has_pr
-            && branch == Some(self.handle.to_string().as_str())
+        match self.handle {
+            WorkspaceHandle::Main => false,
+            WorkspaceHandle::Untitled(_) => self.name.is_none(),
+            WorkspaceHandle::Slot(_) => {
+                self.name.is_none() && !has_pr && branch == Some(self.handle.to_string().as_str())
+            }
+        }
     }
 
-    /// True when the branch line would only repeat what line 1 already says.
-    pub fn branch_is_handle(&self, branch: &str) -> bool {
-        branch == self.handle.to_string()
+    /// True when the branch line would only repeat what line 1 already says: the branch is the
+    /// handle or the name (decision 0077).
+    pub fn branch_repeats_line1(&self, branch: &str) -> bool {
+        branch == self.handle.to_string() || self.name.as_deref() == Some(branch)
     }
 }
 
@@ -1335,36 +1370,6 @@ impl Model {
             .find(|p| p.workspaces.iter().any(|w| &w.id == id))
     }
 
-    /// The lowest N at or above 1 that no slot in this project holds and that `spoken_for`
-    /// does not name. Numbers a delete freed come back; a number a live slot holds never
-    /// moves (architecture spec 2).
-    ///
-    /// `spoken_for` is how the server adds the numbers a create has already chosen but not
-    /// yet recorded. The model learns a slot when that create's job finishes, and the choice
-    /// is made when the call arrives, so without it two creates in flight both pick this
-    /// same number and both try to build it (decision record 0006). A caller with nothing in
-    /// flight passes `|_| false`.
-    pub fn lowest_free_slot(
-        &self,
-        project: &ProjectId,
-        spoken_for: impl Fn(u32) -> bool,
-    ) -> Result<u32, ApiError> {
-        let p = self
-            .project(project)
-            .ok_or_else(|| ApiError::not_found(format!("no project with id {project}")))?;
-        let taken: Vec<u32> = p
-            .workspaces
-            .iter()
-            .filter_map(|w| match w.handle {
-                WorkspaceHandle::Slot(n) => Some(n),
-                WorkspaceHandle::Main => None,
-            })
-            .collect();
-        Ok((1u32..)
-            .find(|n| !taken.contains(n) && !spoken_for(*n))
-            .expect("u32 is not exhausted"))
-    }
-
     /// Adds the record for a slot whose worktree already exists on disk. `project.add` calls
     /// it for the worktrees it discovers and `workspace.create` for the one it just made.
     pub fn add_slot(
@@ -1396,10 +1401,7 @@ impl Model {
             tabs: Vec::new(),
             last_tab: None,
         });
-        p.workspaces.sort_by_key(|w| match w.handle {
-            WorkspaceHandle::Main => 0,
-            WorkspaceHandle::Slot(n) => n,
-        });
+        p.workspaces.sort_by_key(|w| w.handle.order());
         let project = project.clone();
         Ok((
             wid.clone(),
@@ -1410,6 +1412,117 @@ impl Model {
                 path,
             }],
         ))
+    }
+
+    /// Adds an empty workspace in the project's own directory, with the lowest free untitled
+    /// handle: `untitled`, then `untitled-2` and on. A number a delete freed comes back
+    /// (decision 0077). It has no tab yet; the caller gives it one.
+    pub fn add_untitled(
+        &mut self,
+        project: &ProjectId,
+    ) -> Result<(WorkspaceId, Vec<Event>), ApiError> {
+        let wid = WorkspaceId(self.next_id("w")?);
+        let p = self
+            .project_mut(project)
+            .ok_or_else(|| ApiError::not_found(format!("no project with id {project}")))?;
+        let taken: Vec<u32> = p
+            .workspaces
+            .iter()
+            .filter_map(|w| match w.handle {
+                WorkspaceHandle::Untitled(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let n = (1u32..)
+            .find(|n| !taken.contains(n))
+            .expect("u32 is not exhausted");
+        let handle = WorkspaceHandle::Untitled(n);
+        let path = p.root.clone();
+        p.workspaces.push(Workspace {
+            id: wid.clone(),
+            handle,
+            name: None,
+            path: path.clone(),
+            tabs: Vec::new(),
+            last_tab: None,
+        });
+        p.workspaces.sort_by_key(|w| w.handle.order());
+        Ok((
+            wid.clone(),
+            vec![Event::WorkspaceCreated {
+                project: project.clone(),
+                workspace: wid,
+                handle: handle.to_string(),
+                path,
+            }],
+        ))
+    }
+
+    /// The worktree a workspace works in, or `None` for one that works in its project's own
+    /// directory: `main`, and an untitled workspace that has not taken one on.
+    pub fn worktree_of(&self, id: &WorkspaceId) -> Option<&Path> {
+        let w = self.workspace(id)?;
+        let root = &self.project_of_workspace(id)?.root;
+        (&w.path != root).then_some(w.path.as_path())
+    }
+
+    /// Whether a workspace can take on a worktree, and the sentence that says why not
+    /// (decision 0077). `main` is the project's own checkout, a workspace takes one on once,
+    /// and a plain folder has no worktrees.
+    pub fn can_take_worktree(&self, id: &WorkspaceId) -> Result<(), ApiError> {
+        let w = self
+            .workspace(id)
+            .ok_or_else(|| ApiError::not_found(format!("no workspace with id {id}")))?;
+        let p = self
+            .project_of_workspace(id)
+            .ok_or_else(|| ApiError::not_found(format!("workspace {id} is in no project")))?;
+        if w.handle == WorkspaceHandle::Main {
+            return Err(ApiError::refused(MAIN_TAKES_NO_WORKTREE));
+        }
+        if let Some(path) = self.worktree_of(id) {
+            return Err(ApiError::refused(format!(
+                "{} already works in {}; a workspace takes on a worktree once",
+                w.display_name(),
+                path.display()
+            )));
+        }
+        if p.kind == ProjectKind::Folder {
+            return Err(ApiError::refused(format!(
+                "{} is a plain folder, so its workspaces have no worktree",
+                p.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Ties a workspace to a worktree of its project (decision 0077). New panes open in it,
+    /// and the panes already open stay where they are. A name already set is kept; otherwise
+    /// the workspace is named after the worktree's branch, or its folder when it is detached.
+    /// A name that reads as a handle could never find the workspace, so it is not given.
+    ///
+    /// `worktree` is what git said, and the caller has already found it to be a worktree of
+    /// this project and not its own checkout (`worktree::containing`).
+    pub fn take_worktree(
+        &mut self,
+        id: &WorkspaceId,
+        worktree: &crate::worktree::Worktree,
+    ) -> Result<Vec<Event>, ApiError> {
+        self.can_take_worktree(id)?;
+        let w = self
+            .workspace_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no workspace with id {id}")))?;
+        w.path = worktree.path.clone();
+        let mut events = vec![Event::WorkspaceTookWorktree {
+            workspace: id.clone(),
+            path: worktree.path.clone(),
+        }];
+        if w.name.is_none() {
+            let name = worktree.name();
+            if !WorkspaceHandle::reads_as_handle(&name) {
+                events.extend(self.rename_workspace(id, Some(name))?);
+            }
+        }
+        Ok(events)
     }
 
     /// Gives a project a name. A blank name gives it back its folder's name, the name it was
@@ -3221,63 +3334,160 @@ mod tests {
     }
 
     #[test]
-    fn slots_take_the_lowest_free_number_and_never_renumber() {
+    fn untitled_workspaces_take_the_lowest_free_number_in_the_projects_directory() {
         let (mut m, pid, _) = git_model();
-        assert_eq!(m.lowest_free_slot(&pid, |_| false).unwrap(), 1);
-        let (w1, _) = m
+        let (u1, events) = m.add_untitled(&pid).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::WorkspaceCreated {
+                project: pid.clone(),
+                workspace: u1.clone(),
+                handle: "untitled".into(),
+                path: PathBuf::from("/repo/audrey-app"),
+            }]
+        );
+        let (u2, _) = m.add_untitled(&pid).unwrap();
+        assert_eq!(m.workspace(&u2).unwrap().handle.to_string(), "untitled-2");
+        assert_eq!(
+            m.workspace(&u2).unwrap().path,
+            PathBuf::from("/repo/audrey-app")
+        );
+        m.remove_workspace(&u1).unwrap();
+        let (again, _) = m.add_untitled(&pid).unwrap();
+        assert_eq!(
+            m.workspace(&again).unwrap().handle,
+            WorkspaceHandle::Untitled(1),
+            "a freed number comes back"
+        );
+        assert_eq!(
+            m.workspace(&u2).unwrap().handle,
+            WorkspaceHandle::Untitled(2),
+            "the survivor keeps its number"
+        );
+        let handles: Vec<String> = m
+            .workspaces_of(&pid)
+            .map(|w| w.handle.to_string())
+            .collect();
+        assert_eq!(handles, ["main", "untitled", "untitled-2"]);
+    }
+
+    #[test]
+    fn an_untitled_workspace_has_no_worktree_until_it_takes_one_on() {
+        let (mut m, pid, main) = git_model();
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        assert_eq!(m.worktree_of(&main), None);
+        assert_eq!(m.worktree_of(&u1), None);
+        let events = m
+            .take_worktree(
+                &u1,
+                &worktree("/repo/audrey-app/.claude/worktrees/auth", Some("feat/auth")),
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::WorkspaceTookWorktree {
+                    workspace: u1.clone(),
+                    path: PathBuf::from("/repo/audrey-app/.claude/worktrees/auth"),
+                },
+                Event::WorkspaceRenamed {
+                    workspace: u1.clone(),
+                    name: Some("feat/auth".into()),
+                },
+            ]
+        );
+        let w = m.workspace(&u1).unwrap();
+        assert_eq!(
+            w.path,
+            PathBuf::from("/repo/audrey-app/.claude/worktrees/auth")
+        );
+        assert_eq!(w.handle, WorkspaceHandle::Untitled(1), "the handle stays");
+        assert_eq!(
+            m.worktree_of(&u1),
+            Some(Path::new("/repo/audrey-app/.claude/worktrees/auth"))
+        );
+    }
+
+    #[test]
+    fn taking_on_a_worktree_keeps_a_name_already_set() {
+        let (mut m, pid, _) = git_model();
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        m.rename_workspace(&u1, Some("auth cleanup".into()))
+            .unwrap();
+        let events = m
+            .take_worktree(&u1, &worktree("/wt/auth", Some("feat/auth")))
+            .unwrap();
+        assert_eq!(events.len(), 1, "no rename: {events:?}");
+        assert_eq!(
+            m.workspace(&u1).unwrap().name.as_deref(),
+            Some("auth cleanup")
+        );
+    }
+
+    #[test]
+    fn a_detached_worktree_names_the_workspace_after_its_folder() {
+        let (mut m, pid, _) = git_model();
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        m.take_worktree(&u1, &worktree("/wt/row-ready", None))
+            .unwrap();
+        assert_eq!(m.workspace(&u1).unwrap().name.as_deref(), Some("row-ready"));
+    }
+
+    /// A name that reads as a handle could never find its workspace, so a worktree on a branch
+    /// called `untitled-2` leaves the workspace unnamed rather than shadowed.
+    #[test]
+    fn a_branch_that_reads_as_a_handle_does_not_name_the_workspace() {
+        let (mut m, pid, _) = git_model();
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        m.take_worktree(&u1, &worktree("/wt/x", Some("untitled-2")))
+            .unwrap();
+        assert_eq!(m.workspace(&u1).unwrap().name, None);
+        assert_eq!(m.workspace(&u1).unwrap().path, PathBuf::from("/wt/x"));
+    }
+
+    #[test]
+    fn main_a_second_worktree_a_slot_and_a_folder_are_refused_in_words_that_say_why() {
+        let (mut m, pid, main) = git_model();
+        let refused = |m: &mut Model, id: &WorkspaceId| {
+            let e = m
+                .take_worktree(id, &worktree("/wt/b", Some("b")))
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Refused, "{}", e.message);
+            e.message
+        };
+        assert_eq!(refused(&mut m, &main), MAIN_TAKES_NO_WORKTREE);
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        m.take_worktree(&u1, &worktree("/wt/a", Some("a"))).unwrap();
+        assert_eq!(
+            refused(&mut m, &u1),
+            "a already works in /wt/a; a workspace takes on a worktree once"
+        );
+        assert_eq!(
+            m.workspace(&u1).unwrap().path,
+            PathBuf::from("/wt/a"),
+            "unchanged"
+        );
+        let (slot, _) = m
             .add_slot(
                 &pid,
                 1,
                 PathBuf::from("/repo/audrey-app/.domux/worktrees/workspace-1"),
             )
             .unwrap();
-        let (w2, _) = m
-            .add_slot(
-                &pid,
-                2,
-                PathBuf::from("/repo/audrey-app/.domux/worktrees/workspace-2"),
-            )
-            .unwrap();
-        assert_eq!(m.lowest_free_slot(&pid, |_| false).unwrap(), 3);
-        m.remove_workspace(&w1).unwrap();
+        assert!(refused(&mut m, &slot).contains("already works in"));
+        let (folder, _, _) = m.add_folder_project(PathBuf::from("/notes")).unwrap();
+        let (fu, _) = m.add_untitled(&folder).unwrap();
         assert_eq!(
-            m.lowest_free_slot(&pid, |_| false).unwrap(),
-            1,
-            "a freed number comes back"
-        );
-        assert_eq!(
-            m.workspace(&w2).unwrap().handle,
-            WorkspaceHandle::Slot(2),
-            "the survivor keeps its number"
-        );
-        assert!(
-            m.add_slot(&pid, 2, PathBuf::from("/x")).is_err(),
-            "a taken number is refused"
+            refused(&mut m, &fu),
+            "notes is a plain folder, so its workspaces have no worktree"
         );
     }
 
-    /// A number a create has chosen but not yet recorded is skipped, and the search carries
-    /// on past it rather than stopping at the number after it.
-    ///
-    /// The model holds slot 2 and `spoken_for` names 1, so the three implementations that
-    /// could be here give three different answers: ignoring `spoken_for` says 1, adding one
-    /// to the lowest free number says 2, and looking at both says 3. A fixture where the
-    /// model held nothing could not tell the first two apart from the third.
-    #[test]
-    fn a_slot_number_another_call_has_spoken_for_is_skipped() {
-        let (mut m, pid, _) = git_model();
-        m.add_slot(
-            &pid,
-            2,
-            PathBuf::from("/repo/audrey-app/.domux/worktrees/workspace-2"),
-        )
-        .unwrap();
-        assert_eq!(m.lowest_free_slot(&pid, |n| n == 1).unwrap(), 3);
-        assert_eq!(
-            m.lowest_free_slot(&pid, |_| false).unwrap(),
-            1,
-            "and nothing spoken for leaves the number free"
-        );
+    fn worktree(path: &str, branch: Option<&str>) -> crate::worktree::Worktree {
+        crate::worktree::Worktree {
+            path: PathBuf::from(path),
+            branch: branch.map(str::to_string),
+        }
     }
 
     #[test]
@@ -3292,10 +3502,7 @@ mod tests {
             .unwrap();
         let err = m.remove_workspace(&main).unwrap_err();
         assert_eq!(err.code, ErrorCode::Refused);
-        assert_eq!(
-            err.message,
-            "main is the project's checkout and cannot be deleted; delete a workspace-N slot instead"
-        );
+        assert_eq!(err.message, MAIN_CANNOT_BE_DELETED);
         let (handle, events) = m.remove_workspace(&w1).unwrap();
         assert_eq!(handle, WorkspaceHandle::Slot(1));
         assert_eq!(
@@ -3509,6 +3716,20 @@ mod tests {
                 .is_untouched(Some("main"), false),
             "main is never an untouched slot"
         );
+    }
+
+    #[test]
+    fn an_untitled_workspace_is_untouched_until_it_has_a_name() {
+        let (mut m, pid, _) = git_model();
+        let (u1, _) = m.add_untitled(&pid).unwrap();
+        let w = m.workspace(&u1).unwrap();
+        assert!(
+            w.is_untouched(Some("main"), false),
+            "whatever the branch says"
+        );
+        assert!(w.is_untouched(None, true));
+        m.rename_workspace(&u1, Some("auth".into())).unwrap();
+        assert!(!m.workspace(&u1).unwrap().is_untouched(None, false));
     }
 
     #[test]
@@ -3779,6 +4000,9 @@ mod tests {
             WorkspaceHandle::Main,
             WorkspaceHandle::Slot(1),
             WorkspaceHandle::Slot(42),
+            WorkspaceHandle::Untitled(1),
+            WorkspaceHandle::Untitled(2),
+            WorkspaceHandle::Untitled(42),
         ] {
             let printed = handle.to_string();
             assert!(WorkspaceHandle::reads_as_handle(&printed), "{printed}");
@@ -3799,6 +4023,10 @@ mod tests {
             "workspace-+1",
             "workspace-x",
             "workspace-1a",
+            "untitled-1",
+            "untitled-02",
+            "untitled2",
+            "untitledness",
             "mainline",
             "",
         ] {
@@ -3854,7 +4082,7 @@ mod tests {
         let missing = ProjectId("pr_0000".into());
         assert_eq!(m.workspaces_of(&missing).count(), 0);
         assert_eq!(
-            m.lowest_free_slot(&missing, |_| false).unwrap_err().code,
+            m.add_untitled(&missing).unwrap_err().code,
             ErrorCode::NotFound
         );
         assert_eq!(
@@ -4019,23 +4247,21 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_repeats_line_one_only_when_it_equals_the_handle() {
+    fn a_branch_repeats_line_one_when_it_equals_the_handle_or_the_name() {
         let (mut m, pid, main) = git_model();
         let (w1, _) = m.add_slot(&pid, 1, PathBuf::from("/w1")).unwrap();
         let w = m.workspace(&w1).unwrap();
-        assert!(w.branch_is_handle("workspace-1"));
-        assert!(!w.branch_is_handle("feat/x"));
+        assert!(w.branch_repeats_line1("workspace-1"));
+        assert!(!w.branch_repeats_line1("feat/x"));
         assert!(
-            !w.branch_is_handle("main"),
+            !w.branch_repeats_line1("main"),
             "that is another workspace's handle"
         );
-        assert!(m.workspace(&main).unwrap().branch_is_handle("main"));
-        m.rename_workspace(&w1, Some("auth cleanup".into()))
-            .unwrap();
-        assert!(
-            m.workspace(&w1).unwrap().branch_is_handle("workspace-1"),
-            "a name does not change which branch the branch line would repeat"
-        );
+        assert!(m.workspace(&main).unwrap().branch_repeats_line1("main"));
+        m.rename_workspace(&w1, Some("feat/x".into())).unwrap();
+        let w = m.workspace(&w1).unwrap();
+        assert!(w.branch_repeats_line1("feat/x"), "the name says it already");
+        assert!(w.branch_repeats_line1("workspace-1"));
     }
 
     #[test]

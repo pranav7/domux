@@ -47,14 +47,14 @@ async fn adding_a_repository_registers_main_and_adopts_the_worktrees_on_disk() {
     // anything is registered: on macOS a temp directory reaches here through `/var`, which
     // is a symlink to `/private/var`, and two spellings of one folder would register twice.
     let canonical = repo.canonicalize().unwrap();
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 1),
         "workspace-1",
         "origin/develop",
     )
     .unwrap();
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 3),
         "workspace-3",
@@ -233,7 +233,7 @@ async fn a_worktree_made_after_the_project_was_registered_is_adopted_by_adding_i
         "nothing was beside it yet to adopt"
     );
 
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 2),
         "workspace-2",
@@ -308,7 +308,7 @@ async fn a_folder_record_at_a_repository_becomes_a_git_project_when_it_is_added_
     // The record is now the one the old seed wrote: a folder at a path that is a repository
     // with a worktree beside it.
     domux_server::testing::repo_with_origin_at(&root, "develop");
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &root,
         &git::slot_path(&root, 1),
         "workspace-1",
@@ -477,7 +477,7 @@ async fn adding_a_path_that_starts_with_tilde_and_a_name_is_refused() {
 #[tokio::test]
 async fn removing_a_project_needs_yes_names_what_goes_and_leaves_the_folder_on_disk() {
     let (_tmp, repo) = repo_with_origin("main");
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 1),
         "workspace-1",
@@ -932,7 +932,7 @@ async fn a_key_other_than_y_closes_the_question_and_keeps_the_project() {
 async fn a_worktree_under_the_legacy_directory_is_adopted_at_the_path_it_is_at() {
     let (_tmp, repo) = repo_with_origin("main");
     let legacy = repo.join(".baag/worktrees/workspace-2");
-    git::worktree_add(&repo, &legacy, "workspace-2", "origin/main").unwrap();
+    domux_server::testing::worktree_add(&repo, &legacy, "workspace-2", "origin/main").unwrap();
     let canonical = repo.canonicalize().unwrap();
     assert!(
         !canonical.join(".domux/worktrees/workspace-2").exists(),
@@ -1094,14 +1094,14 @@ async fn two_project_add_calls_in_flight_at_once_register_one_project() {
 #[tokio::test]
 async fn adding_and_removing_a_project_report_what_they_did() {
     let (_tmp, repo) = repo_with_origin("main");
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 1),
         "workspace-1",
         "origin/main",
     )
     .unwrap();
-    git::worktree_add(
+    domux_server::testing::worktree_add(
         &repo,
         &git::slot_path(&repo, 2),
         "workspace-2",
@@ -1632,14 +1632,14 @@ async fn project_rename_reports_project_renamed() {
     assert_eq!(renamed["name"], "home");
 }
 
-/// `N` in the Navigator opens the name box on the project of the row under the cursor, with
+/// `R` in the Navigator opens the name box on the project of the row under the cursor, with
 /// the name it has in the field, and Enter saves what was typed.
 #[tokio::test]
-async fn shift_n_in_the_navigator_opens_the_name_box_on_the_project_and_enter_renames_it() {
+async fn shift_r_in_the_navigator_opens_the_name_box_on_the_project_and_enter_renames_it() {
     let mut h = Harness::start(Config::default(), 120, 24).await;
     in_the_sidebar_box(&mut h).await;
 
-    h.key(h.client.clone(), "N").await;
+    h.key(h.client.clone(), "R").await;
     let f = h
         .wait_for(
             h.client.clone(),

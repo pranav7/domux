@@ -29,7 +29,7 @@ use domux_core::machine::wire::FocusDir;
 use domux_core::model::{Direction, Model, Rect};
 use domux_term::Size;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -101,11 +101,6 @@ pub struct Ctx<'a> {
     pub release_respawn_blocks: bool,
     /// Work that shells out, for the core to run off its own task (decision record 0006).
     pub jobs: Vec<CoreJob>,
-    /// What the jobs in flight have already chosen, keyed by `CoreJob::claim`. A handler
-    /// that chooses something reads this so it does not choose what another call in flight
-    /// has: see `Core::claims`. Handlers only read it; the core takes and releases the
-    /// claims with the jobs themselves.
-    pub claims: &'a HashSet<String>,
     /// Set beside a queued job by a handler whose answer that job carries: the caller is
     /// told when the job finishes, and the value this handler returns is not the answer.
     /// The first job queued is the one that carries it.
@@ -356,12 +351,12 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         ProjectRemove(p) => project::remove(ctx, p),
         ProjectRename(p) => project::rename(ctx, p),
         WorkspaceCreate(p) => workspace::create(ctx, p),
-        WorkspaceClear(p) => workspace::clear(ctx, p),
         WorkspaceDelete(p) => workspace::delete(ctx, p),
         WorkspaceList(p) => workspace::list(ctx, p),
         WorkspaceFocus(p) => workspace::focus(ctx, p),
         WorkspaceRename(p) => workspace::rename(ctx, p),
         WorkspaceClearName(p) => workspace::clear_name(ctx, p),
+        WorkspaceWorktree(p) => workspace::worktree(ctx, p),
         ListDown(p) => list::down(ctx, p),
         ListUp(p) => list::up(ctx, p),
         ListActivate(p) => list::activate(ctx, p),

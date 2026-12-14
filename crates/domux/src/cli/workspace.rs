@@ -13,37 +13,28 @@ pub struct WorkspaceCmd {
 
 #[derive(Subcommand)]
 pub enum WorkspaceAction {
-    /// Create a workspace in this project at the lowest free number
+    /// Create an empty workspace in this project's own directory
     Create {
         /// A project id or name; the default is the project this shell is in
         #[arg(long)]
         project: Option<String>,
-        /// The ref to branch from; the default comes from [worktrees] base or origin/HEAD
-        #[arg(long)]
-        base: Option<String>,
     },
     /// Name this workspace; an empty name clears it
     Name { name: String },
     /// Give this workspace its handle back
     ClearName,
-    /// Reset this workspace's branch to the base and clean its tree
-    Clear {
-        /// A workspace id, handle, name or branch; the default is this workspace
-        workspace: Option<String>,
-        /// Clear it even when it holds uncommitted or unpushed work
-        #[arg(long)]
-        yes: bool,
+    /// Tie this workspace to a worktree of its project, once; new panes open there
+    Worktree {
+        /// The worktree's directory; a relative path is read from this directory
+        path: std::path::PathBuf,
     },
-    /// Delete a workspace: its worktree, its branch, and its slot
+    /// Delete a workspace and its tabs; its worktree stays on disk
     Delete {
         /// A workspace id, handle, name or branch
         workspace: String,
         /// Delete it without asking
         #[arg(long)]
         yes: bool,
-        /// Delete it even with uncommitted or unpushed changes
-        #[arg(long)]
-        force: bool,
     },
     /// List the workspaces as JSON
     List {
@@ -58,14 +49,9 @@ pub async fn run(cmd: WorkspaceCmd) -> anyhow::Result<()> {
     // reads a null `workspace` as, so a shell outside a pane acts on the most recent client.
     let here = location::workspace_from_env();
     match cmd.action {
-        // The slot it made, on stdout: its number, its branch, the ref it came from and what
-        // worktree.conf did are all facts of this call that no later call reports.
-        WorkspaceAction::Create { project, base } => {
-            let made = call(
-                "workspace.create",
-                json!({ "project": project, "base": base }),
-            )
-            .await?;
+        // The workspace it made, on stdout: its id and its handle.
+        WorkspaceAction::Create { project } => {
+            let made = call("workspace.create", json!({ "project": project })).await?;
             print_line(&serde_json::to_string_pretty(&made)?)?;
         }
         // An empty argument is a clear, the rule `tab name` follows. No argument at all is a
@@ -81,30 +67,28 @@ pub async fn run(cmd: WorkspaceCmd) -> anyhow::Result<()> {
         WorkspaceAction::ClearName => {
             call("workspace.clear_name", json!({ "workspace": here })).await?;
         }
-        // Plain `call`, not `call_that_asks`: a clear does not ask a shell. Whether there is
-        // anything to lose is a git question, so only the job can answer it, and it refuses
-        // in words that name `--yes` themselves.
-        WorkspaceAction::Clear { workspace, yes } => {
-            let cleared = call(
-                "workspace.clear",
-                json!({ "workspace": workspace.or(here), "yes": yes }),
+        // This workspace, the one `workspace name` names. The path goes full, because the
+        // server reads it against no directory of its own (decision 0077).
+        WorkspaceAction::Worktree { path } => {
+            let full = std::path::absolute(&path)?;
+            let took = call(
+                "workspace.worktree",
+                json!({ "workspace": here, "path": full }),
             )
             .await?;
-            let name = cleared["name"].as_str().unwrap_or_default();
-            let base = cleared["base"].as_str().unwrap_or_default();
-            print_line(&format!("Cleared {name}, branch back at {base}"))?;
+            let name = took["name"]
+                .as_str()
+                .or(took["handle"].as_str())
+                .unwrap_or_default();
+            let path = took["path"].as_str().unwrap_or_default();
+            print_line(&format!("{name} works in {path}"))?;
         }
-        // Named, never taken from the environment: a delete removes a worktree and a branch,
-        // and a subcommand that could act on wherever the shell happened to be is one typo
-        // from removing the wrong one.
-        WorkspaceAction::Delete {
-            workspace,
-            yes,
-            force,
-        } => {
+        // Named, never taken from the environment: a subcommand that could act on wherever the
+        // shell happened to be is one typo from closing the wrong tabs.
+        WorkspaceAction::Delete { workspace, yes } => {
             call_that_asks(
                 "workspace.delete",
-                json!({ "workspace": workspace, "yes": yes, "force": force }),
+                json!({ "workspace": workspace, "yes": yes }),
             )
             .await?;
         }

@@ -13,7 +13,6 @@
 use crate::render::boxed::put_within;
 use crate::render::theme::color;
 use crate::render::{overlay, RenderInput};
-use domux_core::facts::{FactKey, FACT_BRANCH};
 use domux_core::model::ConfirmKind;
 use domux_core::text::{display_width, truncate_with_ellipsis};
 use domux_core::theme::{Role, Theme};
@@ -206,29 +205,11 @@ fn question(input: &RenderInput, kind: &ConfirmKind) -> Option<Question> {
         }
         ConfirmKind::DeleteWorkspace(id) => {
             let w = input.model.workspace(id)?;
-            let root = input
-                .model
-                .project_of_workspace(id)
-                .map(|p| p.root.clone())?;
-            // What was observed, never the handle. A slot checked out on `feat/auth-cleanup`
-            // is asked about by that branch; a slot whose branch fact has not arrived is asked
-            // about without one (principle 4).
-            //
-            // The fact, not a fresh read, because a frame is composed on the core task and no
-            // git command may run there. It is what the question promises rather than what the
-            // delete will do: the job reads the worktree itself and refuses if the two have
-            // come apart. That reconciliation covers this box, because a key is asked and
-            // answered in one session; it does not cover a shell, and
-            // `CoreJob::DeleteWorkspace::expected_branch` says why and what that costs.
-            let branch = input
-                .facts
-                .get(&FactKey::workspace(id, FACT_BRANCH))
-                .map(|f| f.text.clone());
+            // What stays is everything on disk: a delete never touches git (decision 0077).
             let copy = crate::api::workspace::deletion_copy(
                 &w.display_name(),
-                &root,
                 &w.path,
-                branch.as_deref(),
+                input.model.worktree_of(id),
                 w.tabs.len(),
             );
             Some(Question {
@@ -236,28 +217,10 @@ fn question(input: &RenderInput, kind: &ConfirmKind) -> Option<Question> {
                 lines: vec![
                     Line::from(Span::styled(copy.identity, dim)),
                     Line::default(),
-                    Line::from(Span::styled(copy.removes_without_the_path, text)),
-                    Line::from(Span::styled(copy.keeps.to_string(), faint)),
+                    Line::from(Span::styled(copy.removes, text)),
+                    Line::from(Span::styled(copy.keeps, faint)),
                     Line::default(),
                     keys(theme, "y", "delete workspace", "esc", "keep workspace"),
-                ],
-            })
-        }
-        ConfirmKind::ClearWorkspace(id) => {
-            let w = input.model.workspace(id)?;
-            // No project lookup here, unlike the delete arm: `clear_copy` names no path
-            // inside its sentence, so there is nothing to make relative.
-            let copy = crate::api::workspace::clear_copy(&w.display_name(), &w.path);
-            Some(Question {
-                title: copy.title,
-                lines: vec![
-                    Line::from(Span::styled(copy.identity, dim)),
-                    Line::default(),
-                    Line::from(Span::styled(copy.removes, text)),
-                    Line::from(Span::styled(copy.keeps.to_string(), faint)),
-                    Line::from(Span::styled(copy.stops.to_string(), faint)),
-                    Line::default(),
-                    keys(theme, "y", "clear workspace", "esc", "keep workspace"),
                 ],
             })
         }
@@ -281,7 +244,6 @@ fn keys(theme: &Theme, yes: &str, does: &str, no: &str, undoes: &str) -> Line<'s
 mod tests {
     use super::*;
     use crate::facts::FactRegistry;
-    use domux_core::facts::Fact;
     use domux_core::ids::{ProjectId, TabId, WorkspaceId};
     use domux_core::keymap::Keymap;
     use domux_core::model::{
@@ -290,21 +252,9 @@ mod tests {
     use domux_term::Size;
     use ratatui::layout::Rect;
     use std::collections::HashMap;
-    use std::time::Duration;
 
-    /// A project holding one slot, at a path as long as a real one.
-    ///
-    /// **The `path` is load-bearing and the `root` is not**, and both halves of that are
-    /// measured rather than reasoned. Shortening `path` to `/p/w1` kills two tests here,
-    /// because it is what the identity line shows. Putting `root` back to `/p` kills nothing,
-    /// because `relative_to` only feeds `DeletionCopy::removes`, which is the long form the
-    /// CLI prints and this box never draws; the harness covers that form against real paths.
-    /// So the root is a plausible parent for the path rather than a value any test depends on.
-    ///
-    /// This comment has been wrong twice, which is why it now carries its evidence. It first
-    /// said a two-character root would let the width test pass at a width no reader has; the
-    /// reviewer disproved that by running it. It then said the root buys the identity line;
-    /// that is the `path`. Both were guesses about a fixture, written in the shape of reasons.
+    /// A project holding one carried over slot, at a path as long as a real one. The path is
+    /// what the identity line shows, and it is not the root, so the slot has a worktree.
     ///
     /// The path and the root are literals and nothing here touches a filesystem: the box is
     /// composed on the core task, so it reads the model and the facts and never asks git.
@@ -392,43 +342,27 @@ mod tests {
             .join("\n")
     }
 
-    fn branch_fact(text: &str) -> Fact {
-        Fact::new(
-            text,
-            None,
-            chrono::Local::now().to_rfc3339(),
-            Duration::from_secs(600),
-        )
-    }
-
-    /// The box names the branch the branch provider observed, not the one the handle is named
-    /// after, and it draws over what was underneath it.
-    ///
-    /// `feat/auth-cleanup` rather than `workspace-1`, because a slot whose branch equals its
-    /// handle cannot tell the fact from the handle: both would spell the same line, and a box
-    /// that never read the registry would pass.
+    /// The box says the workspace goes with its tabs and the worktree stays, and it draws over
+    /// what was underneath it.
     #[test]
-    fn the_delete_box_names_the_branch_that_was_observed() {
+    fn the_delete_box_says_the_worktree_stays_on_disk() {
         let (model, id) = model_with_a_slot();
-        let mut facts = FactRegistry::new();
-        facts.set(
-            domux_core::facts::FactKey::workspace(&id, domux_core::facts::FACT_BRANCH),
-            Some(branch_fact("feat/auth-cleanup")),
+        let text = drawn(
+            &model,
+            &FactRegistry::new(),
+            &ConfirmKind::DeleteWorkspace(id),
         );
-        let text = drawn(&model, &facts, &ConfirmKind::DeleteWorkspace(id));
         assert!(text.contains("Delete workspace-1?"), "{text}");
         assert!(
             text.contains("/Users/pranav/projects/audrey-app/.domux/worktrees/workspace-1"),
             "{text}"
         );
         assert!(
-            text.contains(
-                "Removes the worktree, the local branch feat/auth-cleanup and closes 0 tabs."
-            ),
-            "the box's sentence does not repeat the path its identity line already shows: {text}"
+            text.contains("Closes 0 tabs and ends what runs there."),
+            "{text}"
         );
         assert!(
-            text.contains("The remote branch and any pull request stay."),
+            text.contains("The worktree and its branch stay on disk."),
             "{text}"
         );
         assert!(
@@ -439,7 +373,7 @@ mod tests {
         // hold `@`, which is the point: the box covers its own area and no more.
         let inside = text
             .lines()
-            .find(|l| l.contains("Removes the worktree"))
+            .find(|l| l.contains("Closes 0 tabs"))
             .map(|l| {
                 let inner: String = l
                     .chars()
@@ -459,191 +393,21 @@ mod tests {
         );
     }
 
-    /// And with no fact it names none. The pair is the point: with only the test above, a box
-    /// that always printed the fact and one that fell back to the handle look the same.
+    /// A workspace that works in its project's own directory has no worktree to keep, and the
+    /// box does not promise one.
     #[test]
-    fn the_delete_box_names_no_branch_when_none_was_observed() {
-        let (model, id) = model_with_a_slot();
+    fn the_delete_box_of_a_workspace_with_no_worktree_says_nothing_on_disk_changes() {
+        let (mut model, _) = model_with_a_slot();
+        let project = model.projects[0].id.clone();
+        let (id, _) = model.add_untitled(&project).unwrap();
         let text = drawn(
             &model,
             &FactRegistry::new(),
             &ConfirmKind::DeleteWorkspace(id),
         );
-        assert!(
-            text.contains("Removes the worktree, its local branch and closes 0 tabs."),
-            "{text}"
-        );
-        assert!(!text.contains("the local branch workspace-1"), "{text}");
-    }
-
-    #[test]
-    fn the_clear_box_says_what_goes_and_what_stays() {
-        let (model, id) = model_with_a_slot();
-        let text = drawn(
-            &model,
-            &FactRegistry::new(),
-            &ConfirmKind::ClearWorkspace(id),
-        );
-        assert!(text.contains("Clear workspace-1?"), "{text}");
-        assert!(
-            text.contains("/Users/pranav/projects/audrey-app/.domux/worktrees/workspace-1"),
-            "the identity line says which slot, in full: {text}"
-        );
-        assert!(
-            text.contains(
-                "Throws away every commit, change and untracked file in it and puts its \
-                 branch back at its base."
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("The slot, its number, its name and the files git ignores stay."),
-            "{text}"
-        );
-        // Principle 10's third answer, which for a clear is "nothing". Said rather than left
-        // to be inferred: a dev server in the slot keeps running against a tree that changed.
-        assert!(
-            text.contains(
-                "Nothing in its panes is stopped, so they keep running against the tree that \
-                 changed."
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("y clear workspace    esc keep workspace"),
-            "{text}"
-        );
-    }
-
-    /// The widths `wrapped`'s doc comment states, measured from `deletion_copy` and from the
-    /// box rather than counted by hand.
-    ///
-    /// Every wrong number in this task was a derived one: the measurements survived review and
-    /// the arithmetic written beside them did not. So the numbers that a reader would other-
-    /// wise have to trust are asserted here, and any number in a comment that this test does
-    /// not hold has been deleted rather than restated.
-    ///
-    /// The fixed part is 58 for `closes N tabs` and 57 for `closes 1 tab`, and 57 is also the
-    /// width of the whole "its local branch" sentence drawn when no fact has arrived. That
-    /// coincidence is how a 57 came to sit beside a threshold that only follows from 58.
-    #[test]
-    fn the_delete_sentence_is_fifty_eight_columns_plus_its_branch() {
-        let root = std::path::Path::new("/Users/pranav/projects/audrey-app");
-        let path =
-            std::path::Path::new("/Users/pranav/projects/audrey-app/.domux/worktrees/workspace-1");
-        let sentence = |branch: Option<&str>, tabs: usize| {
-            display_width(
-                &crate::api::workspace::deletion_copy("workspace-1", root, path, branch, tabs)
-                    .removes_without_the_path,
-            )
-        };
-        assert_eq!(sentence(Some("aa"), 0) - 2, 58, "the fixed part, plural");
-        assert_eq!(
-            sentence(Some("aa"), 1) - 2,
-            57,
-            "one tab is a column shorter"
-        );
-        assert_eq!(sentence(None, 0), 57, "and so is the sentence with no fact");
-
-        // The ceiling, read off the box rather than off the budget: 54 keeps the sentence on
-        // one row and 55 takes a second. Six content rows is identity, blank, sentence, keeps,
-        // blank, keys.
-        let rows = |branch_columns: usize| {
-            let (model, id) = model_with_a_slot();
-            let mut facts = FactRegistry::new();
-            facts.set(
-                domux_core::facts::FactKey::workspace(&id, domux_core::facts::FACT_BRANCH),
-                Some(branch_fact(&"b".repeat(branch_columns))),
-            );
-            drawn_at(&model, &facts, &ConfirmKind::DeleteWorkspace(id), 120)
-                .lines()
-                .filter(|l| l.contains('\u{2502}'))
-                .count()
-        };
-        assert_eq!(rows(54), 6, "54 is the last branch that fits one row");
-        assert_eq!(rows(55), 7, "and 55 is the first that needs two");
-        assert_eq!(
-            rows(53),
-            6,
-            "the longest branch this program has really produced is 53, one column inside it"
-        );
-        assert_eq!(
-            display_width("claude/PROJ-1482-rework-the-workspace-branch-provider"),
-            53,
-            "which is the branch that prompted the measurement"
-        );
-        assert_eq!(display_width(A_LONG_BRANCH), 63, "and the one tested with");
-    }
-
-    /// A branch name as long as the ones this program really produces, and long enough that
-    /// the sentence has to break.
-    ///
-    /// 63 columns, against a box that fits 54 and breaks at 55. The branch that prompted the
-    /// measurement, `claude/PROJ-1482-rework-the-workspace-branch-provider`, is 53, which is
-    /// one column inside that ceiling: that is why a synthetic name would prove less than this
-    /// one. `the_delete_sentence_is_fifty_eight_columns_plus_its_branch` holds every number in
-    /// this paragraph.
-    const A_LONG_BRANCH: &str = "claude/PROJ-1482-rework-the-workspace-branch-provider-and-cache";
-
-    /// Neither box loses a word at the width the harness calls a terminal, with a branch name
-    /// long enough to have clipped before `wrapped` existed.
-    ///
-    /// Two assertions, because "no ellipsis" alone would pass on a box that dropped a line
-    /// rather than breaking it: the sentences are rebuilt from the rows and matched whole, so
-    /// what is checked is that every word arrived somewhere.
-    ///
-    /// 120 columns is the width every harness test in this milestone attaches at.
-    #[test]
-    fn neither_box_loses_a_word_at_a_hundred_and_twenty_columns() {
-        let (model, id) = model_with_a_slot();
-        let mut facts = FactRegistry::new();
-        facts.set(
-            domux_core::facts::FactKey::workspace(&id, domux_core::facts::FACT_BRANCH),
-            Some(branch_fact(A_LONG_BRANCH)),
-        );
-        let delete = drawn_at(
-            &model,
-            &facts,
-            &ConfirmKind::DeleteWorkspace(id.clone()),
-            120,
-        );
-        assert!(
-            !delete.contains('\u{2026}'),
-            "the delete box lost words to its edge:\n{delete}"
-        );
-        assert!(
-            reflowed(&delete).contains(&format!(
-                "Removes the worktree, the local branch {A_LONG_BRANCH} and closes 0 tabs."
-            )),
-            "and the sentence is all there, across however many rows it took:\n{delete}"
-        );
-
-        let clear = drawn_at(&model, &facts, &ConfirmKind::ClearWorkspace(id), 120);
-        assert!(
-            !clear.contains('\u{2026}'),
-            "the clear box lost words to its edge:\n{clear}"
-        );
-        assert!(
-            reflowed(&clear).contains(
-                "Throws away every commit, change and untracked file in it and puts its \
-                 branch back at its base."
-            ),
-            "and so is this one:\n{clear}"
-        );
-    }
-
-    /// The box's rows joined back into one string, so a sentence that was broken across two of
-    /// them can be matched whole.
-    fn reflowed(drawn: &str) -> String {
-        let words: Vec<&str> = drawn
-            .lines()
-            .flat_map(|l| {
-                l.trim_matches('@')
-                    .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ')
-                    .split_whitespace()
-            })
-            .collect();
-        words.join(" ")
+        assert!(text.contains("Delete untitled?"), "{text}");
+        assert!(text.contains("Nothing on disk changes."), "{text}");
+        assert!(!text.contains("worktree"), "{text}");
     }
 
     /// The tab question draws no box here, which is a rule this file states and nothing tested.
@@ -671,15 +435,14 @@ mod tests {
     fn a_workspace_the_model_does_not_hold_draws_no_question() {
         let (model, _id) = model_with_a_slot();
         let gone = WorkspaceId("w_gone".into());
-        for kind in [
-            ConfirmKind::DeleteWorkspace(gone.clone()),
-            ConfirmKind::ClearWorkspace(gone.clone()),
-        ] {
-            let text = drawn(&model, &FactRegistry::new(), &kind);
-            assert!(
-                text.lines().all(|l| l.chars().all(|c| c == '@')),
-                "nothing was drawn:\n{text}"
-            );
-        }
+        let text = drawn(
+            &model,
+            &FactRegistry::new(),
+            &ConfirmKind::DeleteWorkspace(gone),
+        );
+        assert!(
+            text.lines().all(|l| l.chars().all(|c| c == '@')),
+            "nothing was drawn:\n{text}"
+        );
     }
 }
