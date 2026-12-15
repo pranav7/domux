@@ -3920,6 +3920,7 @@ fn param_client(method: &Method) -> Option<ClientId> {
         | WorkspaceWorktree(_)
         | AgentList(_)
         | AgentSelf(_)
+        | AgentRename(_)
         | AgentReport(_)
         | AgentSend(_)
         | AgentRead(_)

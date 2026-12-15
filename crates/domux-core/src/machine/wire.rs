@@ -33,6 +33,9 @@ pub const PASTE_IMAGES: &str = "pane.paste_images";
 /// project (decision 0077).
 pub const WORKSPACE_WORKTREE: &str = "workspace.worktree";
 
+/// A machine that names this runs `agent.rename` (decision 0078).
+pub const AGENT_RENAME: &str = "agent.rename";
+
 /// What this build can do beyond `LINK_VERSION`, named in the hello. A call that needs one is
 /// refused before it is sent to a machine whose hello did not name it, so a capability is
 /// listed here only once this build does what it names.
@@ -41,6 +44,7 @@ pub const LINK_CAPABILITIES: &[&str] = &[
     PROJECT_ADD_HOME,
     PASTE_IMAGES,
     WORKSPACE_WORKTREE,
+    AGENT_RENAME,
 ];
 
 pub const MAX_LINK_FRAME: u32 = 64 * 1024 * 1024;

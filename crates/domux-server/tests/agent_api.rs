@@ -519,3 +519,105 @@ fn second_project(h: &Harness, root: &std::path::Path) -> (ProjectId, WorkspaceI
 fn second_workspace(h: &Harness, root: &std::path::Path) -> WorkspaceId {
     second_project(h, root).1
 }
+
+/// `agent.rename` names the session in its pane, and the next prompt's hook hands that name to
+/// Claude as its title, once (decision 0078).
+#[tokio::test]
+async fn agent_rename_names_an_unnamed_session_and_the_next_prompt_tells_claude_once() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let (claude, codex) = two_agents(&mut h).await;
+    for pane in [&claude, &codex] {
+        h.api(
+            "agent.rename",
+            json!({"pane": pane.as_str(), "name": "revert guides"}),
+        )
+        .await
+        .unwrap();
+        let info = h
+            .api("agent.self", json!({"pane": pane.as_str()}))
+            .await
+            .unwrap();
+        assert_eq!(info["name"], "revert guides");
+    }
+    let refused = h
+        .api(
+            "agent.rename",
+            json!({"pane": claude.as_str(), "name": "other"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Refused);
+    assert!(refused.message.contains("revert guides"), "{refused:?}");
+
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1"}"#;
+    let told = h.report(claude.clone(), AgentKind::Claude, prompt).await;
+    assert_eq!(told.session_title.as_deref(), Some("revert guides"));
+    let again = h.report(claude, AgentKind::Claude, prompt).await;
+    assert_eq!(again.session_title, None);
+    assert_eq!(again.context, None, "a named session is not asked");
+    let codex = h.report(codex, AgentKind::Codex, CODEX_WORKS).await;
+    assert_eq!(
+        codex.session_title, None,
+        "Codex takes no title from a hook"
+    );
+}
+
+/// A title the payload carries is the one you gave with `/rename`, so it replaces domux's.
+#[tokio::test]
+async fn a_title_claude_already_has_wins_over_the_name_agent_rename_gave() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let pane = h.focused_pane(h.client.clone());
+    h.report(pane.clone(), AgentKind::Claude, START_CLAUDE)
+        .await;
+    h.api(
+        "agent.rename",
+        json!({"pane": pane.as_str(), "name": "revert guides"}),
+    )
+    .await
+    .unwrap();
+    let out = h
+        .report(
+            pane,
+            AgentKind::Claude,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1","session_title":"mine"}"#,
+        )
+        .await;
+    assert_eq!(out.session_title, None);
+    assert_eq!(h.agents().await[0].name.as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn agent_rename_outside_a_pane_or_with_no_agent_says_so() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let err = h
+        .api("agent.rename", json!({"name": "x"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert!(err.message.contains("DOMUX_PANE"), "{err:?}");
+    let pane = h.focused_pane(h.client.clone());
+    let err = h
+        .api("agent.rename", json!({"pane": pane.as_str(), "name": "x"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+/// Every prompt asks an unnamed Claude session for a name, because an agent passes over a note
+/// it read before it knew the work (decision 0078).
+#[tokio::test]
+async fn a_prompt_asks_an_unnamed_claude_session_for_a_name() {
+    let mut h = Harness::start(Config::default(), 80, 24).await;
+    let (claude, codex) = two_agents(&mut h).await;
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1"}"#;
+    let asked = h.report(claude, AgentKind::Claude, prompt).await;
+    assert!(
+        asked
+            .context
+            .as_deref()
+            .is_some_and(|c| c.contains("domux agent name <name>")),
+        "{asked:?}"
+    );
+    let codex = h.report(codex, AgentKind::Codex, CODEX_WORKS).await;
+    assert_eq!(codex.context, None);
+}

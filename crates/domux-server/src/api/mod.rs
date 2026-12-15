@@ -370,6 +370,7 @@ pub fn dispatch(method: Method, ctx: &mut Ctx) -> Result<Value, ApiError> {
         AgentGet(p) => agent::get(ctx, p),
         AgentSelf(p) => agent::self_(ctx, p),
         AgentReport(p) => agent::report(ctx, p),
+        AgentRename(p) => agent::rename(ctx, p),
         AgentFocus(p) => agent::focus(ctx, p),
         AgentSend(_) => Err(ApiError::unavailable(
             "domux has no messaging between agents, so agent.send is not built yet",

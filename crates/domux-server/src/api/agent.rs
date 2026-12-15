@@ -3,8 +3,8 @@
 use super::{ok, Ctx};
 use crate::agents::{context, hooks, nested};
 use domux_core::api::{
-    AgentInfo, AgentListParams, AgentListResult, AgentReportParams, AgentReportResult,
-    AgentSelfParams, AgentTargetParams, ApiError, FocusResult,
+    Ack, AgentInfo, AgentListParams, AgentListResult, AgentRenameParams, AgentReportParams,
+    AgentReportResult, AgentSelfParams, AgentTargetParams, ApiError, FocusResult,
 };
 use domux_core::ids::{AgentId, PaneId};
 use domux_core::model::agent::{Agent, AgentEvent, AgentKind, AgentReport};
@@ -86,6 +86,7 @@ pub fn report(ctx: &mut Ctx, p: AgentReportParams) -> Result<Value, ApiError> {
             agent: Some(agent),
             state: None,
             context: None,
+            session_title: None,
         });
     };
 
@@ -105,11 +106,21 @@ pub fn report(ctx: &mut Ctx, p: AgentReportParams) -> Result<Value, ApiError> {
     // core's tick instead, which answers whenever the entry lands, and it is the only thing
     // that reads a transcript (decision record 0034).
 
-    let context = if event == AgentEvent::SessionStart {
-        let model: &Model = ctx.model;
-        model
-            .agent(&agent)
-            .map(|a| context::session_start_context(model, a))
+    let model: &Model = ctx.model;
+    let record = model.agent(&agent);
+    let context = match event {
+        AgentEvent::SessionStart => record.map(|a| context::session_start_context(model, a)),
+        // Claude reads what this hook prints as context for the prompt.
+        AgentEvent::UserPromptSubmit if p.kind == AgentKind::Claude => {
+            record.and_then(context::prompt_context)
+        }
+        _ => None,
+    };
+    // Claude takes a title from the hook of a prompt and writes it to its transcript as a
+    // `/rename` does, so the name `agent.rename` gave becomes the session's own. The other
+    // kinds take none, and theirs stays domux's (decision record 0078).
+    let session_title = if event == AgentEvent::UserPromptSubmit && p.kind == AgentKind::Claude {
+        ctx.model.take_untold_name(&agent)
     } else {
         None
     };
@@ -117,6 +128,7 @@ pub fn report(ctx: &mut Ctx, p: AgentReportParams) -> Result<Value, ApiError> {
         agent: Some(agent),
         state: Some(to),
         context,
+        session_title,
     })
 }
 
@@ -153,6 +165,7 @@ fn untracked() -> AgentReportResult {
         agent: None,
         state: None,
         context: None,
+        session_title: None,
     }
 }
 
@@ -248,6 +261,24 @@ pub fn self_(ctx: &mut Ctx, p: AgentSelfParams) -> Result<Value, ApiError> {
         .agent_on_pane(&pane)
         .ok_or_else(|| ApiError::not_found("no agent is running in this pane"))?;
     ok(info_for(model, a))
+}
+
+/// Names the session in the pane the caller runs in, when it has no name (decision record
+/// 0078). It takes the pane for the reason `self_` does: an agent names itself.
+pub fn rename(ctx: &mut Ctx, p: AgentRenameParams) -> Result<Value, ApiError> {
+    let pane = p.pane.ok_or_else(|| {
+        ApiError::invalid_params(format!(
+            "{BIN_NAME} agent name needs a pane; run it inside a domux pane, where DOMUX_PANE is set"
+        ))
+    })?;
+    let id = ctx
+        .model
+        .agent_on_pane(&pane)
+        .map(|a| a.id.clone())
+        .ok_or_else(|| ApiError::not_found("no agent is running in this pane"))?;
+    ctx.model.rename_agent(&id, &p.name)?;
+    ctx.view_dirty = true;
+    ok(Ack { ok: true })
 }
 
 /// Switches this client to the agent's workspace, selects its tab and focuses its pane

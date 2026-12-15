@@ -25,6 +25,7 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
         .unwrap_or_else(|| "no pane".into());
     let peers = model.agents.iter().filter(|a| a.id != agent.id).count();
     let workspace = workspace_block(model, agent);
+    let session = session_block(agent);
     let peer_line = match peers {
         0 => "No other agent is running right now; others may start while you work.".to_string(),
         1 => "One other agent is running right now.".to_string(),
@@ -38,6 +39,7 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
          \x20 {bin} peek      every agent: kind, place, state, recap\n\
          \x20 {bin} whoami    this agent's project, workspace, tab and pane\n\
          \n\
+         {session}\
          {workspace}\
          \n\
          {product} has no messaging between agents: {bin} send, {bin} wait and {bin} read\n\
@@ -50,7 +52,36 @@ pub fn session_start_context(model: &Model, agent: &Agent) -> String {
         cwd = agent.cwd.display(),
         peer_line = peer_line,
         bin = BIN_NAME,
+        session = session,
         workspace = workspace,
+    )
+}
+
+/// What the hook of a prompt adds for a session that still has no name, and nothing once it has
+/// one. The start note alone was read and passed over: the work is not known until a prompt
+/// says it, so that is when the agent is asked (decision record 0078).
+pub fn prompt_context(agent: &Agent) -> Option<String> {
+    agent.name.is_none().then(|| {
+        format!(
+            "[{PRODUCT_NAME}] This session has no name, so nobody can tell it apart from the others. Before you \
+             answer, run `{BIN_NAME} agent name <name>` once, with two to four words for the work this \
+             prompt asks for. Don't mention it in your reply.\n"
+        )
+    })
+}
+
+/// How a session with no name gets one, and nothing for a session that has one (decision
+/// record 0078). Until it has a name, its row says only its kind.
+fn session_block(agent: &Agent) -> String {
+    if agent.name.is_some() {
+        return String::new();
+    }
+    format!(
+        "This session has no name, so the person you work for sees only \"{kind}\" in {PRODUCT_NAME}.\n\
+         As soon as you know what the work is, name it in two to four words:\n\
+         \x20 {BIN_NAME} agent name <name>\n\
+         \n",
+        kind = agent.kind,
     )
 }
 
@@ -225,6 +256,25 @@ mod tests {
         );
         assert!(!text.contains("workspace worktree <path>"), "{text}");
         assert!(text.contains("workspace name <name>"), "{text}");
+    }
+
+    #[test]
+    fn the_context_asks_for_a_name_only_while_the_session_has_none() {
+        let model = Model::new(8);
+        let mut agent = Agent::new(
+            AgentId("a_5e21".into()),
+            AgentKind::Claude,
+            domux_core::ids::WorkspaceId("w_gone".into()),
+            PaneId("p_8f2a".into()),
+            PathBuf::from("/repo"),
+            AgentSource::Hook,
+            "2026-09-04T14:32:00+00:00",
+        );
+        let text = session_start_context(&model, &agent);
+        assert!(text.contains("\n  domux agent name <name>\n"), "{text}");
+        agent.name = Some("auth cleanup".into());
+        let text = session_start_context(&model, &agent);
+        assert!(!text.contains("agent name"), "{text}");
     }
 
     /// A record whose workspace the model no longer holds has no project to head it and no

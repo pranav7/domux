@@ -76,7 +76,7 @@ async fn a_session_start_creates_an_idle_record_and_answers_with_the_context_blo
 }
 
 #[tokio::test]
-async fn only_a_session_start_answers_with_a_context_block() {
+async fn only_a_session_start_and_a_prompt_answer_with_a_context_block() {
     let mut h = Harness::start(Config::default(), 80, 24).await;
     let pane = h.focused_pane(h.client.clone());
     h.report(
@@ -85,7 +85,7 @@ async fn only_a_session_start_answers_with_a_context_block() {
         &payload("SessionStart", json!({})),
     )
     .await;
-    for event in ["UserPromptSubmit", "PreToolUse", "Stop"] {
+    for event in ["PreToolUse", "PostToolUse", "Stop"] {
         let out = h
             .report(pane.clone(), AgentKind::Claude, &payload(event, json!({})))
             .await;

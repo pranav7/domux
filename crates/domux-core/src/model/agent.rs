@@ -217,8 +217,13 @@ pub fn attention(from: AgentState, to: AgentState) -> bool {
 pub struct Agent {
     pub id: AgentId,
     pub kind: AgentKind,
-    /// The session name the agent set (Claude's `/rename`). Absent until set.
+    /// The session name: the one the agent holds (Claude's `/rename`), or the one
+    /// `agent.rename` gave a session that had none (decision record 0078). Absent until set.
     pub name: Option<String>,
+    /// `agent.rename` set the name and the agent has not been told it yet. The next prompt's
+    /// hook hands it to an agent that takes a title from one (decision record 0078).
+    #[serde(default)]
+    pub name_untold: bool,
     /// The agent's own id from its hook payload. Enables resume and recaps.
     pub session_id: Option<String>,
     /// Working directory at session start; resume runs from here.
@@ -276,6 +281,7 @@ impl Agent {
             id,
             kind,
             name: None,
+            name_untold: false,
             session_id: None,
             cwd,
             pane: Some(pane.clone()),
@@ -327,6 +333,9 @@ pub struct AgentReport {
     pub cwd: Option<PathBuf>,
     /// The Notification message.
     pub reason: Option<String>,
+    /// The name the session already has, as the agent's own hook says it (decision record 0078).
+    #[serde(default)]
+    pub session_title: Option<String>,
 }
 
 #[cfg(test)]

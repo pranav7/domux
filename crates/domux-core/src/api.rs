@@ -905,6 +905,7 @@ methods! {
     AgentGet = "agent.get": AgentTargetParams => AgentInfo,
     AgentSelf = "agent.self": AgentSelfParams => AgentInfo,
     AgentReport = "agent.report": AgentReportParams => AgentReportResult,
+    AgentRename = "agent.rename": AgentRenameParams => Ack,
     AgentFocus = "agent.focus": AgentTargetParams => FocusResult,
     AgentSend = "agent.send": AgentSendParams => Ack,
     AgentRead = "agent.read": AgentReadParams => Ack,
@@ -1256,6 +1257,17 @@ pub struct AgentSelfParams {
 }
 impl Params for AgentSelfParams {}
 
+/// `agent.rename`: names the session in the pane the caller runs in, when it has no name
+/// (decision 0078). The CLI fills `pane` from `DOMUX_PANE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRenameParams {
+    #[serde(default)]
+    pub pane: Option<PaneId>,
+    pub name: String,
+}
+impl Params for AgentRenameParams {}
+
 /// `agent.report`: one hook payload, exactly as the agent wrote it, plus which adapter reads
 /// it. `pane` comes from `DOMUX_PANE`; a payload from outside a domux pane has none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1360,6 +1372,9 @@ pub struct AgentReportResult {
     pub agent: Option<AgentId>,
     pub state: Option<AgentState>,
     pub context: Option<String>,
+    /// The name the hook hands the agent as its session title (decision 0078).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
 }
 
 /// What stay awake did: whether the machine is now being held awake, and anything the reader
@@ -1483,6 +1498,7 @@ mod tests {
         "agent.get",
         "agent.self",
         "agent.report",
+        "agent.rename",
         "agent.focus",
         "agent.send",
         "agent.read",
@@ -1704,6 +1720,7 @@ mod tests {
                 "agent.report",
                 serde_json::json!({"kind": "claude", "payload": {}}),
             ),
+            ("agent.rename", serde_json::json!({"name": "auth"})),
             ("agent.focus", serde_json::json!({})),
             ("agent.send", serde_json::json!({"text": "hello"})),
             ("agent.read", serde_json::json!({})),
@@ -2628,6 +2645,7 @@ mod tests {
             agent: Some(AgentId("a_5e21".into())),
             state: Some(AgentState::Idle),
             context: None,
+            session_title: None,
         };
         assert_eq!(
             serde_json::to_string(&report).unwrap(),

@@ -2023,6 +2023,10 @@ impl Model {
         if let Some(path) = report.transcript_path {
             a.transcript_path = Some(path);
         }
+        if let Some(title) = report.session_title {
+            a.name = Some(title);
+            a.name_untold = false;
+        }
         if event == AgentEvent::SessionStart {
             if let Some(cwd) = report.cwd.or(pane_cwd) {
                 a.cwd = cwd;
@@ -2187,17 +2191,48 @@ impl Model {
         }
     }
 
-    /// Sets or clears the session name, and answers with whether it changed. `Some("")` and
-    /// whitespace clear, as `rename_tab` does. No event: the name is not a transition.
+    /// Sets or clears the session name the agent itself holds, and answers with whether it
+    /// changed. `Some("")` and whitespace clear, as `rename_tab` does. No event: the name is
+    /// not a transition. The agent's own name replaces one `rename_agent` gave, and leaves
+    /// nothing to tell the agent.
     pub fn set_agent_name(&mut self, id: &AgentId, name: Option<String>) -> bool {
         let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-        match self.agent_mut(id) {
-            Some(a) if a.name != name => {
-                a.name = name;
-                true
-            }
-            _ => false,
+        let Some(a) = self.agent_mut(id) else {
+            return false;
+        };
+        a.name_untold = false;
+        let changed = a.name != name;
+        a.name = name;
+        changed
+    }
+
+    /// Names a session that has no name, which is what `agent.rename` does (decision record
+    /// 0078). A name already set is the agent's or yours, and is refused rather than replaced.
+    pub fn rename_agent(&mut self, id: &AgentId, name: &str) -> Result<(), ApiError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ApiError::invalid_params("a session name can't be blank"));
         }
+        let a = self
+            .agent_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no agent with id {id}")))?;
+        if let Some(current) = &a.name {
+            return Err(ApiError::refused(format!(
+                "this session is already named {current:?}; only a session with no name can be named"
+            )));
+        }
+        a.name = Some(name.to_string());
+        a.name_untold = true;
+        Ok(())
+    }
+
+    /// The name to hand the agent as its session title, answered once (decision record 0078).
+    pub fn take_untold_name(&mut self, id: &AgentId) -> Option<String> {
+        let a = self.agent_mut(id)?;
+        if !std::mem::take(&mut a.name_untold) {
+            return None;
+        }
+        a.name.clone()
     }
 
     /// Removes a record and retires its id.
@@ -4293,7 +4328,58 @@ mod tests {
             transcript_path: Some(PathBuf::from(format!("/t/{sid}.jsonl"))),
             cwd: Some(PathBuf::from("/Users/pranav/projects/domux")),
             reason: None,
+            session_title: None,
         }
+    }
+
+    #[test]
+    fn rename_agent_names_only_a_session_with_no_name_and_the_agents_own_name_replaces_it() {
+        let (mut m, _ws, _tab, pane) = model_with_one_tab();
+        let id = m
+            .report_agent(
+                &pane,
+                AgentKind::Claude,
+                hook(AgentEvent::SessionStart, "s1"),
+                T0,
+            )
+            .unwrap()
+            .unwrap()
+            .agent;
+        assert_eq!(
+            m.rename_agent(&id, "  ").unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(m.take_untold_name(&id), None, "nothing to tell");
+        m.rename_agent(&id, " revert guides ").unwrap();
+        assert_eq!(m.agent(&id).unwrap().name.as_deref(), Some("revert guides"));
+        let refused = m.rename_agent(&id, "other").unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Refused);
+        assert!(refused.message.contains("revert guides"), "{refused:?}");
+        assert_eq!(m.take_untold_name(&id).as_deref(), Some("revert guides"));
+        assert_eq!(m.take_untold_name(&id), None, "told once");
+
+        m.set_agent_name(&id, None);
+        m.rename_agent(&id, "again").unwrap();
+        m.set_agent_name(&id, Some("mine".into()));
+        assert_eq!(m.agent(&id).unwrap().name.as_deref(), Some("mine"));
+        assert_eq!(m.take_untold_name(&id), None, "the agent has its own name");
+    }
+
+    #[test]
+    fn a_title_in_the_payload_is_the_session_name() {
+        let (mut m, _ws, _tab, pane) = model_with_one_tab();
+        let mut report = hook(AgentEvent::SessionStart, "s1");
+        report.session_title = Some("auth cleanup".into());
+        let id = m
+            .report_agent(&pane, AgentKind::Claude, report, T0)
+            .unwrap()
+            .unwrap()
+            .agent;
+        assert_eq!(m.agent(&id).unwrap().name.as_deref(), Some("auth cleanup"));
+        assert_eq!(
+            m.rename_agent(&id, "other").unwrap_err().code,
+            ErrorCode::Refused
+        );
     }
 
     #[test]

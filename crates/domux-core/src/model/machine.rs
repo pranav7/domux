@@ -331,6 +331,7 @@ impl Model {
                     id: AgentId(pass.get(&a.id)),
                     kind: a.kind,
                     name: a.name.clone(),
+                    name_untold: false,
                     session_id: a.session_id.clone(),
                     cwd: a.cwd.clone(),
                     pane: pane.clone(),

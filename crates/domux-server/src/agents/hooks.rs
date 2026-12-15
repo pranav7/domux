@@ -115,7 +115,8 @@ pub const CLAUDE_NOTIFICATIONS_THAT_WAIT: [&str; 5] = [
 ];
 
 /// Claude Code: `hook_event_name`, `session_id`, `transcript_path`, `cwd`, and `message` and
-/// `notification_type` on a notification (architecture spec 3.4).
+/// `notification_type` on a notification (architecture spec 3.4). `session_title` comes with
+/// `SessionStart` and `UserPromptSubmit` when the session has a name (decision record 0078).
 ///
 /// `StopFailure` is the other end of a turn: Claude Code sends it in place of `Stop` when the
 /// turn died on an API error, so it is the same event here (decision record 0057).
@@ -144,6 +145,7 @@ pub fn parse_claude(v: &Value) -> AgentReport {
         } else {
             None
         },
+        session_title: string(v, "session_title"),
     }
 }
 
@@ -192,6 +194,7 @@ pub fn parse_codex(v: &Value) -> AgentReport {
         } else {
             None
         },
+        session_title: None,
     }
 }
 
@@ -219,6 +222,7 @@ pub fn parse_opencode(v: &Value) -> AgentReport {
         } else {
             None
         },
+        session_title: None,
     }
 }
 

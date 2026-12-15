@@ -12,7 +12,9 @@ use domux_core::api::{
     WorkspaceDeleteParams, WorkspaceRenameParams, WorkspaceTargetParams, WorkspaceWorktreeParams,
 };
 use domux_core::ids::ClientId;
-use domux_core::machine::wire::{PROJECT_ADD_HOME, PROJECT_RENAME, WORKSPACE_WORKTREE};
+use domux_core::machine::wire::{
+    AGENT_RENAME, PROJECT_ADD_HOME, PROJECT_RENAME, WORKSPACE_WORKTREE,
+};
 use domux_core::machine::LinkState;
 use domux_core::model::machine::not_a_machine;
 use serde::Serialize;
@@ -281,6 +283,18 @@ pub fn route(method: &Method, ctx: &Ctx) -> Result<Routed, ApiError> {
                 machine: None,
             };
             forward(ctx, Some(host), method, params, FollowUp::None)
+        }
+        // The record is the machine's, and so is the hook that tells the agent its name
+        // (decision 0078). A missing pane is the handler's to refuse, in its own words.
+        AgentRename(p) => {
+            let host = p
+                .pane
+                .as_ref()
+                .and_then(|pane| ctx.model.machine_of_pane(pane));
+            if let Some(refused) = cannot(ctx, host, AGENT_RENAME, "name an agent's session") {
+                return Ok(refused);
+            }
+            forward(ctx, host, method, p, FollowUp::None)
         }
         // Lists and agent reads answer from the copy. A selection, a focus, a zoom and copy mode
         // change this machine's view, and the core sends the focus and the zoom of a machine's tab

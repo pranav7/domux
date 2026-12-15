@@ -40,7 +40,7 @@ enum Command {
     Workspace(cli::workspace::WorkspaceCmd),
     /// Register a path as a project and switch to it
     Open(cli::open::OpenCmd),
-    /// Agents: list, get, report, focus
+    /// Agents: list, report, name, focus
     Agent(cli::agent::AgentCmd),
     /// Every agent: kind, place, state, recap
     Peek {
