@@ -753,6 +753,43 @@ async fn a_worktree_on_a_machine_without_the_capability_is_refused_naming_its_ve
     );
 }
 
+/// `agent.rename` on a machine's agent runs on the machine, and the copy shows the name
+/// (decision 0078).
+#[tokio::test]
+async fn naming_a_machines_agent_names_it_there_and_the_copy_follows() {
+    let (mut local, mut machine) = linked().await;
+    let there = machine.focused_pane(machine.client.clone());
+    machine
+        .report(
+            there.clone(),
+            domux_core::model::agent::AgentKind::Claude,
+            r#"{"hook_event_name":"SessionStart","session_id":"r1"}"#,
+        )
+        .await;
+    wait_for_model(&mut local, "the agent in the copy", |m| {
+        !m.agents.is_empty()
+    })
+    .await;
+    let here = local_of(&local, there.as_str());
+
+    local
+        .api(
+            "agent.rename",
+            json!({"pane": here, "name": "revert guides"}),
+        )
+        .await
+        .expect("the machine names it");
+
+    assert_eq!(
+        machine.model().agents[0].name.as_deref(),
+        Some("revert guides")
+    );
+    wait_for_model(&mut local, "the name in the copy", |m| {
+        m.agents[0].name.as_deref() == Some("revert guides")
+    })
+    .await;
+}
+
 /// `workspace.worktree` on a machine's workspace runs on the machine, whose git lists the
 /// worktree, and the copy follows (decision 0077).
 #[tokio::test]

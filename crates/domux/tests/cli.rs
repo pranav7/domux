@@ -1582,6 +1582,12 @@ async fn every_subcommand_sends_the_method_and_the_params_it_claims() {
         )
         .answered(an_agent()),
         case(
+            &["agent", "name", "revert guides"],
+            IN_A_PANE,
+            "agent.rename",
+            serde_json::json!({ "pane": "p_1", "name": "revert guides" }),
+        ),
+        case(
             &["agent", "focus", "a_5e21"],
             ANYWHERE,
             "agent.focus",
@@ -1832,7 +1838,7 @@ async fn claude_agent_report_prints_the_plain_context_block_on_session_start() {
     assert_eq!(agents[0].kind.as_str(), "claude");
     assert_eq!(agents[0].session_id.as_deref(), Some("s1"));
 
-    // Only `SessionStart` carries a block, so every other event prints nothing at all: a hook
+    // Only `SessionStart` and a prompt carry a block, so a `Stop` prints nothing at all: a hook
     // that echoed something on each event would put that text into the agent's context.
     let out = report_through_the_cli(
         domux(&h)
@@ -1844,7 +1850,43 @@ async fn claude_agent_report_prints_the_plain_context_block_on_session_start() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "",
-        "only SessionStart prints"
+        "a Stop prints nothing"
+    );
+}
+
+/// `agent name` names the session in its pane, and the next prompt's hook prints the title in
+/// the JSON Claude Code reads (decision 0078).
+#[tokio::test]
+async fn a_name_given_with_agent_name_is_printed_as_the_title_on_the_next_prompt() {
+    let mut h = Harness::start(Config::default(), 40, 10).await;
+    let pane = h.focused_pane(h.client.clone());
+    h.report(
+        pane.clone(),
+        domux_core::model::agent::AgentKind::Claude,
+        r#"{"hook_event_name":"SessionStart","session_id":"s1"}"#,
+    )
+    .await;
+    let named = domux(&h)
+        .env("DOMUX_PANE", pane.as_str())
+        .args(["agent", "name", "revert guides"])
+        .output()
+        .await
+        .unwrap();
+    assert!(named.status.success(), "{named:?}");
+    let out = report_through_the_cli(
+        domux(&h)
+            .env("DOMUX_PANE", pane.as_str())
+            .args(["agent", "report", "--agent", "claude"]),
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"s1"}"#,
+    )
+    .await;
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "sessionTitle": "revert guides",
+        }})
     );
 }
 

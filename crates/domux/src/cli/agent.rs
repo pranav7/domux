@@ -32,6 +32,8 @@ pub enum AgentAction {
         #[arg(long = "agent", value_parser = parse_kind)]
         kind: AgentKind,
     },
+    /// Name the agent session in this pane, when it has no name yet
+    Name { name: String },
     /// Switch to an agent's workspace, tab and pane
     Focus {
         /// An agent id, a workspace with one agent, or workspace/tab; the default is the
@@ -55,6 +57,12 @@ pub async fn run(cmd: AgentCmd) -> anyhow::Result<()> {
         // two spellings are one rendering.
         AgentAction::List { json } => peek(json).await,
         AgentAction::Report { kind } => report(kind).await,
+        // Quiet on success, as `workspace name` is: the name is on the agent's row.
+        AgentAction::Name { name } => {
+            let pane = location::pane_from_env();
+            call("agent.rename", json!({ "pane": pane, "name": name })).await?;
+            Ok(())
+        }
         // Quiet on success: what a focus did is on the screen.
         AgentAction::Focus { agent } => {
             call("agent.focus", json!({ "agent": agent })).await?;
@@ -92,8 +100,12 @@ pub async fn report(kind: AgentKind) -> anyhow::Result<()> {
     let Ok(result) = serde_json::from_value::<AgentReportResult>(answer) else {
         return Ok(());
     };
-    if let Some(block) = result.context {
-        let output = session_start_output(kind, block);
+    let output = match (result.context, result.session_title) {
+        (Some(block), _) => Some(context_output(kind, block)),
+        (None, Some(title)) => Some(session_title_output(&title)),
+        (None, None) => None,
+    };
+    if let Some(output) = output {
         // Written whole rather than line by line. A reader that went away ends the output
         // rather than failing, which is the rule every line of data here follows.
         let mut out = std::io::stdout().lock();
@@ -103,9 +115,10 @@ pub async fn report(kind: AgentKind) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The hook client's SessionStart wire format. Claude reads plain text. Codex reads a JSON
-/// object; the context itself starts with `[domux]`, which Codex otherwise mistakes for JSON.
-fn session_start_output(kind: AgentKind, block: String) -> String {
+/// The wire format of a context block. Claude reads plain text, from `SessionStart` and from a
+/// prompt's hook. Codex is given one on `SessionStart` only, and reads a JSON object; the
+/// context itself starts with `[domux]`, which Codex otherwise mistakes for JSON.
+fn context_output(kind: AgentKind, block: String) -> String {
     if kind == AgentKind::Codex {
         return format!(
             "{}\n",
@@ -118,6 +131,19 @@ fn session_start_output(kind: AgentKind, block: String) -> String {
         );
     }
     block
+}
+
+/// What Claude reads from the hook of a prompt to title its session (decision 0078).
+fn session_title_output(title: &str) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "sessionTitle": title,
+            }
+        })
+    )
 }
 
 /// `peek`: every agent as rows, or the API result under `--json` (M3 plan assumption 38).

@@ -13,6 +13,10 @@ notes, and a missing or empty section stops the release. Versions follow
 
 ### Added
 
+- An agent can name its own session: `domux agent name <name>` names a session that has no name,
+  and domux asks every new agent to run it, so a row says what the agent is doing rather than
+  `claude`. Claude Code takes the same name as its session title on your next prompt. A name you
+  give with `/rename` always wins.
 - Pasting an image into an agent on a machine works as it does here: ctrl+v, cmd+v with only
   an image on the clipboard, or image files dragged onto the terminal. The machine saves the
   image under `pasted/` in its state directory and the agent is given its path. Both machines
