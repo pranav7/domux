@@ -10,9 +10,15 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DOMUX_GIT_DESCRIBE");
-    // A commit moves HEAD in the worktree's git dir; a new tag lands under the common dir.
+    // HEAD changes only when another branch is checked out. A commit, a pull or a reset on the same
+    // branch changes its log, which git may be set not to keep. A new tag lands under the common
+    // dir.
     if let Some(dir) = git(&["rev-parse", "--git-dir"]).map(PathBuf::from) {
         println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
+        let log = dir.join("logs/HEAD");
+        if log.exists() {
+            println!("cargo:rerun-if-changed={}", log.display());
+        }
     }
     if let Some(common) = git(&["rev-parse", "--git-common-dir"]).map(PathBuf::from) {
         println!(
