@@ -6,5 +6,6 @@
 /domux
 .domux/
 .claude/settings.local.json
+.claude/worktrees/
 /dist
 __pycache__/
