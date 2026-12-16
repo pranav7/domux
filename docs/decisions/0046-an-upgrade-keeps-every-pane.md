@@ -115,7 +115,8 @@ restart does anyway.
 - The CLI knows the upgrade worked when `server.info` answers with an `upgraded_at` it did not
   answer with before. The process id is the same, so it cannot tell by that.
 - `scripts/dev/deploy.sh` is how the author and a contributor run their build: it fast-forwards
-  the checkout, builds release, points `~/.local/bin/domux` at the build, and upgrades the
+  the checkout, builds release, copies the build to `~/.local/share/domux/bin/domux` so a `cargo clean` cannot
+  remove the installed binary, points `~/.local/bin/domux` at that copy, and upgrades the
   server, starting one when none is running.
 - Ghostty's snapshot needs the parser's unfinished input when a pane is paused in the middle of
   an escape sequence, so every pane's terminal tracks it, up to a limit. A pane past the limit
