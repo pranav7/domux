@@ -116,6 +116,15 @@ fn primary_device_attributes_are_answered() {
     assert!(r.ends_with(b"c"));
 }
 
+/// Claude Code opens a link on a plain click only in a terminal that names itself Ghostty, and
+/// libghostty's own answer is `libghostty` (decision record 0079).
+#[test]
+fn the_terminal_name_query_is_answered_as_ghostty() {
+    let mut e = make(20, 4);
+    e.feed(b"\x1b[>0q");
+    assert_eq!(responses(&mut e), b"\x1bP>|ghostty (domux)\x1b\\".to_vec());
+}
+
 #[test]
 fn responses_are_drained_once() {
     let mut e = make(20, 4);
