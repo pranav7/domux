@@ -27,6 +27,9 @@ notes, and a missing or empty section stops the release. Versions follow
 - An agent whose tool runs for more than ten minutes, such as a long build or a
   `gh pr checks --watch`, stays on working rather than moving to unknown. Run
   `domux install claude --apply` again so that a tool that fails or is cancelled is seen to end.
+- A click on a link in a Claude Code pane opens it. Claude Code opens links on a plain click in
+  Ghostty only, and a pane now names its terminal Ghostty. Restart a Claude Code session that was
+  already running.
 
 ## [0.1.5] - 2026-12-09
 

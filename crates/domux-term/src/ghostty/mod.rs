@@ -183,12 +183,28 @@ unsafe extern "C" fn device_attributes(
     true
 }
 
+/// Answers XTVERSION, the query for the terminal's name. The emulator is Ghostty's, and a
+/// program that knows that uses what Ghostty has: Claude Code opens a link on a plain click
+/// there, and libghostty's own answer of `libghostty` is a name it does not know (decision
+/// record 0079).
+unsafe extern "C" fn xtversion(
+    _terminal: ffi::GhosttyTerminal,
+    _userdata: *mut c_void,
+) -> ffi::GhosttyString {
+    const NAME: &str = "ghostty (domux)";
+    ffi::GhosttyString {
+        ptr: NAME.as_ptr(),
+        len: NAME.len(),
+    }
+}
+
 /// The C setters take a bare `void*`, so the casts above lose the signature check. These
 /// bindings restore it: each fails to compile if a vendor bump changes the callback's shape.
 const _: ffi::GhosttyTerminalWritePtyFn = Some(write_pty);
 const _: ffi::GhosttyTerminalBellFn = Some(bell);
 const _: ffi::GhosttyTerminalDeviceAttributesFn = Some(device_attributes);
 const _: ffi::GhosttyTerminalClipboardWriteFn = Some(clipboard_write);
+const _: ffi::GhosttyTerminalXtversionFn = Some(xtversion);
 
 fn rgb(c: Rgb) -> ffi::GhosttyColorRgb {
     ffi::GhosttyColorRgb {
@@ -473,7 +489,7 @@ impl GhosttyEmulator {
         let scrollback = scrollback_lines;
         let clipboard_max = CLIPBOARD_MAX_BYTES;
         // Userdata first: every callback below receives it.
-        let options: [(ffi::GhosttyTerminalOption, *const c_void); 7] = [
+        let options: [(ffi::GhosttyTerminalOption, *const c_void); 8] = [
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_USERDATA,
                 userdata,
@@ -489,6 +505,10 @@ impl GhosttyEmulator {
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
                 device_attributes as *const c_void,
+            ),
+            (
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_XTVERSION,
+                xtversion as *const c_void,
             ),
             (
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
